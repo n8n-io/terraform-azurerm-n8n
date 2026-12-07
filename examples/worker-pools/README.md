@@ -18,6 +18,15 @@ Use this example when some executions need different hardware or isolation: heav
 >
 > Treat the pool topology as non-production until all three are released.
 
+> **Upgrading an existing `n8n_worker_pools` deployment past module `0.2.0`
+> is unsupported.** This module's `n8n_chart_version` now requires chart
+> major `2` unconditionally (no prerelease exemption); the only
+> previously-working chart for this example, the `1.11.0`-based preview
+> build, is chart major `1` and now fails that validation outright. There
+> is no in-place path and no workaround -- stay on module `0.2.0` for any
+> deployment using `n8n_worker_pools` until a chart 2.x build that renders
+> `queueMode.workerGroups` exists.
+
 ## What it creates
 
 - Everything [`small`](../small/) creates: VNet and five subnets, a public Azure DNS zone, a Key Vault-issued self-signed TLS certificate, AKS, PostgreSQL Flexible Server, Azure Managed Redis, private Blob storage, and the n8n Helm release
@@ -304,7 +313,7 @@ See [`docs/build-time-decisions.md`](../../docs/build-time-decisions.md) for roo
 | <a name="input_friendly_name_prefix"></a> [friendly\_name\_prefix](#input\_friendly\_name\_prefix) | Lowercase alphanumeric prefix used for Azure resource names. Change it to avoid globally unique name collisions. | `string` | `"n8nwpool"` | no |
 | <a name="input_location"></a> [location](#input\_location) | Azure region for the example. Confirm that the selected AKS, PostgreSQL, Redis, zone, and storage SKUs are available there. | `string` | `"eastus"` | no |
 | <a name="input_n8n_chart_repository"></a> [n8n\_chart\_repository](#input\_n8n\_chart\_repository) | Helm chart repository for the n8n chart, passed through to the module's n8n\_chart\_repository. Override to point this example at a private mirror, e.g. an ACR OCI repository carrying a self-built preview chart. | `string` | `"oci://ghcr.io/n8n-io/n8n-helm-chart"` | no |
-| <a name="input_n8n_chart_version"></a> [n8n\_chart\_version](#input\_n8n\_chart\_version) | n8n Helm chart version to deploy, passed to the module's n8n\_chart\_version. Required by this example because the module default predates queueMode.workerGroups and would render no pools once local.worker\_pools is wired in. No chart carries the feature on chart major 2 or higher today; see examples/worker-pools/README.md. Pin the first release that does, or a prerelease build tagged preview.* (e.g. 2.0.0-preview.workerpools.1, published via n8n-io/n8n-hosting's Preview chart GitHub Action) once one exists. | `string` | n/a | yes |
+| <a name="input_n8n_chart_version"></a> [n8n\_chart\_version](#input\_n8n\_chart\_version) | n8n Helm chart version to deploy, passed to the module's n8n\_chart\_version. Required by this example because the module default predates queueMode.workerGroups and would render no pools once local.worker\_pools is wired in. No chart carries the feature on chart major 2 or higher today; see examples/worker-pools/README.md. Pin the first release that does, or a prerelease build tagged preview.* (e.g. 2.0.0-preview.workerpools.1, published via n8n-io/n8n-hosting's Preview chart GitHub Action) once one exists. An existing n8n\_worker\_pools deployment cannot upgrade its module pin past 0.2.0 until then -- n8n\_chart\_version's chart-major-2 requirement is unconditional, so the 0.2.0-era 1.11.0-based preview chart now fails plan outright on this module version. | `string` | n/a | yes |
 | <a name="input_n8n_domain"></a> [n8n\_domain](#input\_n8n\_domain) | Canonical fully-qualified domain for n8n. It must be the Azure DNS zone apex or a subdomain of public\_dns\_zone\_name. | `string` | n/a | yes |
 | <a name="input_n8n_extra_ca_pem"></a> [n8n\_extra\_ca\_pem](#input\_n8n\_extra\_ca\_pem) | PEM-encoded CA certificate(s) n8n should trust for outbound TLS (TLS-inspecting proxy or private CA). Certificates only. Passed to the module; see https://github.com/n8n-io/terraform-azurerm-n8n/blob/main/docs/tls-proxy.md. Changing it rolls the n8n pods. | `string` | `null` | no |
 | <a name="input_n8n_extra_env"></a> [n8n\_extra\_env](#input\_n8n\_extra\_env) | Additional non-secret environment variables for the main, worker, and webhook-processor application containers (not the task-runner sidecars), for example HTTP\_PROXY, HTTPS\_PROXY, and NO\_PROXY for an egress proxy. Passed to the module; see https://github.com/n8n-io/terraform-azurerm-n8n/blob/main/docs/tls-proxy.md. | <pre>list(object({<br/>    name  = string<br/>    value = string<br/>  }))</pre> | `[]` | no |

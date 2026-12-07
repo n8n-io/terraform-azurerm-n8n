@@ -208,7 +208,7 @@ variable "n8n_chart_repository" {
 }
 
 variable "n8n_chart_version" {
-  description = "n8n Helm chart version to deploy, passed to the module's n8n_chart_version. Required by this example because the module default predates queueMode.workerGroups and would render no pools once local.worker_pools is wired in. No chart carries the feature on chart major 2 or higher today; see examples/worker-pools/README.md. Pin the first release that does, or a prerelease build tagged preview.* (e.g. 2.0.0-preview.workerpools.1, published via n8n-io/n8n-hosting's Preview chart GitHub Action) once one exists."
+  description = "n8n Helm chart version to deploy, passed to the module's n8n_chart_version. Required by this example because the module default predates queueMode.workerGroups and would render no pools once local.worker_pools is wired in. No chart carries the feature on chart major 2 or higher today; see examples/worker-pools/README.md. Pin the first release that does, or a prerelease build tagged preview.* (e.g. 2.0.0-preview.workerpools.1, published via n8n-io/n8n-hosting's Preview chart GitHub Action) once one exists. An existing n8n_worker_pools deployment cannot upgrade its module pin past 0.2.0 until then -- n8n_chart_version's chart-major-2 requirement is unconditional, so the 0.2.0-era 1.11.0-based preview chart now fails plan outright on this module version."
   type        = string
   nullable    = false
 

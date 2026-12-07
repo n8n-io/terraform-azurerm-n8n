@@ -19,13 +19,20 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   upgrade that also moves n8n from 2.x to 3.x whenever `n8n_image_tag` is
   unset. Read
   [docs/upgrading-n8n.md](./docs/upgrading-n8n.md#moving-from-chart-1160-to-200)
-  before you apply. `n8n_chart_version` now rejects any chart `1.x` and any
-  `2.0.0-rc.N` candidate at plan time (prerelease charts such as the
-  `examples/worker-pools` preview are exempt, since they predate chart 2.0
-  entirely), and `helm_release.n8n` gains a precondition rejecting a
-  readable `n8n_image_tag` below n8n `3.0` (chart 2.x configures task
-  runners the way n8n 3.x expects, and an n8n 2.x main stops at startup
-  with a missing runner token).
+  before you apply. `n8n_chart_version` now rejects any chart major below
+  `2` unconditionally (a prerelease version is not exempt) and any
+  `2.0.0-rc.N` candidate, at plan time, and `helm_release.n8n` gains a
+  precondition rejecting a readable `n8n_image_tag` below n8n `3.0` on a
+  stable chart (chart 2.x configures task runners the way n8n 3.x expects,
+  and an n8n 2.x main stops at startup with a missing runner token).
+  - **`n8n_worker_pools` deployments cannot adopt this release.** The
+    previously-working `1.11.0`-based `examples/worker-pools` preview chart
+    is chart major `1` and now fails `n8n_chart_version`'s validation
+    outright, and no chart 2.x build carries `queueMode.workerGroups` yet
+    ([#90](https://github.com/n8n-io/terraform-azurerm-n8n/issues/90)).
+    There is no in-place path and no workaround: stay on module `0.2.0`
+    (chart `1.16.0` default, or the `1.11.0`-based preview for pools) until
+    a chart 2.x build that renders `queueMode.workerGroups` is published.
   - **n8n 3.0's database migration is one-way.** Run n8n's Migration
     Report and back up the database, with its encryption key, before you
     apply. Going back to n8n 2.x means restoring that backup.

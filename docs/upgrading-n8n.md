@@ -361,12 +361,19 @@ runner token.
    they always have (see
    [`docs/troubleshooting.md`](./troubleshooting.md#terraform-apply-n8n-ui-hangs-on-n8n-is-starting-up)).
 
-**`n8n_worker_pools` deployments cannot make this move yet.** `worker-pools.tf`
-still sends `workerGroups[].extraEnv` in the chart's pre-2.0 list shape,
-because chart 2.0 has not integrated `queueMode.workerGroups` with the new
-env maps ([#90](https://github.com/n8n-io/terraform-azurerm-n8n/issues/90)).
-Stay on `n8n_chart_version = "1.16.0"` with `n8n_worker_pools` set until a
-chart release carries both.
+**`n8n_worker_pools` deployments cannot adopt this release at all.**
+`worker-pools.tf` still sends `workerGroups[].extraEnv` in the chart's
+pre-2.0 list shape, because no chart 2.x build has integrated
+`queueMode.workerGroups` with the new env maps
+([#90](https://github.com/n8n-io/terraform-azurerm-n8n/issues/90)), and
+`n8n_chart_version`'s own chart-major-2 requirement is now unconditional
+(no prerelease exemption), so the previously-working `1.11.0`-based
+`examples/worker-pools` preview chart fails plan outright on this module
+version -- there is no chart pin, numbered or prerelease, that both passes
+`n8n_chart_version` and renders `queueMode.workerGroups` today. Do not
+upgrade an `n8n_worker_pools` deployment's module pin past `0.2.0`; stay on
+that release (chart `1.16.0` default, or the `1.11.0`-based preview for
+pools) until a chart 2.x build carries the feature.
 
 **`config.extraEnv` becomes per-component maps** (chart decision 0012).
 The chart's single shared list, plus `queueMode.workerExtraEnv`, are

@@ -890,6 +890,16 @@ way, and an n8n 2.x main stops at startup with a missing runner token. See
 caller-facing upgrade path, including the one-way n8n 3.0 database
 migration.
 
+**`n8n_worker_pools` deployments cannot adopt this module version.** The
+chart-major-2 requirement above is unconditional, so the previously-working
+`1.11.0`-based `examples/worker-pools` preview chart (chart major `1`) now
+fails `n8n_chart_version`'s validation outright, and no chart 2.x build
+carries `queueMode.workerGroups` yet. There is no in-place path and no
+workaround: pin the module to `0.2.0` for any deployment using
+`n8n_worker_pools`, and do not move it past that release until a
+compatible chart 2.x build is published. See `docs/upgrading-n8n.md`'s
+"Moving from chart 1.16.0 to 2.0.0".
+
 **`config.extraEnv` is no longer one shared list.** Chart decision 0012
 replaces it, and `queueMode.workerExtraEnv`, with per-component flat
 `NAME: value` maps: `env.shared`, `env.worker`, `env.webhookProcessor`
