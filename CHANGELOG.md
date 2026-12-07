@@ -216,10 +216,12 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   opt-in AKS auto-upgrade channel, node-OS-image channel, and maintenance
   windows for each. All four are `null`/unset by default, matching current
   behavior exactly (no plan change for an existing caller). `aks_kubernetes_version`'s
-  description now links the AKS supported-versions policy and the
-  platform-initiated upgrade advisory (Azure Service Health 6H03-S40,
-  effective 2027-06-01), and a new advisory `check` warns when it is pinned
-  below a documented minimum supported minor. See
+  description now links the AKS supported-versions policy. The
+  platform-initiated upgrade advisory that motivates this change (Azure
+  Service Health 6H03-S40, effective 2027-06-01) is documented in the new
+  `docs/upgrading-kubernetes.md`, and a new advisory `check` warns when
+  `aks_kubernetes_version` is pinned below a documented minimum supported
+  minor. See
   [`docs/upgrading-kubernetes.md`](./docs/upgrading-kubernetes.md) (new) and
   [`docs/troubleshooting.md`](./docs/troubleshooting.md#terraform-plan-wants-to-downgrade-the-kubernetes-version-after-an-aks-platform-upgrade)
   ([#95](https://github.com/n8n-io/terraform-azurerm-n8n/issues/95)). Exposed

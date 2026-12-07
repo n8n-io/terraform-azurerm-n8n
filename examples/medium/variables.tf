@@ -65,7 +65,7 @@ variable "aks_api_authorized_ip_ranges" {
 # cross-variable rules (aks_kubernetes_version minor-alias requirement,
 # node-image/node_os_upgrade_channel coupling).
 variable "aks_automatic_upgrade_channel" {
-  description = "Passed through to the root module's aks_automatic_upgrade_channel. Null (the default) keeps today's behavior (no AKS auto-upgrade channel). See the root variable's description and docs/troubleshooting.md in the repository root before setting \"stable\" or \"rapid\"."
+  description = "Passed through to the root module's aks_automatic_upgrade_channel. Null (the default) keeps today's behavior (no AKS auto-upgrade channel). See the root variable's description and docs/troubleshooting.md in the repository root before setting \"stable\" or \"rapid\": this example does not expose aks_kubernetes_version as its own input, so that fix means adding aks_kubernetes_version = \"<version>\" directly to this file's module \"n8n\" block."
   type        = string
   default     = null
 }

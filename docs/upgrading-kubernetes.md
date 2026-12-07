@@ -16,14 +16,17 @@ effect: any cluster still running an unsupported minor after a **60-day
 grace period** past its end-of-support date is force-upgraded by the
 platform to the lowest supported minor (or the current LTS version, for a
 cluster enrolled in Long Term Support, which this module does not configure
-— see the module's Out of scope notes). That upgrade runs **regardless of
-`aks_automatic_upgrade_channel`**, ignores any
+— see the `aks_sku_tier` variable's description in `variables.tf`, which
+notes the module does not set the cluster's `support_plan`). That upgrade
+runs **regardless of `aks_automatic_upgrade_channel`**, ignores any
 `aks_maintenance_window_auto_upgrade` you configured, and can override Pod
 Disruption Budgets.
 
-The module pins `aks_kubernetes_version` and sets no upgrade channel by
-default, so a deployment that never bumps the version eventually hits this
-path on its own schedule, not yours. See
+On module-managed clusters (`create_aks = true`), the module pins
+`aks_kubernetes_version` and sets no upgrade channel by default, so a
+deployment that never bumps the version eventually hits this path on Azure's
+schedule. With `create_aks = false`, the caller manages the cluster and
+these inputs have no effect. See
 [`docs/troubleshooting.md`](./troubleshooting.md#terraform-plan-wants-to-downgrade-the-kubernetes-version-after-an-aks-platform-upgrade)
 for the symptom this produces in `terraform plan` once it happens, and the
 fix.

@@ -666,12 +666,13 @@ run "split_ingress_aks_upgrade_inputs_default_to_null" {
   }
 }
 
-# A clean plan with every AKS upgrade-channel input set proves this example
-# wires them through to the root module with matching types (an object
-# shape or attribute-name mismatch would fail the plan here, not silently
-# drop the value); the root module's own test suite asserts the rendered
+# This run only proves the example plans with every AKS upgrade-channel
+# input set (an object shape or attribute-name mismatch would fail the plan
+# here, not silently drop the value). tflint's terraform_unused_declarations
+# rule fails CI if main.tf stops passing a value through to module.n8n, and
+# the root module's own test suite asserts the rendered
 # azurerm_kubernetes_cluster attributes.
-run "split_ingress_renders_aks_automatic_upgrade_channel" {
+run "split_ingress_accepts_aks_automatic_upgrade_inputs" {
   command = plan
 
   variables {
