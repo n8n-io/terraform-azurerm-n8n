@@ -464,7 +464,8 @@ convert_entra_kubeconfig() {
 # is an n8n internal, not a public contract: if n8n renames it, this check
 # reports "no leader key observed", not a false pass.
 #
-# Redis is not reachable from where this script runs, so the probe runs
+# Redis is usually not reachable from where this script runs (a private
+# endpoint on the module-managed path), so the probe runs
 # inside the n8n-main container with the node binary n8n itself runs on, and
 # reads the same QUEUE_BULL_REDIS_* settings n8n reads
 # (packages/@n8n/config/src/configs/scaling-mode.config.ts), parsed the same
