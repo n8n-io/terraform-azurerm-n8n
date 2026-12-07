@@ -17,7 +17,7 @@ terraform output -raw appgw_fqdn
 kubectl get ingress -n n8n n8n-ingress
 ```
 
-The Ingress should report the App Gateway's public IP under `ADDRESS`. If it stays empty for more than 10 minutes, see [`troubleshooting.md`](./troubleshooting.md). Migration ordering is handled chart-side: `helm_release.n8n` runs with `wait = true, atomic = true, timeout = 600` and the chart's Redis-based multi-main leader election (`multiMain.setup`) ensures only the elected leader runs migrations while followers wait for the leader's signal. A `time_sleep.n8n_helm_settle` ([`n8n.tf`](../n8n.tf), default 60 s, configurable via `var.n8n_helm_post_install_settle_seconds`) gates the Ingress so AGIC reconciles against a fully-converged deployment rather than one still rolling.
+The Ingress should report the App Gateway's public IP under `ADDRESS`. If it stays empty for more than 10 minutes, see [`troubleshooting.md`](./troubleshooting.md). Migration ordering is handled chart-side: `helm_release.n8n` runs with `wait = true, timeout = 600` and the chart's Redis-based multi-main leader election (`multiMain.setup`) ensures only the elected leader runs migrations while followers wait for the leader's signal. A `time_sleep.n8n_helm_settle` ([`n8n.tf`](../n8n.tf), default 60 s, configurable via `var.n8n_helm_post_install_settle_seconds`) gates the Ingress so AGIC reconciles against a fully-converged deployment rather than one still rolling.
 
 ## Point your domain at n8n
 

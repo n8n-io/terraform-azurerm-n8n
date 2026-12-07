@@ -85,7 +85,7 @@ Azure Managed Redis is capacity-constrained per region and the constraint is poi
 
 **Symptom**
 
-`helm_release.n8n` fails after its full `n8n_helm_timeout` (default 600s) with `context deadline exceeded`, and `atomic = true` rolls the release back. `kubectl -n kube-system get configmap cluster-autoscaler-status` shows the user node pool's `scaleUp.status: Backoff` with:
+`helm_release.n8n` fails after its full `n8n_helm_timeout` (default 600s) with `context deadline exceeded`, and the release is left `failed` (the default, `n8n_helm_atomic = false`; set it `true` to have Helm roll the release back automatically instead). `kubectl -n kube-system get configmap cluster-autoscaler-status` shows the user node pool's `scaleUp.status: Backoff` with:
 
 ```text
 errorMessage: |-
@@ -109,6 +109,74 @@ Node upgrades and pool rotations need quota on top of this. `aks_node_upgrade_ma
 2. If it fails, request a quota increase: `az quota update --resource-name <cores|standardXxxFamily> --scope /subscriptions/<id>/providers/Microsoft.Compute/locations/<region> --limit-object value=<new> --resource-type dedicated`. This command is part of the `quota` Azure CLI extension (`az extension add -n quota`). Many subscriptions approve this within a minute or two.
 3. After a quota increase, the autoscaler's own backoff (observed up to 10-15 minutes) still has to expire before it retries. A `terraform apply` retry immediately after the quota change can fail the same way. Watch `kubectl -n kube-system get configmap cluster-autoscaler-status -o yaml` until the pool's `scaleUp.status` is no longer `Backoff`, then re-run `terraform apply`.
 4. Alternatively, lower `aks_node_vm_size` or `aks_node_count_max` (which size the user pool, and the system pool too unless overridden), or `aks_system_node_vm_size` or `aks_system_node_count_max` for the system pool alone, or move to a region/subscription with more headroom.
+
+## `terraform apply`: failed first install of n8n, then `cannot re-use a name that is still in use`
+
+**Symptom**
+
+On a new deployment, the first `terraform apply` fails while installing the n8n release, typically on its readiness wait:
+
+```text
+Warning: Helm release created with warnings
+Helm release "n8n" was created but has a failed status. ...
+Error: Helm release error
+context deadline exceeded
+```
+
+The next `terraform apply` plans to create `helm_release.n8n` again and fails with `cannot re-use a name that is still in use`.
+
+**Root cause**
+
+`n8n_helm_atomic` defaults to `false`, so Helm keeps the failed release instead of uninstalling it. On `hashicorp/helm` 3.3.0, the version this module's lock files pin, a failed install is then not saved to Terraform state at all ([hashicorp/terraform-provider-helm#1886](https://github.com/hashicorp/terraform-provider-helm/issues/1886)), so Terraform does not know the release exists. Upgrades are not affected: the release is already in state before an upgrade runs.
+
+Common first-install failures here are slow node scale-up (see the autoscaler entry above) and the startup license race, where a worker or webhook processor exits once with `Could not activate license` before the main pod activates it.
+
+**Resolution**
+
+Confirm the release is the failed first install, with a single revision:
+
+```bash
+helm history n8n -n <namespace>
+```
+
+Then fix the cause, uninstall it, and apply again. A first install has no older n8n or data to protect:
+
+```bash
+helm uninstall n8n -n <namespace> --wait --timeout 5m
+terraform apply
+```
+
+To avoid this on a new deployment, set `n8n_helm_atomic = true` for the first apply: Helm then uninstalls a failed install itself and the next apply starts clean. Set it back to `false` before an upgrade that crosses a one-way database migration, such as the n8n 3.0 move (see [docs/upgrading-n8n.md](./upgrading-n8n.md#rolling-back)).
+
+## `terraform apply`: `Provider produced inconsistent result` after fixing a failed n8n upgrade
+
+**Symptom**
+
+An n8n upgrade failed, and the release was left `failed` (the default with `n8n_helm_atomic = false`). You fixed the cause and applied again. The apply ends with errors like the one below, on `.metadata.revision`, `.metadata.last_deployed`, and `.values`:
+
+```text
+Error: Provider produced inconsistent result after apply
+
+When applying changes to helm_release.n8n, provider
+"provider[\"registry.terraform.io/hashicorp/helm\"]" produced an unexpected
+new value: .metadata.revision: was cty.NumberIntVal(3), but now
+cty.NumberIntVal(4).
+```
+
+**Root cause**
+
+`hashicorp/helm` 3.3.0 plans the release's `metadata` (revision, last deployed time, values) as unchanged when the release in state is `failed`, then returns the new values after the upgrade. Terraform reports the mismatch as a provider bug, but the upgrade has gone through and Terraform saves the real values.
+
+**Resolution**
+
+Confirm the release is `deployed` and that Terraform sees nothing left to do:
+
+```bash
+helm history n8n -n <namespace>   # newest revision: deployed
+terraform plan                    # No changes
+```
+
+No further action is needed.
 
 ## `terraform apply`: Application Gateway fails with `ApplicationGatewayNetworkIsolationRequiresSubnetDelegation`
 
@@ -463,7 +531,7 @@ When the Helm release first installs n8n with `multiMain.enabled = true` and `re
 
 **Resolution**
 
-The chart's Redis-based multi-main leader election (`multiMain.setup.keyTtl` / `checkInterval`) plus `helm_release.n8n` running with `wait = true, atomic = true, timeout = 600, cleanup_on_fail = true` together absorb the race natively: only the elected leader runs migrations, followers wait for the leader's signal, and helm waits for `replicas == readyReplicas` before returning. A small `time_sleep.n8n_helm_settle` ([`n8n.tf`](../n8n.tf), default 60 s, configurable via `var.n8n_helm_post_install_settle_seconds`) gates `kubernetes_ingress_v1.n8n` so AGIC reconciles against a fully-converged deployment rather than one still rolling.
+The chart's Redis-based multi-main leader election (`multiMain.setup.keyTtl` / `checkInterval`) plus `helm_release.n8n` running with `wait = true, timeout = 600` together absorb the race natively: only the elected leader runs migrations, followers wait for the leader's signal, and helm waits for `replicas == readyReplicas` before returning. A small `time_sleep.n8n_helm_settle` ([`n8n.tf`](../n8n.tf), default 60 s, configurable via `var.n8n_helm_post_install_settle_seconds`) gates `kubernetes_ingress_v1.n8n` so AGIC reconciles against a fully-converged deployment rather than one still rolling.
 
 If the UI hangs anyway:
 
@@ -528,7 +596,7 @@ license's entitlements. Instead:
 1. `helm_release.n8n` renders `multiMain.enabled = true` and the additional main pod(s) start.
 2. Each additional main pod fails its license check for `feat:multipleMainInstances` and crash-loops (or the leader stops serving, depending on which pod loses the race).
 3. `helm_release.n8n` runs with `wait = true`, so Helm never observes `replicas == readyReplicas` and blocks until `timeout` (`var.n8n_helm_timeout`, default 600 s).
-4. `atomic = true` makes Helm attempt an automatic rollback to the previous revision; `cleanup_on_fail = true` permits cleanup of newly created upgrade resources. Terraform reports the failed upgrade. Inspect the resulting workload rather than assuming the prior topology is healthy or that no source and destination processes overlapped.
+4. With the default `n8n_helm_atomic = false`, the release is left `failed` with the crash-looping pods in place rather than rolled back automatically; `cleanup_on_fail` is always `false`. (`n8n_helm_atomic = true` makes Helm attempt an automatic rollback to the previous revision instead.) Terraform reports the failed upgrade. Inspect the resulting workload rather than assuming the prior topology is healthy or that no source and destination processes overlapped.
 
 Diagnose with:
 

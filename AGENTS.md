@@ -1080,6 +1080,53 @@ and covered neither, since both predate `n8n_chart_version` moving off a
   (`n8n_task_runner_image_repository` / `n8n_task_runner_image_tag`)
   instead.
 
+**Helm atomic opt-in, task-runner timeout, and a pruning switch (issue #97,
+parity with terraform-aws-n8n #224).** n8n 3.0 changes the database on
+its first start, and n8n 2.x cannot run against it afterwards, so three
+module defaults that were fine on chart 1.x needed a decision before this
+module moved to chart 2.0:
+
+- `n8n_helm_atomic` (new, default `false`) replaces the hardcoded
+  `atomic = true` on `helm_release.n8n`; `cleanup_on_fail` is now always
+  `false`. A Helm rollback restores Kubernetes objects but never the
+  database, so an automatic rollback after the one-way n8n 3.0 migration
+  could bring n8n 2.x pods back on a schema they cannot run on. A failed
+  install or upgrade now fails the apply instead, for the caller to fix
+  forward or roll back by hand (`docs/upgrading-n8n.md#rolling-back`). On
+  `hashicorp/helm` 3.3.0 (this module's pin), a failed first install with
+  atomic off is not saved to state
+  (hashicorp/terraform-provider-helm#1886); `docs/troubleshooting.md` has
+  the `helm uninstall` recovery. The KEDA controller release
+  (`modules/controllers`' own `keda_helm_atomic`) is untouched.
+- `n8n_task_runner_timeout` (new, default `null`) sends
+  `N8N_RUNNERS_TASK_TIMEOUT` in both `env.shared` and `env.taskRunner`
+  (the runner sidecar applies the limit too, and `env.shared` does not
+  reach it) only while set. Null leaves n8n's own default in place -- 60
+  seconds on n8n 3.x, down from 300 on n8n 2.x -- so this module never
+  pinned the old value and has nothing to silently carry forward; the
+  input exists so a caller whose Code node tasks need longer than a
+  minute has a lever.
+- `n8n_pruning_enabled` (new, default `true`, matching the previous
+  hardcoded value) wires `executions.pruning.enabled`. Chart 2.0 computes
+  `EXECUTIONS_DATA_PRUNE` from that value and fails the render on a
+  duplicate, so this is now the only way to turn pruning off; a caller who
+  previously overrode `EXECUTIONS_DATA_PRUNE` through `n8n_extra_env` on
+  chart `1.x` must move to this input in the same change that adopts
+  chart 2.0.
+
+Neither of the two reserved-name guards needed a new entry: `EXECUTIONS_`
+and `N8N_RUNNERS_` are already prefixes in `local.n8n_managed_env_prefixes`,
+so `n8n_extra_env` / `n8n_worker_extra_env` already rejected both
+`EXECUTIONS_DATA_PRUNE` and `N8N_RUNNERS_TASK_TIMEOUT` before this change.
+`tests/chart-values.tftest.hcl` gained a `runner_timeout_and_pruning`
+fixture and `tests/scripts/check-n8n-chart.sh` renders it against the real
+chart, asserting `N8N_RUNNERS_TASK_TIMEOUT` lands in both the shared and
+task-runner ConfigMaps when set (and neither by default), and that
+`EXECUTIONS_DATA_PRUNE` flips to `false` on main and worker. Unlike the AWS
+sibling's #224, this change does not tag `local.n8n_managed_env_names` with
+`[chart]`/`[module]` comments -- that cosmetic follow-up is out of scope
+for #97.
+
 ## What this repo is
 
 `terraform-azurerm-n8n` is a Terraform module that deploys a **production-grade,

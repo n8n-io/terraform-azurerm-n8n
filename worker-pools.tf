@@ -189,9 +189,9 @@ locals {
 # existing 2.19 (log streaming) and 2.29 (Azure blob modes) floors.
 #
 # A missing feat:workerPools licence entitlement is the one pool-related
-# failure that *is* loud (the pooled workers exit 1 and helm_release.n8n's
-# atomic = true rolls the release back), but Terraform cannot see it at plan
-# either.
+# failure that *is* loud (the pooled workers exit 1 and helm_release.n8n
+# fails its wait, so the apply fails, with an automatic rollback only if
+# n8n_helm_atomic = true), but Terraform cannot see it at plan either.
 
 locals {
   n8n_worker_pools_chart_error = join("", [

@@ -1401,6 +1401,15 @@ variable "n8n_helm_timeout" {
   }
 }
 
+variable "n8n_helm_atomic" {
+  description = "Whether a failed n8n Helm install or upgrade rolls itself back. Sets atomic on helm_release.n8n; cleanup_on_fail is always false, because it runs before any rollback and deletes objects the updated Deployments already reference, which the rollback removes anyway. Defaults to false, consistent with the n8n chart's own upgrade guide, which rolls back by hand after a database restore: a failed install or upgrade then fails the apply and leaves the release as it is, for you to inspect and then fix forward or roll back by hand (see docs/upgrading-n8n.md#rolling-back). An automatic rollback restores the previous Kubernetes objects but never the database, so once a migration such as n8n 3.0's has run, rolling back can start an older n8n against a schema it cannot run on. On hashicorp/helm 3.3.0 (this module's pin), a failed first install with this false is not saved to Terraform state (hashicorp/terraform-provider-helm#1886); see docs/troubleshooting.md for the recovery, or set this true for a first install onto a new database to avoid it. Controller releases (modules/controllers' keda_helm_atomic) are unaffected and stay atomic."
+  type        = bool
+  default     = false
+  nullable    = false
+
+  # no validation: a plain bool needs no additional constraint.
+}
+
 variable "n8n_image_tag" {
   description = "n8n application image tag for the main, worker, and webhook-processor pods and, unless n8n_task_runner_image_tag is set, the task-runner sidecar, such as 2.43.5 or 2.43.5-custom. Null (the default) sends no image.tag, so the chart's own default applies. Upstream charts from 1.12.0 use their appVersion (2.43.5 for chart 1.16.0), a fixed version that moves only when n8n_chart_version moves. Charts before 1.12.0 and the 1.11.0-based worker-pools preview use the floating stable tag. Bumping n8n_chart_version therefore upgrades an unpinned application across n8n's database migrations. Pin this in production to upgrade n8n deliberately (docs/upgrading-n8n.md). Floors: Azure Blob modes need 2.29.0, n8n_log_streaming_managed_by_env needs 2.19.0, and n8n_worker_pools (early alpha) needs 2.39.0. They are validated against an explicit tag, and every upstream numbered chart from 1.12.0 meets them. With a null tag on any other chart, check.n8n_image_version_is_known warns instead, and n8n_worker_pools fails the plan until the tag is pinned."
   type        = string
@@ -2267,6 +2276,15 @@ variable "n8n_executions_data_save_manual_executions" {
   nullable    = false
 }
 
+variable "n8n_pruning_enabled" {
+  description = "Whether n8n prunes old execution records. Maps to the chart's executions.pruning.enabled (EXECUTIONS_DATA_PRUNE). When true (the default), n8n deletes executions older than n8n_pruning_max_age or beyond n8n_pruning_max_count. Set to false to keep every execution, for example while an audit or migration needs the full history; the database then grows without bound. EXECUTIONS_DATA_PRUNE cannot be set through n8n_extra_env or n8n_worker_extra_env: the chart computes it from this value and fails the render on a duplicate, and the existing EXECUTIONS_ reserved-prefix guard (local.n8n_managed_env_prefixes) already catches it there."
+  type        = bool
+  default     = true
+  nullable    = false
+
+  # no validation: a plain bool needs no additional constraint.
+}
+
 variable "n8n_pruning_max_age" {
   description = "Maximum age of execution records to retain in hours."
   type        = number
@@ -2463,6 +2481,17 @@ variable "n8n_task_runner_request_timeout" {
   validation {
     condition     = var.n8n_task_runner_request_timeout >= 1 && var.n8n_task_runner_request_timeout == floor(var.n8n_task_runner_request_timeout)
     error_message = "n8n_task_runner_request_timeout must be a positive whole number of seconds."
+  }
+}
+
+variable "n8n_task_runner_timeout" {
+  description = "Seconds a Code node task may run in a task runner before n8n aborts it. Maps to N8N_RUNNERS_TASK_TIMEOUT, set in both env.shared (every n8n container) and env.taskRunner (the runner sidecar) while this is set, because n8n and the runner each apply the limit and env.shared does not reach the runner sidecar. Not to be confused with n8n_task_runner_request_timeout, which is how long n8n waits for a runner to *accept* a task rather than how long the task may then run. Defaults to null, which sends neither entry, so n8n's own default applies: 60 seconds on n8n 3.x, down from 300 on n8n 2.x, so a JavaScript Code node task that runs longer than a minute fails after an upgrade that moves to n8n 3.x. Set 300 to keep the n8n 2.x limit, or raise it for genuinely long-running tasks. Reserved in n8n_extra_env and n8n_worker_extra_env by the existing N8N_RUNNERS_ reserved-prefix guard (local.n8n_managed_env_prefixes)."
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.n8n_task_runner_timeout == null ? true : (var.n8n_task_runner_timeout > 0 && var.n8n_task_runner_timeout == floor(var.n8n_task_runner_timeout))
+    error_message = "n8n_task_runner_timeout must be null or a positive whole number of seconds."
   }
 }
 

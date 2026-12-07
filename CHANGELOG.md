@@ -121,6 +121,36 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
     pinned `2.0.0` chart from the OCI registry, has since verified it
     against that exact tag, alongside the `terraform test` suite.
 
+- **`n8n_helm_atomic`** (bool, default `false`): sets `atomic` on
+  `helm_release.n8n`. The release always ran with `atomic = true` and
+  `cleanup_on_fail = true` before this; `cleanup_on_fail` is now always
+  `false` -- it ran before any rollback and deleted objects the updated
+  Deployments already referenced. A failed n8n Helm install or upgrade now
+  fails the apply and leaves the release for you to fix forward or roll
+  back by hand, which matters most for n8n 3.0's one-way database
+  migration above: an automatic rollback restores Kubernetes objects but
+  not the database, so it could bring n8n 2.x pods back on a schema they
+  cannot run on. On `hashicorp/helm` 3.3.0 (this module's pin), a failed
+  first install with `atomic = false` is not saved to state
+  (hashicorp/terraform-provider-helm#1886); see `docs/troubleshooting.md`
+  for the `helm uninstall` recovery, and set `n8n_helm_atomic = true` for a
+  first install to avoid it. The KEDA controller release is unaffected and
+  stays atomic.
+  ([#97](https://github.com/n8n-io/terraform-azurerm-n8n/issues/97), parity
+  with [terraform-aws-n8n#224](https://github.com/n8n-io/terraform-aws-n8n/pull/224))
+- **`n8n_task_runner_timeout`** (number, default `null`): sets
+  `N8N_RUNNERS_TASK_TIMEOUT` in both `env.shared` (every n8n container) and
+  `env.taskRunner` (the runner sidecar), because n8n and the runner each
+  apply the limit. Null sends neither, so n8n's own default applies -- 60
+  seconds on n8n 3.x, down from 300 on n8n 2.x, so a JavaScript Code node
+  task that runs longer than a minute fails after the chart 2.0 upgrade.
+  Set `300` to keep the n8n 2.x limit. ([#97](https://github.com/n8n-io/terraform-azurerm-n8n/issues/97))
+- **`n8n_pruning_enabled`** (bool, default `true`): maps to the chart's
+  `executions.pruning.enabled` (`EXECUTIONS_DATA_PRUNE`). Chart 2.0
+  computes that name itself and rejects it in `n8n_extra_env`, so this is
+  now the only way to turn pruning off.
+  ([#97](https://github.com/n8n-io/terraform-azurerm-n8n/issues/97))
+
 ## [0.2.0] - 2026-11-12
 
 This release adds opt-in AKS network, identity, and Key Vault controls,

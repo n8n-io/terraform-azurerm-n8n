@@ -85,7 +85,9 @@ runtime tuning input from section 3-8 of this change), apply, then revert
 the input and apply again.
 
 **Expected outcome:** The first apply performs a Helm upgrade; `wait = true`
-and `atomic = true` mean a failed upgrade rolls back automatically. The
+means a failed upgrade fails the apply. With the default `n8n_helm_atomic =
+false` the release is left `failed` for you to fix forward or roll back by
+hand; with `n8n_helm_atomic = true` Helm rolls it back automatically. The
 second apply performs a clean upgrade back to the prior values. No pods are
 stuck `CrashLoopBackOff` after either apply.
 

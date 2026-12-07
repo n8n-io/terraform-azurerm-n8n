@@ -287,3 +287,75 @@ run "license_cert" {
     n8n_license_cert_secret_ref = { name = "test-license-cert", key = "cert" }
   }
 }
+
+# Helm atomic rollback, task-runner timeout, and execution pruning (issue
+# #97, parity with terraform-aws-n8n #224). atomic defaults false
+# (helm_release.n8n's atomic/cleanup_on_fail are plan-known top-level
+# arguments, asserted directly rather than through the rendered values);
+# n8n_task_runner_timeout defaults null (env.shared/env.taskRunner both
+# omit N8N_RUNNERS_TASK_TIMEOUT); n8n_pruning_enabled defaults true.
+run "helm_atomic_is_off_by_default" {
+  command = plan
+
+  assert {
+    condition     = helm_release.n8n.atomic == false && helm_release.n8n.cleanup_on_fail == false
+    error_message = "helm_release.n8n must default to atomic = false and cleanup_on_fail = false."
+  }
+
+  assert {
+    condition     = helm_release.n8n.wait == true
+    error_message = "helm_release.n8n must still wait for the rollout, so a failed upgrade fails the apply instead of silently succeeding."
+  }
+
+  assert {
+    condition = (
+      !contains(keys(yamldecode(helm_release.n8n.values[0]).env.shared), "N8N_RUNNERS_TASK_TIMEOUT")
+      && yamldecode(helm_release.n8n.values[0]).env.taskRunner == {}
+    )
+    error_message = "With n8n_task_runner_timeout unset, N8N_RUNNERS_TASK_TIMEOUT must be in neither env.shared nor env.taskRunner, so n8n's own default applies."
+  }
+
+  assert {
+    condition = (
+      yamldecode(helm_release.n8n.values[0]).executions.pruning.enabled == true
+      && yamldecode(helm_release.n8n.values[0]).executions.pruning.maxAge == 336
+      && yamldecode(helm_release.n8n.values[0]).executions.pruning.maxCount == 10000
+    )
+    error_message = "Pruning must default to on, with n8n_pruning_max_age = 336 and n8n_pruning_max_count = 10000."
+  }
+}
+
+run "helm_atomic_true_turns_on_atomic_only" {
+  command = plan
+
+  variables {
+    n8n_helm_atomic = true
+  }
+
+  assert {
+    condition     = helm_release.n8n.atomic == true && helm_release.n8n.cleanup_on_fail == false
+    error_message = "n8n_helm_atomic = true must set atomic on helm_release.n8n and leave cleanup_on_fail off."
+  }
+}
+
+run "runner_timeout_and_pruning" {
+  command = plan
+
+  variables {
+    n8n_task_runner_timeout = 900
+    n8n_pruning_enabled     = false
+  }
+
+  assert {
+    condition = (
+      yamldecode(helm_release.n8n.values[0]).env.shared["N8N_RUNNERS_TASK_TIMEOUT"] == "900"
+      && yamldecode(helm_release.n8n.values[0]).env.taskRunner["N8N_RUNNERS_TASK_TIMEOUT"] == "900"
+    )
+    error_message = "n8n_task_runner_timeout must reach both env.shared (every n8n container) and env.taskRunner (the runner sidecar)."
+  }
+
+  assert {
+    condition     = yamldecode(helm_release.n8n.values[0]).executions.pruning.enabled == false
+    error_message = "n8n_pruning_enabled = false must reach executions.pruning.enabled."
+  }
+}

@@ -58,8 +58,9 @@ byte-identical.
    `n8n_helm_timeout` (600 seconds by default). On a large database, raise
    `n8n_helm_timeout` first.
 5. Rolling back means restoring the database backup with the old tag pinned.
-   `atomic = true` rolls back Kubernetes objects, not migrations, so setting
-   the tag back alone is not enough once the migrations have run.
+   A Helm rollback (by hand, or automatically with `n8n_helm_atomic = true`)
+   restores Kubernetes objects, not migrations, so setting the tag back alone
+   is not enough once the migrations have run.
 
 The version floors treat a null tag on an upstream numbered chart at
 `1.12.0` or later as current (`local.n8n_chart_default_image_current`).
@@ -304,9 +305,11 @@ carries none):
 1. `helm history n8n -n n8n`: the newest revision is `deployed` with the
    chart you selected in `n8n_chart_version` (`n8n-1.15.0` for the
    default; a prerelease or mirrored chart shows its own version), and no
-   `failed` or rolled-back revision came after the previous one
-   (`atomic = true` rolls a failed upgrade back, so a successful-looking
-   apply that left `1.14.0` deployed means it failed).
+   `failed` or rolled-back revision came after the previous one (with
+   `n8n_helm_atomic = true`, `atomic` rolls a failed upgrade back, so a
+   successful-looking apply that left `1.14.0` deployed means it failed;
+   with the default `false`, a failed upgrade instead leaves the release
+   `failed`, which `helm history` also shows).
 2. `kubectl rollout status deploy/n8n-main deploy/n8n-worker deploy/n8n-webhook-processor -n n8n`.
 3. For each of those Deployments, the n8n container's
    `DB_POSTGRESDB_SSL_ENABLED` entries match the table row for your chart
@@ -360,6 +363,41 @@ runner token.
    followers wait for the elected leader's migration signal the same way
    they always have (see
    [`docs/troubleshooting.md`](./troubleshooting.md#terraform-apply-n8n-ui-hangs-on-n8n-is-starting-up)).
+
+**A failed upgrade no longer rolls itself back by default.** `n8n_helm_atomic`
+is new and defaults to `false`; `cleanup_on_fail` is now always `false`. The
+Helm release has always run with both on before this release, so a failed
+upgrade was always rolled back automatically. That rollback restores
+Kubernetes objects but not the database, so once an n8n 3.x pod has started,
+it would bring n8n 2.x pods back on a database they cannot run on. Now a
+failed upgrade fails the apply and leaves the release as it is; inspect it,
+then fix the cause and apply again, or follow [Rolling back](#rolling-back).
+Do not set `n8n_helm_atomic = true` for this upgrade. Once you are on n8n
+3.x, set it to `true` to get the old automatic-rollback behavior back for
+upgrades that carry no one-way migration. On `hashicorp/helm` 3.3.0 (this
+module's pin), a failed *first* install with `atomic = false` is not saved
+to Terraform state ([hashicorp/terraform-provider-helm#1886](https://github.com/hashicorp/terraform-provider-helm/issues/1886));
+see [`docs/troubleshooting.md`](./troubleshooting.md) for the `helm
+uninstall` recovery, or set `n8n_helm_atomic = true` for a first install to
+avoid it. The flag covers the n8n release only; the KEDA controller release
+stays atomic.
+
+**JavaScript Code node tasks stop after 60 seconds.** `n8n_task_runner_timeout`
+is new and defaults to `null`, so n8n 3.0's own default (60 seconds) applies
+instead of the 300-second default n8n 2.x shipped. Python tasks already
+stopped at 60 seconds on n8n 2.x. Set `n8n_task_runner_timeout = 300` to keep
+the 2.x JavaScript limit; the module then sends it to both the n8n process
+(`env.shared`) and the task-runner sidecar (`env.taskRunner`), because both
+apply the limit.
+
+**Pruning can only be turned off with `n8n_pruning_enabled = false`.**
+`n8n_pruning_enabled` is new and defaults to `true`, matching the module's
+previous hardcoded behavior. Chart 2.0 computes `EXECUTIONS_DATA_PRUNE` from
+`executions.pruning.enabled` and fails the render on a duplicate, so a
+caller who set `EXECUTIONS_DATA_PRUNE = "false"` through `n8n_extra_env` on
+chart `1.x` must move it to `n8n_pruning_enabled = false` in the same
+change, or pruning turns on and starts deleting executions older than
+`n8n_pruning_max_age` or beyond `n8n_pruning_max_count`.
 
 **`n8n_worker_pools` deployments cannot adopt this release at all.**
 `worker-pools.tf` still sends `workerGroups[].extraEnv` in the chart's
@@ -468,7 +506,10 @@ because its environment moves into the new per-component ConfigMaps.
 **Rolling back to the `0.2.x` line** (chart `1.16.0`, n8n 2.x) needs a
 database restore if any n8n 3.x pod started; follow the
 [general rollback procedure](#rolling-back). `n8n_execution_concurrency_limit`
-defaulted to `100` there too, so no change is needed to it.
+defaulted to `100` there too, so no change is needed to it. `n8n_helm_atomic`,
+`n8n_task_runner_timeout`, and `n8n_pruning_enabled` do not exist on `0.2.x`;
+remove them from your configuration (the module there always ran `atomic =
+true`, sent no task-runner timeout override, and always pruned).
 
 ## Moving from chart 1.13.0 to 1.14.0
 
@@ -624,8 +665,9 @@ receive neither #201 nor #179 until a new preview build exists.
    replacement main is Ready; plan a window (see
    [`docs/topology-maintenance.md`](./topology-maintenance.md)).
 4. Take a PostgreSQL Flexible Server on-demand backup or equivalent
-   external-database backup. Helm's `atomic` rollback restores Kubernetes
-   objects, not database migrations.
+   external-database backup. A Helm rollback (by hand, or automatically with
+   `n8n_helm_atomic = true`) restores Kubernetes objects, not database
+   migrations.
 
 ## Bumping
 
@@ -659,6 +701,11 @@ application, and task-runner tags and apply. See n8n's
 [reverting an upgrade](https://docs.n8n.io/deploy/host-n8n/install-options/install-with-npm/#reverting-an-upgrade)
 guidance.
 
-`helm_release.n8n` runs with `atomic = true`, so a failed upgrade rolls the
-release back on its own; if it is left in `pending-rollback`, unstick the
+With the default `n8n_helm_atomic = false`, a failed upgrade leaves the
+release `failed` rather than rolling back on its own: fix the cause and
+apply again (watch for `Provider produced inconsistent result after apply`,
+harmless once `helm history` shows the upgrade `deployed` — see
+[`docs/troubleshooting.md`](./troubleshooting.md)), or roll it back by hand
+with `helm rollback`. With `n8n_helm_atomic = true`, Helm rolls a failed
+upgrade back on its own; if it is left in `pending-rollback`, unstick the
 release with `helm rollback` before the next `terraform apply`.

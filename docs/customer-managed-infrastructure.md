@@ -949,10 +949,11 @@ change during the switch, and rotate in a separate apply:
    plans, and backups of either. Rotate it once on the new path, as
    described in the next section.
 
-If the Helm upgrade in step 3 fails, `atomic = true` rolls the release back
-to the previous pod template, which references `n8n-db-secret`. That Secret
-was already destroyed, so new and restarted pods fail with
-`CreateContainerConfigError`. The server still accepts the current
+If the Helm upgrade in step 3 fails, the release is left `failed` with the
+default `n8n_helm_atomic = false` (with `n8n_helm_atomic = true`, Helm rolls
+it back to the previous pod template instead), which references
+`n8n-db-secret`. That Secret was already destroyed, so new and restarted
+pods fail with `CreateContainerConfigError`. The server still accepts the current
 password, so recover by recreating `n8n-db-secret` from your Secret, then
 fixing the cause of the failure and running a freshly reviewed plan and
 apply again:
@@ -1062,9 +1063,10 @@ and apply a plan file as in the switch-over steps, do it in a maintenance
 window, and confirm n8n reconnects. Keep your own
 Secret and its source version until then.
 
-If the Helm upgrade fails, `atomic = true` rolls the release back to pods
-that read your Secret, which still holds the previous password, while the
-server already has the generated one. `n8n-db-secret` already holds the
+If the Helm upgrade fails, the release is left `failed` with the default
+`n8n_helm_atomic = false` (with `n8n_helm_atomic = true`, Helm rolls the
+release back instead) to pods that read your Secret, which still holds the
+previous password, while the server already has the generated one. `n8n-db-secret` already holds the
 generated password, so the fastest recovery is to fix the cause of the
 failure and run a freshly reviewed plan and apply again. Restoring an earlier Terraform state or
 rolling Helm back does not restore the previous database password. After

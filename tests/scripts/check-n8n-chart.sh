@@ -252,6 +252,9 @@ export_values worker_pause "$tmp/worker-pause-values.json"
 echo "== Rendering offline license activation values fixture (N8N_LICENSE_CERT) =="
 export_values license_cert "$tmp/license-cert-values.json"
 
+echo "== Rendering task-runner timeout and pruning-off values fixture (issue #97) =="
+export_values runner_timeout_and_pruning "$tmp/runner-timeout-pruning-values.json"
+
 for template in deployment-main deployment-worker deployment-webhook-processor hpa-main pdb scaledobject-worker; do
   render "$tmp/multi-main-values.json" multi-main "$template"
 done
@@ -308,6 +311,8 @@ render "$tmp/worker-pause-values.json" worker-pause scaledobject-worker
 for template in deployment-main deployment-worker deployment-webhook-processor; do
   render "$tmp/license-cert-values.json" license-cert "$template"
 done
+
+render_configmaps "$tmp/runner-timeout-pruning-values.json" runner-timeout-pruning
 
 if [[ "$worker_pools_renderable" == true ]]; then
   # Against the preview chart: Helm's schema validation runs on every one of
@@ -817,6 +822,39 @@ for template in deployment-main deployment-worker deployment-webhook-processor; 
   ' "$tmp/license-cert-${template}.json" >/dev/null \
     || { echo "FAIL: ${template} must not render N8N_LICENSE_ACTIVATION_KEY on the offline-certificate path" >&2; exit 1; }
 done
+
+echo "== Verify task-runner timeout and execution pruning manifests (issue #97) =="
+
+# Default fixture (n8n_task_runner_timeout null, n8n_pruning_enabled true):
+# N8N_RUNNERS_TASK_TIMEOUT must appear in neither the shared nor the
+# task-runner ConfigMap, and EXECUTIONS_DATA_PRUNE (chart-computed from
+# executions.pruning.enabled) must be "true" on both main and worker, where
+# the chart renders the executions.* keys.
+jq -e '.data | has("N8N_RUNNERS_TASK_TIMEOUT") | not' "$tmp/multi-main-configmap-shared.json" >/dev/null \
+  || { echo "FAIL: the default fixture (n8n_task_runner_timeout null) unexpectedly renders N8N_RUNNERS_TASK_TIMEOUT in the shared ConfigMap" >&2; exit 1; }
+jq -e '.data | has("N8N_RUNNERS_TASK_TIMEOUT") | not' "$tmp/multi-main-configmap-taskRunner.json" >/dev/null \
+  || { echo "FAIL: the default fixture (n8n_task_runner_timeout null) unexpectedly renders N8N_RUNNERS_TASK_TIMEOUT in the task-runner ConfigMap" >&2; exit 1; }
+for component in main worker; do
+  jq -e '.data.EXECUTIONS_DATA_PRUNE == "true"' "$tmp/multi-main-configmap-${component}.json" >/dev/null \
+    || { echo "FAIL: the default fixture (n8n_pruning_enabled true) must render EXECUTIONS_DATA_PRUNE=true in the ${component} ConfigMap" >&2; exit 1; }
+done
+echo "PASS: the default fixture omits N8N_RUNNERS_TASK_TIMEOUT and prunes by default"
+
+# runner_timeout_and_pruning fixture (n8n_task_runner_timeout = 900,
+# n8n_pruning_enabled = false): N8N_RUNNERS_TASK_TIMEOUT must reach both the
+# shared ConfigMap (every n8n container) and the task-runner ConfigMap (the
+# runner sidecar applies the limit too), and EXECUTIONS_DATA_PRUNE must flip
+# to "false" on both main and worker -- the only way to turn pruning off now
+# that chart 2.0 rejects it in n8n_extra_env.
+jq -e '.data.N8N_RUNNERS_TASK_TIMEOUT == "900"' "$tmp/runner-timeout-pruning-configmap-shared.json" >/dev/null \
+  || { echo "FAIL: n8n_task_runner_timeout=900 must render N8N_RUNNERS_TASK_TIMEOUT=900 in the shared ConfigMap" >&2; exit 1; }
+jq -e '.data.N8N_RUNNERS_TASK_TIMEOUT == "900"' "$tmp/runner-timeout-pruning-configmap-taskRunner.json" >/dev/null \
+  || { echo "FAIL: n8n_task_runner_timeout=900 must render N8N_RUNNERS_TASK_TIMEOUT=900 in the task-runner ConfigMap" >&2; exit 1; }
+for component in main worker; do
+  jq -e '.data.EXECUTIONS_DATA_PRUNE == "false"' "$tmp/runner-timeout-pruning-configmap-${component}.json" >/dev/null \
+    || { echo "FAIL: n8n_pruning_enabled=false must render EXECUTIONS_DATA_PRUNE=false in the ${component} ConfigMap" >&2; exit 1; }
+done
+echo "PASS: n8n_task_runner_timeout reaches env.shared and env.taskRunner, and n8n_pruning_enabled=false renders EXECUTIONS_DATA_PRUNE=false"
 
 echo
 echo "PASS: check-n8n-chart.sh (chart ${chart_version})"

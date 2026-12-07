@@ -218,9 +218,19 @@ resource "kubernetes_secret_v1" "n8n_ca_bundle" {
 # The chart is pinned to 1.16.0 (see var.n8n_chart_version for the delta
 # since 1.11.0). The application and task-runner images share one n8n
 # version, n8n_image_tag when set, else the chart's appVersion, so storage and
-# runner protocol changes cannot drift between pod families. Explicit multiMain.setup, wait, atomic, cleanup, and timeout
-# settings preserve the migration-leader and rollback safeguards from the
-# former workload tier.
+# runner protocol changes cannot drift between pod families. Explicit
+# multiMain.setup, wait, and timeout settings preserve the migration-leader
+# and rollback safeguards from the former workload tier. atomic
+# (var.n8n_helm_atomic, default false) is opt-in: Helm's own rollback
+# restores Kubernetes objects but never the database, so an automatic
+# rollback after a one-way migration such as n8n 3.0's can start an older
+# n8n on a schema it cannot run on. With atomic off, a failed install or
+# upgrade fails the apply and leaves the release for the caller to fix
+# forward or roll back by hand (docs/upgrading-n8n.md#rolling-back;
+# docs/troubleshooting.md for the hashicorp/helm 3.3.0 failed-first-install
+# recovery). cleanup_on_fail stays off unconditionally: it runs before any
+# rollback and would delete objects the updated Deployments already
+# reference, which an atomic rollback removes anyway.
 resource "helm_release" "n8n" {
   name            = "n8n"
   repository      = var.n8n_chart_repository
@@ -229,8 +239,8 @@ resource "helm_release" "n8n" {
   namespace       = local.n8n_namespace
   wait            = true
   timeout         = var.n8n_helm_timeout
-  atomic          = true
-  cleanup_on_fail = true
+  atomic          = var.n8n_helm_atomic
+  cleanup_on_fail = false
 
   values = [yamlencode(merge({
     image = merge(
@@ -432,7 +442,7 @@ resource "helm_release" "n8n" {
         saveManualExecutions = var.n8n_executions_data_save_manual_executions
       }
       pruning = {
-        enabled            = true
+        enabled            = var.n8n_pruning_enabled
         maxAge             = var.n8n_pruning_max_age
         maxCount           = var.n8n_pruning_max_count
         hardDeleteBuffer   = 1
@@ -488,6 +498,13 @@ resource "helm_release" "n8n" {
           N8N_RUNNERS_TASK_REQUEST_TIMEOUT        = tostring(var.n8n_task_runner_request_timeout)
           N8N_LICENSE_DETACH_FLOATING_ON_SHUTDOWN = tostring(var.n8n_license_detach_floating_on_shutdown)
         },
+        # Task-runner timeout (issue #97, parity with terraform-aws-n8n
+        # #224). Null (the default) sends neither this entry nor the
+        # env.taskRunner one below, so n8n's own default applies (60s on
+        # n8n 3.x). When set, the runner sidecar applies the limit too and
+        # env.shared does not reach it, so the same value is repeated in
+        # env.taskRunner.
+        var.n8n_task_runner_timeout == null ? {} : { N8N_RUNNERS_TASK_TIMEOUT = tostring(var.n8n_task_runner_timeout) },
         # PostgreSQL connection/health-check runtime tuning (section 3).
         # Null inputs contribute no entries and retain n8n's pinned
         # defaults.
@@ -635,6 +652,12 @@ resource "helm_release" "n8n" {
         EXECUTIONS_DATA_SAVE_ON_PROGRESS       = tostring(var.n8n_executions_data_save_on_progress)
         EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS = tostring(var.n8n_executions_data_save_manual_executions)
       }
+
+      # env.taskRunner reaches the task-runner sidecar only; env.shared does
+      # not. Inert (empty) by default: n8n_task_runner_timeout is null, so
+      # this stays {} and the runner keeps n8n's own default. See the
+      # env.shared entry above for the companion value.
+      taskRunner = var.n8n_task_runner_timeout == null ? {} : { N8N_RUNNERS_TASK_TIMEOUT = tostring(var.n8n_task_runner_timeout) }
     }
 
     lifecycle = {

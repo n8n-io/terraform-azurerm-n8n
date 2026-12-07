@@ -124,11 +124,13 @@ on the apply that selects `verify-ca` or `verify-full`.
 
 If a new bundle does not cover the certificate chain the server presents, the
 new pods cannot connect and the Helm upgrade fails when it reaches
-`n8n_helm_timeout` (600 seconds by default). `atomic = true` then rolls the
-release back. The rollback restores the previous CA and the previous
-Deployment specification, so the pods Kubernetes creates afterwards use the
-working CA and connect without another apply. Set `postgres_ssl_ca_pem` back
-to the working bundle before the next apply.
+`n8n_helm_timeout` (600 seconds by default). With the default
+`n8n_helm_atomic = false`, the release is left `failed` with the new CA; set
+`postgres_ssl_ca_pem` back to the working bundle and apply again. With
+`n8n_helm_atomic = true`, Helm rolls the release back by itself: the
+rollback restores the previous CA and the previous Deployment
+specification, so the pods Kubernetes creates afterwards use the working CA
+and connect without another apply.
 
 What stays available while the failing upgrade runs depends on the topology:
 

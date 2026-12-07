@@ -2856,9 +2856,10 @@ run "rejects_malformed_postgres_managed_ssl_mode" {
 
 # The CA reaches n8n through the chart-native database.ssl.ca value, which the
 # chart renders into its ConfigMap as DB_POSTGRESDB_SSL_CA. Keeping it inside
-# the Helm release is what lets a failed upgrade's atomic rollback restore the
-# previous CA, so no module-managed Secret, volume, mount, _FILE entry, or
-# extra checksum annotation may render.
+# the Helm release is what lets a Helm rollback of a failed upgrade (by hand,
+# or automatically with n8n_helm_atomic = true) restore the previous CA, so
+# no module-managed Secret, volume, mount, _FILE entry, or extra checksum
+# annotation may render.
 run "postgres_ssl_ca_pem_reaches_the_chart_with_ssl_enabled" {
   command = plan
 
@@ -4232,8 +4233,8 @@ run "controllers_and_base_n8n_release_in_plan" {
   }
 
   assert {
-    condition     = helm_release.n8n.wait && helm_release.n8n.atomic && helm_release.n8n.cleanup_on_fail && helm_release.n8n.timeout == 600
-    error_message = "The n8n release must preserve wait, atomic, cleanup-on-fail, and the 600-second timeout."
+    condition     = helm_release.n8n.wait && !helm_release.n8n.atomic && !helm_release.n8n.cleanup_on_fail && helm_release.n8n.timeout == 600
+    error_message = "The n8n release must wait for the rollout at the 600-second timeout, and default to atomic = false / cleanup_on_fail = false (n8n_helm_atomic, issue #97)."
   }
 
   assert {
