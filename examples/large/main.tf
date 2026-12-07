@@ -202,6 +202,11 @@ module "n8n" {
   aks_sku_tier                 = local.tier.aks_sku_tier
   aks_api_authorized_ip_ranges = var.aks_api_authorized_ip_ranges
 
+  aks_automatic_upgrade_channel       = var.aks_automatic_upgrade_channel
+  aks_node_os_upgrade_channel         = var.aks_node_os_upgrade_channel
+  aks_maintenance_window_auto_upgrade = var.aks_maintenance_window_auto_upgrade
+  aks_maintenance_window_node_os      = var.aks_maintenance_window_node_os
+
   create_database            = false
   postgres_external_host     = "${kubernetes_service.pgbouncer.metadata[0].name}.${kubernetes_namespace.pgbouncer.metadata[0].name}.svc.cluster.local"
   postgres_external_port     = 5432

@@ -64,6 +64,16 @@ ALLOW=$(cat <<'EOF_ALLOW'
 # (PR #87): only it passes the input through, so its false path can be
 # tested live.
 -aks_node_pools_follow_cluster_version|medium large split-ingress worker-pools customer-managed-cluster customer-managed-redis customer-managed-storage customer-managed-everything
+# examples/small, medium, large, split-ingress, worker-pools,
+# customer-managed-redis, and customer-managed-storage all create their own
+# AKS cluster (create_aks = true, the default) and expose the AKS
+# platform-initiated upgrade inputs (issue #95). customer-managed-cluster and
+# customer-managed-everything set create_aks = false, so the inputs would
+# have no effect there; they deliberately leave them out.
+-aks_automatic_upgrade_channel|customer-managed-cluster customer-managed-everything
+-aks_node_os_upgrade_channel|customer-managed-cluster customer-managed-everything
+-aks_maintenance_window_auto_upgrade|customer-managed-cluster customer-managed-everything
+-aks_maintenance_window_node_os|customer-managed-cluster customer-managed-everything
 # split-ingress's own two-gateway topology inputs.
 +admin_allowed_cidr_blocks|split-ingress
 +create_webhook_waf_policy|split-ingress

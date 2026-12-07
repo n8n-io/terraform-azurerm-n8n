@@ -280,6 +280,11 @@ module "n8n" {
   aks_node_vm_size             = var.aks_node_vm_size
   aks_availability_zones       = var.aks_availability_zones
 
+  aks_automatic_upgrade_channel       = var.aks_automatic_upgrade_channel
+  aks_node_os_upgrade_channel         = var.aks_node_os_upgrade_channel
+  aks_maintenance_window_auto_upgrade = var.aks_maintenance_window_auto_upgrade
+  aks_maintenance_window_node_os      = var.aks_maintenance_window_node_os
+
   create_blob_storage                   = false
   existing_blob_storage_account_name    = azurerm_storage_account.existing.name
   existing_blob_container_name          = azurerm_storage_container.existing.name

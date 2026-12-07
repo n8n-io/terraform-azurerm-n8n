@@ -465,6 +465,27 @@ run "aks_cluster_resources_in_plan" {
     condition     = length(azurerm_role_assignment.aks_cluster_vnet_network_contributor) == 0
     error_message = "azurerm_role_assignment.aks_cluster_vnet_network_contributor must not exist by default."
   }
+
+  # ── AKS platform-initiated upgrades (issue #95) ──────────────────────────
+  assert {
+    condition     = azurerm_kubernetes_cluster.n8n[0].automatic_upgrade_channel == null
+    error_message = "automatic_upgrade_channel must be omitted (null) by default (var.aks_automatic_upgrade_channel's default)."
+  }
+
+  assert {
+    condition     = azurerm_kubernetes_cluster.n8n[0].node_os_upgrade_channel == null
+    error_message = "node_os_upgrade_channel must be omitted (null) by default (var.aks_node_os_upgrade_channel's default); Azure applies its own \"NodeImage\" default server-side."
+  }
+
+  assert {
+    condition     = length(azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade) == 0
+    error_message = "maintenance_window_auto_upgrade block must be omitted by default (var.aks_maintenance_window_auto_upgrade's default null)."
+  }
+
+  assert {
+    condition     = length(azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os) == 0
+    error_message = "maintenance_window_node_os block must be omitted by default (var.aks_maintenance_window_node_os's default null)."
+  }
 }
 
 # ── AKS node pool Kubernetes version (issue #85) ─────────────────────────────
@@ -597,6 +618,356 @@ run "warns_when_aks_node_pools_follow_cluster_version_is_inert_on_existing_clust
   }
 
   expect_failures = [check.aks_tuning_requires_module_managed_aks]
+}
+
+# ── AKS platform-initiated upgrades (issue #95) ───────────────────────────
+
+run "warns_when_new_aks_upgrade_inputs_are_inert_on_existing_cluster" {
+  command = plan
+
+  variables {
+    create_aks                                   = false
+    create_ingress                               = false
+    existing_aks_cluster_name                    = "shared-aks"
+    existing_aks_resource_group_name             = "shared-aks-rg"
+    existing_aks_cluster_prerequisites_confirmed = true
+    aks_automatic_upgrade_channel                = "patch"
+    aks_node_os_upgrade_channel                  = "SecurityPatch"
+    aks_maintenance_window_auto_upgrade = {
+      frequency = "Daily"
+      interval  = 1
+      duration  = 4
+    }
+    aks_maintenance_window_node_os = {
+      frequency = "Daily"
+      interval  = 1
+      duration  = 4
+    }
+  }
+
+  assert {
+    condition     = length(azurerm_kubernetes_cluster.n8n) == 0
+    error_message = "create_aks = false must manage no cluster, so the new upgrade-channel/maintenance-window inputs have nothing to act on."
+  }
+
+  expect_failures = [check.aks_tuning_requires_module_managed_aks]
+}
+
+run "renders_valid_aks_automatic_upgrade_channel" {
+  command = plan
+
+  variables {
+    create_ingress                = false
+    aks_automatic_upgrade_channel = "stable"
+  }
+
+  assert {
+    condition     = azurerm_kubernetes_cluster.n8n[0].automatic_upgrade_channel == "stable"
+    error_message = "automatic_upgrade_channel must render the caller-supplied aks_automatic_upgrade_channel value."
+  }
+}
+
+run "rejects_invalid_aks_automatic_upgrade_channel" {
+  command = plan
+
+  variables {
+    aks_automatic_upgrade_channel = "fast"
+  }
+
+  expect_failures = [
+    var.aks_automatic_upgrade_channel,
+  ]
+}
+
+run "rejects_aks_automatic_upgrade_channel_with_pinned_exact_patch" {
+  command = plan
+
+  variables {
+    aks_automatic_upgrade_channel = "patch"
+    aks_kubernetes_version        = "1.36.5"
+  }
+
+  expect_failures = [
+    var.aks_automatic_upgrade_channel,
+  ]
+}
+
+run "accepts_aks_node_image_channel_with_pinned_exact_patch" {
+  command = plan
+
+  variables {
+    create_ingress                = false
+    aks_automatic_upgrade_channel = "node-image"
+    aks_node_os_upgrade_channel   = "NodeImage"
+    aks_kubernetes_version        = "1.36.5"
+  }
+
+  assert {
+    condition     = azurerm_kubernetes_cluster.n8n[0].automatic_upgrade_channel == "node-image" && azurerm_kubernetes_cluster.n8n[0].kubernetes_version == "1.36.5"
+    error_message = "aks_automatic_upgrade_channel = \"node-image\" must accept an exact patch pin: that channel never moves kubernetes_version, so the minor-alias requirement does not apply to it."
+  }
+}
+
+run "renders_valid_aks_node_os_upgrade_channel" {
+  command = plan
+
+  variables {
+    create_ingress              = false
+    aks_node_os_upgrade_channel = "SecurityPatch"
+  }
+
+  assert {
+    condition     = azurerm_kubernetes_cluster.n8n[0].node_os_upgrade_channel == "SecurityPatch"
+    error_message = "node_os_upgrade_channel must render the caller-supplied aks_node_os_upgrade_channel value."
+  }
+}
+
+run "rejects_invalid_aks_node_os_upgrade_channel" {
+  command = plan
+
+  variables {
+    aks_node_os_upgrade_channel = "Weekly"
+  }
+
+  expect_failures = [
+    var.aks_node_os_upgrade_channel,
+  ]
+}
+
+run "rejects_aks_node_os_upgrade_channel_mismatched_with_node_image_channel" {
+  command = plan
+
+  variables {
+    aks_automatic_upgrade_channel = "node-image"
+    aks_node_os_upgrade_channel   = "Unmanaged"
+  }
+
+  expect_failures = [
+    var.aks_node_os_upgrade_channel,
+  ]
+}
+
+run "renders_valid_aks_maintenance_window_auto_upgrade" {
+  command = plan
+
+  variables {
+    create_ingress = false
+    aks_maintenance_window_auto_upgrade = {
+      frequency   = "Weekly"
+      interval    = 1
+      duration    = 4
+      day_of_week = "Monday"
+      start_time  = "02:00"
+      utc_offset  = "+00:00"
+      not_allowed = [
+        { start = "2027-01-01T00:00:00Z", end = "2027-01-02T00:00:00Z" },
+      ]
+    }
+  }
+
+  assert {
+    condition = (
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].frequency == "Weekly" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].interval == 1 &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].duration == 4 &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].day_of_week == "Monday" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].start_time == "02:00" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].utc_offset == "+00:00"
+    )
+    error_message = "maintenance_window_auto_upgrade must render every caller-supplied field of aks_maintenance_window_auto_upgrade."
+  }
+
+  assert {
+    condition = azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].not_allowed == toset([
+      { start = "2027-01-01T00:00:00Z", end = "2027-01-02T00:00:00Z" },
+    ])
+    error_message = "maintenance_window_auto_upgrade.not_allowed must render the caller-supplied spans."
+  }
+}
+
+run "rejects_invalid_aks_maintenance_window_auto_upgrade_frequency" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency = "Monthly"
+      interval  = 1
+      duration  = 4
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_non_positive_aks_maintenance_window_auto_upgrade_interval" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency = "Daily"
+      interval  = 0
+      duration  = 4
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_out_of_range_aks_maintenance_window_auto_upgrade_duration" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency = "Daily"
+      interval  = 1
+      duration  = 25
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_weekly_without_day_of_week" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency = "Weekly"
+      interval  = 1
+      duration  = 4
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_absolute_monthly_without_day_of_month" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency = "AbsoluteMonthly"
+      interval  = 1
+      duration  = 4
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_relative_monthly_without_week_index" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency   = "RelativeMonthly"
+      interval    = 1
+      duration    = 4
+      day_of_week = "Monday"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_malformed_aks_maintenance_window_auto_upgrade_start_time" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "2am"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_malformed_aks_maintenance_window_auto_upgrade_not_allowed_timestamp" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency = "Daily"
+      interval  = 1
+      duration  = 4
+      not_allowed = [
+        { start = "not-a-timestamp", end = "2027-01-02T00:00:00Z" },
+      ]
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "renders_valid_aks_maintenance_window_node_os" {
+  command = plan
+
+  variables {
+    create_ingress = false
+    aks_maintenance_window_node_os = {
+      frequency   = "RelativeMonthly"
+      interval    = 1
+      duration    = 8
+      day_of_week = "Sunday"
+      week_index  = "First"
+      utc_offset  = "-05:00"
+    }
+  }
+
+  assert {
+    condition = (
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].frequency == "RelativeMonthly" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].week_index == "First" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].day_of_week == "Sunday" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].utc_offset == "-05:00"
+    )
+    error_message = "maintenance_window_node_os must render every caller-supplied field of aks_maintenance_window_node_os."
+  }
+}
+
+run "rejects_invalid_aks_maintenance_window_node_os_frequency" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency = "Monthly"
+      interval  = 1
+      duration  = 4
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "aks_kubernetes_version_within_documented_support_floor_warns_below_the_floor" {
+  command = plan
+
+  variables {
+    aks_kubernetes_version = "1.30"
+  }
+
+  expect_failures = [check.aks_kubernetes_version_within_documented_support_floor]
 }
 
 run "aks_api_authorized_ranges_render_when_supplied" {

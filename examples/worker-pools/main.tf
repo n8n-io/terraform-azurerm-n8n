@@ -275,6 +275,11 @@ module "n8n" {
   aks_availability_zones       = local.tier.aks_availability_zones
   aks_api_authorized_ip_ranges = var.aks_api_authorized_ip_ranges
 
+  aks_automatic_upgrade_channel       = var.aks_automatic_upgrade_channel
+  aks_node_os_upgrade_channel         = var.aks_node_os_upgrade_channel
+  aks_maintenance_window_auto_upgrade = var.aks_maintenance_window_auto_upgrade
+  aks_maintenance_window_node_os      = var.aks_maintenance_window_node_os
+
   pg_sku_name              = local.tier.pg_sku_name
   pg_storage_mb            = local.tier.pg_storage_mb
   pg_backup_retention_days = local.tier.pg_backup_retention_days

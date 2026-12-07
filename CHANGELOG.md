@@ -211,6 +211,23 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   resource changes. Verified live against the module-managed Azure Managed
   Redis (TLS with the access key), where the check named the leader pod. Not
   yet run against an external Redis endpoint (`create_redis = false`).
+- `aks_automatic_upgrade_channel`, `aks_node_os_upgrade_channel`,
+  `aks_maintenance_window_auto_upgrade`, and `aks_maintenance_window_node_os`:
+  opt-in AKS auto-upgrade channel, node-OS-image channel, and maintenance
+  windows for each. All four are `null`/unset by default, matching current
+  behavior exactly (no plan change for an existing caller). `aks_kubernetes_version`'s
+  description now links the AKS supported-versions policy and the
+  platform-initiated upgrade advisory (Azure Service Health 6H03-S40,
+  effective 2027-06-01), and a new advisory `check` warns when it is pinned
+  below a documented minimum supported minor. See
+  [`docs/upgrading-kubernetes.md`](./docs/upgrading-kubernetes.md) (new) and
+  [`docs/troubleshooting.md`](./docs/troubleshooting.md#terraform-plan-wants-to-downgrade-the-kubernetes-version-after-an-aks-platform-upgrade)
+  ([#95](https://github.com/n8n-io/terraform-azurerm-n8n/issues/95)). Exposed
+  as passthroughs in every example whose own AKS cluster is module-managed
+  (`examples/small`, `medium`, `large`, `split-ingress`, `worker-pools`,
+  `customer-managed-redis`, `customer-managed-storage`);
+  `customer-managed-cluster` and `customer-managed-everything` set
+  `create_aks = false` and omit them, since they would have no effect there.
 
 ## [0.2.0] - 2026-11-12
 
