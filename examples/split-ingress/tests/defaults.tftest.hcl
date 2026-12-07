@@ -88,10 +88,10 @@ run "split_ingress_plan" {
   # and there must be no catch-all rule.
   assert {
     condition = alltrue([
-      for prefix in ["/webhook", "/webhook-waiting", "/form", "/form-waiting", "/mcp"] :
+      for prefix in ["/webhook", "/webhook-waiting", "/form", "/form-waiting", "/mcp", "/webhook-waiting-slack", "/webhook-waiting-telegram"] :
       contains([for p in kubernetes_ingress_v1.webhook_public.spec[0].rule[0].http[0].path : p.path], prefix)
     ])
-    error_message = "The public Ingress must route all five webhook prefixes."
+    error_message = "The public Ingress must route every webhook path the module exposes, the Slack and Telegram callback paths included."
   }
 
   assert {
@@ -114,7 +114,7 @@ run "split_ingress_plan" {
   # catch-all, or an in-VNet webhook delivery silently hits the editor SPA.
   assert {
     condition = alltrue([
-      for prefix in ["/webhook", "/webhook-waiting", "/form", "/form-waiting", "/mcp"] :
+      for prefix in ["/webhook", "/webhook-waiting", "/form", "/form-waiting", "/mcp", "/webhook-waiting-slack", "/webhook-waiting-telegram"] :
       length([
         for p in kubernetes_ingress_v1.admin_internal.spec[0].rule[0].http[0].path :
         p if p.path == prefix && p.backend[0].service[0].name == "n8n-webhook-processor"

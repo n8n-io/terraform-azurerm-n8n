@@ -211,7 +211,7 @@ private-only Application Gateway, subnet NSG, WAF policy, AGIC permissions,
 and Kubernetes Ingress. `create_ingress = false` must also remove the AKS
 AGIC addon while preserving the resource-derived service-discovery outputs.
 Keep the three `local.n8n_test_webhook_path_prefixes` entries (main
-Service) before all five `local.n8n_webhook_path_prefixes` entries (webhook
+Service) before all seven `local.n8n_webhook_path_prefixes` entries (webhook
 processors) before `/` for every host: AGIC renders `Prefix` rules as
 string-prefix patterns and Application Gateway evaluates them in declared
 order, so `/webhook*` would otherwise capture `/webhook-test`. Do not add

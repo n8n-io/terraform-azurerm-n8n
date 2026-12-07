@@ -372,7 +372,7 @@ resource "kubectl_manifest" "appgw_rewrite_xff" {
 
 # ── AGIC-managed Kubernetes Ingress ──────────────────────────────────────────
 # For every host, the three editor test-mode prefixes are declared first and
-# target the main Service, then all five production webhook prefixes target
+# target the main Service, then all seven production webhook paths target
 # the webhook processors, then the catch-all targets main. AGIC renders
 # Prefix rules as string-prefix patterns (`/webhook*` also matches
 # `/webhook-test`), and Application Gateway evaluates them in declared order,

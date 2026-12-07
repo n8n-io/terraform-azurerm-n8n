@@ -4392,8 +4392,16 @@ run "base_release_outputs_match_chart_service_contract" {
   }
 
   assert {
-    condition     = toset(output.n8n_webhook_path_prefixes) == toset(["/webhook", "/webhook-waiting", "/form", "/form-waiting", "/mcp"])
-    error_message = "The webhook path output must include every endpoint family disabled on main pods."
+    condition     = tolist(output.n8n_webhook_path_prefixes) == tolist(["/webhook", "/webhook-waiting", "/form", "/form-waiting", "/mcp", "/webhook-waiting-slack", "/webhook-waiting-telegram"])
+    error_message = "The webhook path output must match, in this order, the endpoint families and callback paths disabled on main pods. Append new entries; do not reorder."
+  }
+
+  assert {
+    condition = alltrue([
+      for path in ["/webhook-waiting-slack", "/webhook-waiting-telegram"] :
+      contains(output.n8n_webhook_path_prefixes, path)
+    ])
+    error_message = "The Slack and Telegram HITL callbacks need their own entries: /webhook-waiting does not match /webhook-waiting-slack or /webhook-waiting-telegram on controllers that match whole path elements."
   }
 
   assert {
@@ -8112,7 +8120,7 @@ run "every_ingress_host_routes_all_webhook_prefixes_before_main" {
       for rule in kubernetes_ingress_v1.n8n[0].spec[0].rule :
       [for path in rule.http[0].path : path.path] == concat(local.n8n_test_webhook_path_prefixes, local.n8n_webhook_path_prefixes, ["/"])
     ])
-    error_message = "Every host must declare the three test-mode prefixes, then all five webhook prefixes, then the main-service catch-all."
+    error_message = "Every host must declare the three test-mode prefixes, then every webhook path, then the main-service catch-all."
   }
 
   assert {

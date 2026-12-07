@@ -151,7 +151,7 @@ run "customer_managed_cluster_plan" {
 
   assert {
     condition = alltrue([
-      for prefix in ["/webhook", "/webhook-waiting", "/form", "/form-waiting", "/mcp"] :
+      for prefix in ["/webhook", "/webhook-waiting", "/form", "/form-waiting", "/mcp", "/webhook-waiting-slack", "/webhook-waiting-telegram"] :
       length([
         for p in kubernetes_ingress_v1.n8n.spec[0].rule[0].http[0].path :
         p if p.path == prefix && p.backend[0].service[0].name == "n8n-webhook-processor"

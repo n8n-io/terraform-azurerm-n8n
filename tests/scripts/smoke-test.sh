@@ -61,7 +61,8 @@
 #       `appgw.ingress.kubernetes.io/ssl-redirect = "true"`).
 #   16. Webhook route ownership: every prefix in
 #       `n8n_webhook_path_prefixes` (`/webhook`, `/webhook-waiting`,
-#       `/form`, `/form-waiting`, `/mcp`) routes to the
+#       `/form`, `/form-waiting`, `/mcp`, `/webhook-waiting-slack`,
+#       `/webhook-waiting-telegram`) routes to the
 #       webhook-processor Service, and `/` routes to the main Service.
 #
 #   ── Application + license ──────────────────────────────────────────────────
@@ -1325,7 +1326,7 @@ if [[ -n "$webhook_prefixes_json" ]]; then
     | python3 -c 'import sys, json; [print(p) for p in json.load(sys.stdin)]' 2>/dev/null)
 fi
 if [[ ${#WEBHOOK_PREFIXES[@]} -eq 0 ]]; then
-  WEBHOOK_PREFIXES=(/webhook /webhook-waiting /form /form-waiting /mcp)
+  WEBHOOK_PREFIXES=(/webhook /webhook-waiting /form /form-waiting /mcp /webhook-waiting-slack /webhook-waiting-telegram)
   info "n8n_webhook_path_prefixes output not found — using the module's default prefix set"
 fi
 
