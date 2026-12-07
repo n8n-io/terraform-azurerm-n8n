@@ -360,31 +360,44 @@ with a missing runner token.
    they always have (see
    [`docs/troubleshooting.md`](./troubleshooting.md#terraform-apply-n8n-ui-hangs-on-n8n-is-starting-up)).
 
+**`n8n_worker_pools` deployments cannot make this move yet.** `worker-pools.tf`
+still sends `workerGroups[].extraEnv` in the chart's pre-2.0 list shape,
+because chart 2.0 has not integrated `queueMode.workerGroups` with the new
+env maps ([#90](https://github.com/n8n-io/terraform-azurerm-n8n/issues/90)).
+Stay on `n8n_chart_version = "1.16.0"` with `n8n_worker_pools` set until a
+chart release carries both.
+
 **`config.extraEnv` becomes per-component maps** (chart decision 0012).
 The chart's single shared list, plus `queueMode.workerExtraEnv`, are
 replaced by `env.shared`, `env.worker`, and `env.webhookProcessor` flat
 `NAME: value` maps. `n8n.tf` builds these from the module's existing
-inputs; nothing user-facing changes except one pod roll, because every
-n8n pod's environment moves from `valueFrom` list entries into ConfigMaps
-the chart loads with `envFrom`. Two consequences of the move: a literal
+inputs. For every configuration other than `n8n_worker_pools` above,
+nothing user-facing changes except one pod roll, because every n8n pod's
+environment moves from `valueFrom` list entries into ConfigMaps the chart
+loads with `envFrom`. Two consequences of the move: a literal
 value such as `HTTPS_PROXY = "$(HTTP_PROXY)"` in `n8n_extra_env` no longer
 expands `$(HTTP_PROXY)` (Kubernetes only expands `$(VAR)` references inside
 explicit `env[].value` entries, not ConfigMap data), and anyone who can
-read ConfigMaps in the n8n namespace can read those literal values — use a
-`*_secret_ref` input instead of a plain extra-env entry for anything
-sensitive. `n8n_extra_env` and `n8n_worker_extra_env` also reject more
+read ConfigMaps in the n8n namespace can read those literal values. Use a dedicated
+`*_secret_ref` input only for credentials this module supports; there is no
+generic secret-backed extra-env input. `n8n_extra_env` and `n8n_worker_extra_env` also reject more
 names now: chart 2.0 fails its own render on a collision with a name it
 computes itself (`N8N_DEPLOYMENT_ARTIFACT` is the newly reserved one),
 where chart `1.x` silently let a second entry win.
 
-- **`n8n_worker_concurrency` is a tombstone.** The chart no longer renders
-  `queueMode.workerConcurrency` at all, and `executions.concurrency` is
-  also gone from the stable chart. `n8n_execution_concurrency_limit`
+- **`n8n_worker_concurrency` is a tombstone.** This module never sets
+  `queueMode.workerConcurrency` — the chart still renders it as a
+  `--concurrency` flag when non-null, but now defaults to `null` — and
+  the chart-native `executions.concurrency.productionLimit` this module
+  used to set is retired in the stable chart (it only existed on the
+  earlier `2.0.0-rc.1` tree). `n8n_execution_concurrency_limit`
   (default unchanged, `100`) now reaches workers as
   `N8N_CONCURRENCY_PRODUCTION_LIMIT` in the new `env.worker` map instead,
   emitted only when it is not `-1`; n8n uses it as each worker's
-  concurrency. `n8n_worker_concurrency` stays validated null-only (like
-  `n8n_available_binary_data_modes` before it); remove it from your
+  concurrency, and the chart's render fails only if
+  `queueMode.workerConcurrency` and that variable are both set, which
+  never happens here. `n8n_worker_concurrency` stays validated null-only
+  (like `n8n_available_binary_data_modes` before it); remove it from your
   configuration if you still have it set.
 - **`n8n_task_runner_python_enabled = false` now fails the plan.** Chart
   `2.0.0` removed `taskRunners.nativePythonRunner`: the runner image

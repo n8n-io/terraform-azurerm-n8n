@@ -3353,7 +3353,7 @@ run "connection_budget_counts_worker_pools" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools = [
       { name = "gpu", min_replicas = 1, max_replicas = 4 },
@@ -4533,7 +4533,7 @@ run "worker_pools_reject_proxy_hops_name" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools = [{
       name      = "gpu"
@@ -6055,7 +6055,7 @@ run "credentials_overwrite_secret_ref_rejects_pool_overwrite_env_conflict" {
     n8n_credentials_overwrite_secret_ref = {
       name = "n8n-credentials-overwrite"
     }
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools = [
       {
@@ -6857,7 +6857,7 @@ run "renders_legacy_webhook_url_for_pre_2_30_images" {
     # the chart version, but the chart-2.x precondition on helm_release.n8n
     # requires n8n 3.x for any numbered chart, so a pre-2.30 image needs the
     # prerelease exemption (worker-pools.tf's preview chart) to plan at all.
-    n8n_chart_version               = "1.11.0-preview.workerpools.1"
+    n8n_chart_version               = "2.0.0-preview.workerpools.1"
     n8n_binary_data_storage_mode    = "database"
     n8n_execution_data_storage_mode = "database"
     n8n_image_tag                   = "2.29.9-custom"
@@ -6882,7 +6882,7 @@ run "omits_legacy_webhook_url_from_2_30_0" {
   variables {
     # See renders_legacy_webhook_url_for_pre_2_30_images above for why a
     # pre-3.0 n8n_image_tag needs the prerelease exemption to plan at all.
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.30.0"
   }
 
@@ -7330,39 +7330,16 @@ run "warns_when_paused_worker_replica_count_is_inert" {
   expect_failures = [check.worker_keda_paused_replica_count_requires_pause]
 }
 
-# keda.worker.pause is silently ignored by charts older than 1.12.0, and 1.12.0
-# still renders the worker's spec.replicas, overriding a held count on the
-# next Helm upgrade. The worker-pools preview (1.11.0 line) must warn despite
-# its prerelease suffix.
-run "warns_when_worker_pause_uses_the_worker_pools_preview_chart" {
-  command = plan
-
-  variables {
-    n8n_image_tag         = "3.4.1"
-    n8n_chart_version     = "1.11.0-preview.workerpools.1"
-    n8n_worker_keda_pause = true
-  }
-
-  expect_failures = [check.worker_keda_pause_requires_a_supported_chart]
-}
-
-run "warns_when_worker_pause_uses_chart_1_12_0" {
-  command = plan
-
-  variables {
-    # A numbered 1.12.0 is no longer a valid n8n_chart_version (chart major
-    # 2 or higher is required); the prerelease form keeps this run's floor
-    # check (1.12 predates 1.13's keda.worker.pause fix) exercisable. An
-    # explicit n8n_image_tag keeps check.n8n_image_version_is_known quiet,
-    # since this chart is not the verified worker-pools preview.
-    n8n_chart_version     = "1.12.0-test.1"
-    n8n_image_tag         = "2.35.0"
-    n8n_worker_keda_pause = true
-  }
-
-  expect_failures = [check.worker_keda_pause_requires_a_supported_chart]
-}
-
+# keda.worker.pause's version floor (1.13.0) predates chart 2.0 by several
+# minors, and n8n_chart_version now rejects every chart below major 2 (no
+# prerelease exemption, variables.tf): no accepted n8n_chart_version on the
+# default repository can be numerically below that floor any more, so the
+# warning half of this check is unreachable there. It still applies to
+# local.n8n_chart_version_is_prerelease's sibling, a custom
+# n8n_chart_repository (skips_worker_pause_chart_check_on_a_mirrored_chart
+# below), and the numeric-compare behavior itself is covered by
+# allows_worker_pause_on_supported_charts and
+# allows_worker_pause_on_a_later_major_chart.
 run "allows_worker_pause_on_supported_charts" {
   command = plan
 
@@ -7373,22 +7350,7 @@ run "allows_worker_pause_on_supported_charts" {
 
   assert {
     condition     = local.n8n_worker_keda_pause_supported
-    error_message = "The default chart 1.16.0 must count as pause-capable."
-  }
-}
-
-run "allows_worker_pause_on_a_1_13_preview_chart" {
-  command = plan
-
-  variables {
-    n8n_image_tag         = "3.4.1"
-    n8n_chart_version     = "1.13.0-preview.1"
-    n8n_worker_keda_pause = true
-  }
-
-  assert {
-    condition     = local.n8n_worker_keda_pause_supported
-    error_message = "A 1.13.x prerelease must count as pause-capable; only the version core is compared."
+    error_message = "The default chart 2.0.0 must count as pause-capable."
   }
 }
 
@@ -11763,7 +11725,7 @@ run "worker_pools_map_each_pool_to_its_own_queue" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     # Pools count against the node pool budget like any other autoscaler, so
     # the capacity check warns when their ceilings outgrow it. These runs are
@@ -11805,7 +11767,7 @@ run "worker_pools_inherit_module_wide_worker_sizing" {
   command = plan
 
   variables {
-    n8n_chart_version  = "1.11.0-preview.workerpools.1"
+    n8n_chart_version  = "2.0.0-preview.workerpools.1"
     n8n_image_tag      = "2.39.0"
     aks_node_count_max = 20
 
@@ -11828,7 +11790,7 @@ run "worker_pools_per_pool_sizing_overrides_the_module_default" {
   command = plan
 
   variables {
-    n8n_chart_version  = "1.11.0-preview.workerpools.1"
+    n8n_chart_version  = "2.0.0-preview.workerpools.1"
     n8n_image_tag      = "2.39.0"
     aks_node_count_max = 20
 
@@ -11861,7 +11823,7 @@ run "worker_pools_carry_their_own_keda_bounds" {
   command = plan
 
   variables {
-    n8n_chart_version  = "1.11.0-preview.workerpools.1"
+    n8n_chart_version  = "2.0.0-preview.workerpools.1"
     n8n_image_tag      = "2.39.0"
     aks_node_count_max = 20
 
@@ -11889,7 +11851,7 @@ run "worker_pools_min_replicas_accepts_zero" {
   command = plan
 
   variables {
-    n8n_chart_version  = "1.11.0-preview.workerpools.1"
+    n8n_chart_version  = "2.0.0-preview.workerpools.1"
     n8n_image_tag      = "2.39.0"
     aks_node_count_max = 20
 
@@ -11906,7 +11868,7 @@ run "worker_pools_extra_env_reaches_only_that_pool" {
   command = plan
 
   variables {
-    n8n_chart_version  = "1.11.0-preview.workerpools.1"
+    n8n_chart_version  = "2.0.0-preview.workerpools.1"
     n8n_image_tag      = "2.39.0"
     aks_node_count_max = 20
 
@@ -11933,7 +11895,7 @@ run "worker_pools_reject_an_uppercase_name" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "ITop" }]
   }
@@ -11945,7 +11907,7 @@ run "worker_pools_reject_an_underscore_in_a_name" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "sec_team" }]
   }
@@ -11957,7 +11919,7 @@ run "worker_pools_reject_an_overlong_name" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "p${join("", [for i in range(63) : "a"])}" }]
   }
@@ -11972,7 +11934,7 @@ run "worker_pools_reject_the_name_default" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "default" }]
   }
@@ -11984,7 +11946,7 @@ run "worker_pools_reject_duplicate_names" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "gpu" }, { name = "gpu" }]
   }
@@ -11996,7 +11958,7 @@ run "worker_pools_reject_min_replicas_above_max_replicas" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "gpu", min_replicas = 6, max_replicas = 2 }]
   }
@@ -12008,7 +11970,7 @@ run "worker_pools_reject_a_fractional_replica_bound" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "gpu", min_replicas = 1.5 }]
   }
@@ -12020,7 +11982,7 @@ run "worker_pools_reject_max_replicas_of_zero" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "gpu", min_replicas = 0, max_replicas = 0 }]
   }
@@ -12032,7 +11994,7 @@ run "worker_pools_reject_concurrency_below_one" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "gpu", concurrency = 0 }]
   }
@@ -12046,7 +12008,7 @@ run "worker_pools_reject_extra_env_overriding_the_pool_name" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools = [{
       name      = "gpu"
@@ -12104,7 +12066,7 @@ run "worker_pools_reject_deprecated_binary_data_modes" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools = [{
       name      = "gpu"
@@ -12119,7 +12081,7 @@ run "worker_pools_reject_extra_env_overriding_a_module_managed_variable" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools = [{
       name      = "gpu"
@@ -12137,7 +12099,7 @@ run "worker_pools_reject_extra_env_setting_graceful_shutdown_timeout" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools = [{
       name      = "gpu"
@@ -12166,7 +12128,7 @@ run "capacity_model_counts_each_pool_at_its_ceiling" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
 
     # Room for the pools, so this pins the arithmetic rather than tripping the
@@ -12258,7 +12220,7 @@ run "capacity_model_keeps_main_runner_on_a_preview_chart" {
 
   variables {
     n8n_image_tag     = "3.4.1"
-    n8n_chart_version = "1.13.0-preview.workerpools.1"
+    n8n_chart_version = "2.1.0-rc.1"
   }
 
   assert {
@@ -12277,7 +12239,7 @@ run "worker_pools_reject_a_cpu_quantity_the_capacity_model_cannot_read" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "gpu", cpu_request = "1Ki" }]
   }
@@ -12289,7 +12251,7 @@ run "worker_pools_reject_a_memory_quantity_the_capacity_model_cannot_read" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "gpu", memory_request = "2GB" }]
   }
@@ -12303,7 +12265,7 @@ run "module_wide_cpu_request_rejects_an_unparseable_quantity_a_pool_would_inheri
   command = plan
 
   variables {
-    n8n_chart_version      = "1.11.0-preview.workerpools.1"
+    n8n_chart_version      = "2.0.0-preview.workerpools.1"
     n8n_image_tag          = "2.39.0"
     n8n_worker_cpu_request = "not-a-quantity"
     n8n_worker_pools       = [{ name = "gpu" }]
@@ -12325,7 +12287,7 @@ run "worker_pools_reuse_the_default_worker_keda_authentication" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
 
     # create_redis defaults to true, and the module-managed Azure Managed
@@ -12364,7 +12326,7 @@ run "worker_pools_render_enable_tls_false_and_no_auth_ref_without_tls" {
   command = plan
 
   variables {
-    n8n_chart_version          = "1.11.0-preview.workerpools.1"
+    n8n_chart_version          = "2.0.0-preview.workerpools.1"
     n8n_image_tag              = "2.39.0"
     create_redis               = false
     redis_external_host        = "external-redis.example.com"
@@ -12391,7 +12353,7 @@ run "worker_pools_keep_redis_username_out_of_scaler_metadata" {
   command = plan
 
   variables {
-    n8n_chart_version          = "1.11.0-preview.workerpools.1"
+    n8n_chart_version          = "2.0.0-preview.workerpools.1"
     n8n_image_tag              = "2.39.0"
     create_database            = false
     postgres_external_host     = "postgres.external.example.com"
@@ -12451,7 +12413,7 @@ run "worker_pools_reject_a_trailing_hyphen_in_a_name" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "gpu-" }]
   }
@@ -12463,7 +12425,7 @@ run "worker_pools_reject_a_name_longer_than_the_chart_allows" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     # 44 characters: n8n-worker-<name> would be 55, one over KEDA's ScaledObject
     # cap, so the chart would fail the render at apply.
@@ -12477,7 +12439,7 @@ run "worker_pools_accept_a_name_at_the_chart_ceiling" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     # Exactly 43 characters, both ends alphanumeric: n8n-worker-<name> lands
     # on KEDA's 54-character cap exactly.
@@ -12496,7 +12458,7 @@ run "worker_pools_reject_a_blank_extra_env_name" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "gpu", extra_env = [{ name = "  ", value = "x" }] }]
   }
@@ -12512,7 +12474,7 @@ run "worker_pools_reject_a_whitespace_padded_extra_env_name" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools = [{
       name      = "gpu"
@@ -12527,7 +12489,7 @@ run "worker_pools_reject_duplicate_extra_env_names_within_a_pool" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools = [{
       name = "gpu"
@@ -12551,7 +12513,7 @@ run "worker_pools_reject_a_non_identifier_extra_env_name" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "gpu", extra_env = [{ name = "2FA_MODE", value = "x" }] }]
   }
@@ -12563,7 +12525,7 @@ run "worker_pools_accept_a_conventional_extra_env_name" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools = [{
       name      = "gpu"
@@ -12672,7 +12634,7 @@ run "worker_pools_accept_a_prerelease_chart_without_comparing_it" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "gpu" }]
   }
@@ -12725,7 +12687,7 @@ run "worker_pools_reject_a_pinned_n8n_image_that_predates_them" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.38.1"
     n8n_worker_pools  = [{ name = "gpu" }]
   }
@@ -12742,7 +12704,7 @@ run "worker_pools_reject_a_null_image_tag_on_the_preview_chart" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_worker_pools  = [{ name = "gpu" }]
   }
 
@@ -12753,7 +12715,7 @@ run "worker_pools_accept_the_first_n8n_release_that_ships_them" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.39.0"
     n8n_worker_pools  = [{ name = "gpu" }]
   }
@@ -12768,7 +12730,7 @@ run "worker_pools_accept_a_later_major_n8n_release" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "3.0.0"
     n8n_worker_pools  = [{ name = "gpu" }]
   }
@@ -12822,7 +12784,7 @@ run "null_image_tag_on_a_floating_chart_warns_and_keeps_legacy_webhook_url" {
     # A numbered 1.11.0 is no longer a valid n8n_chart_version; the
     # worker-pools preview chart is the one remaining floating-tag, pre-1.12
     # chart this module can plan with.
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
   }
 
   expect_failures = [check.n8n_image_version_is_known]
@@ -12848,19 +12810,19 @@ run "null_image_tag_on_a_mirrored_chart_warns" {
   }
 }
 
-# The worker-pools preview proves a prerelease can carry the stable tag.
+# A prerelease's own appVersion is never verified, regardless of its major.
 run "null_image_tag_on_a_prerelease_chart_warns" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.15.0-rc.1"
+    n8n_chart_version = "2.1.0-rc.1"
   }
 
   expect_failures = [check.n8n_image_version_is_known]
 
   assert {
     condition     = !local.n8n_image_known_current && local.n8n_needs_legacy_webhook_url_env
-    error_message = "A prerelease chart cannot be verified, so a null tag must not count as known current even at 1.15.0."
+    error_message = "A prerelease chart cannot be verified, so a null tag must not count as known current even at 2.1.0."
   }
 }
 
@@ -12915,7 +12877,7 @@ run "explicit_image_tag_below_2_30_keeps_legacy_webhook_url" {
   variables {
     # See renders_legacy_webhook_url_for_pre_2_30_images for why a pre-3.0
     # n8n_image_tag needs the prerelease exemption to plan at all.
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
     n8n_image_tag     = "2.29.0"
   }
 

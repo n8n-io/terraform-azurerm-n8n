@@ -1345,17 +1345,19 @@ variable "n8n_chart_version" {
     # already failed that one, so this one stays silent on it rather than
     # crashing on tonumber() below. The major component sits before the
     # first dot regardless of any "-prerelease" or "+build" suffix, so no
-    # stripping is needed to read it. A prerelease is exempt, matching the
-    # same "trust the caller" boundary local.n8n_chart_renders_worker_pools
-    # (worker-pools.tf) already draws for the 1.11.0-based worker-pools
-    # preview chart: worker-pools.tf is untouched by the chart 2.0
-    # migration and stays on that chart's own major until
-    # n8n-io/n8n-hosting#189 ships queueMode.workerGroups on a chart that
-    # also carries decision 0012's env maps.
-    condition = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+-", var.n8n_chart_version)) ? true : (
-      can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(\\+[0-9A-Za-z.-]+)?$", var.n8n_chart_version)) ? tonumber(split(".", var.n8n_chart_version)[0]) >= 2 : true
-    )
-    error_message = "n8n_chart_version must be chart major 2 or higher, unless it is a prerelease (e.g. the 1.11.0-based worker-pools preview, which predates the chart 2.0 env-map model worker-pools.tf does not use). The module passes n8n's environment through chart 2.0's env.shared / env.worker / env.webhookProcessor maps (see helm_release.n8n), which a chart 1.x silently ignores in favor of its own pre-2.0 config.extraEnv list, so n8n would start with no database, Redis, encryption key, or any other configuration at all."
+    # stripping is needed to read it. No prerelease is exempt from this
+    # check (ported from terraform-aws-n8n #206's identical fix):
+    # worker-pools.tf's own chart-support check
+    # (local.n8n_chart_renders_worker_pools) separately trusts a prerelease
+    # tag at the caller's word for queueMode.workerGroups support, but that
+    # chart must also satisfy this major check. The chart 1.x-based
+    # worker-pools preview this used to exempt automatically,
+    # 1.11.0-preview.workerpools.1, predates decision 0012's env maps
+    # entirely, so a caller who combined it with n8n_worker_pools got a
+    # release that applied clean and rendered n8n with no database, Redis,
+    # encryption key, or any other configuration at all.
+    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$", var.n8n_chart_version)) ? tonumber(split(".", var.n8n_chart_version)[0]) >= 2 : true
+    error_message = "n8n_chart_version must be chart major 2 or higher. The module passes n8n's environment through chart 2.0's env.shared / env.worker / env.webhookProcessor maps (see helm_release.n8n), which a chart 1.x silently ignores in favor of its own pre-2.0 config.extraEnv list, so n8n would start with no database, Redis, encryption key, or any other configuration at all."
   }
 
   validation {
@@ -2111,7 +2113,7 @@ variable "n8n_worker_concurrency" {
 
   validation {
     condition     = var.n8n_worker_concurrency == null
-    error_message = "n8n_worker_concurrency was removed after 0.1.0: chart 2.0 no longer renders queueMode.workerConcurrency. Delete the argument. n8n takes each worker's concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT (n8n_execution_concurrency_limit) instead; set that input to the value you need if it differs from its current default (100)."
+    error_message = "n8n_worker_concurrency was removed after 0.1.0: this module never sets queueMode.workerConcurrency. Delete the argument. n8n takes each worker's concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT (n8n_execution_concurrency_limit) instead; set that input to the value you need if it differs from its current default (100)."
   }
 }
 

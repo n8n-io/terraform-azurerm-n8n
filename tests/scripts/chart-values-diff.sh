@@ -57,6 +57,9 @@ helm show values "$repo" --version "$pinned" > "$tmp/pinned.yaml"
 if [[ -f "${candidate}/Chart.yaml" ]]; then
   echo "== Candidate: local chart at ${candidate} =="
   helm show values "$candidate" > "$tmp/candidate.yaml"
+elif [[ "${candidate}" == */* ]]; then
+  echo "Local chart path has no Chart.yaml: ${candidate}" >&2
+  exit 1
 else
   echo "== Candidate: ${candidate} =="
   helm show values "$repo" --version "$candidate" > "$tmp/candidate.yaml"

@@ -79,7 +79,7 @@ fi
 # chart: its appVersion must be a concrete version, not a floating tag such as
 # stable, and at least 2.39.0. No exact version is pinned here, so a chart
 # bump needs no edit to this script.
-app_version=$(awk '/^appVersion:/ { gsub(/["\047]/, "", $2); print $2 }' "$tmp/n8n/Chart.yaml")
+app_version=$(awk '/^appVersion:/ { gsub(/["\047]/, "", $2); print $2 }' "$chart_dir/Chart.yaml")
 if [[ ! "$app_version" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
   echo "FAIL: chart ${chart_version} appVersion \"${app_version}\" is not a plain major.minor.patch version, so a null n8n_image_tag would run an unverifiable tag; revisit local.n8n_chart_default_image_current" >&2
   exit 1
@@ -104,20 +104,20 @@ fi
 # preview build is the only public chart that exercises worker-pools.tf's
 # real output. Keep this in step with the version examples/worker-pools
 # documents and the worker_pools runs in tests/chart-values.tftest.hcl pin.
+# preview_chart_major is read from the literal version string, before any
+# pull, so an unqualified build (chart major < 2) or an N8N_CHART_PATH run
+# (testing one local, not-yet-published chart offline) never triggers an
+# unused network fetch that could fail CI for no benefit.
 preview_chart_version="1.11.0-preview.workerpools.1"
-echo "== Pulling n8n preview chart ${preview_chart_version} (worker pools) =="
-mkdir -p "$tmp/preview"
-helm pull "oci://ghcr.io/n8n-io/n8n-helm-chart/n8n" --version "$preview_chart_version" --untar --untardir "$tmp/preview"
-
-# This preview build is cut from the pre-2.0 (queueMode.workerGroups) branch
-# and predates chart 2.0's env-as-maps model (decision 0012): it still reads
-# the chart 1.x config.extraEnv-style lists, which n8n.tf no longer sends,
-# so N8N_WORKER_POOL_NAME/N8N_WORKER_POOLS_ENABLED would render nowhere on
-# it. Render and assert on it only once a chart >= 2.x preview build exists
-# (ported from terraform-aws-n8n #206's same skip).
 preview_chart_major="${preview_chart_version%%.*}"
-if (( preview_chart_major >= 2 )); then
+if [[ -n "${N8N_CHART_PATH:-}" ]]; then
+  worker_pools_renderable=false
+  echo "SKIP: worker pools preview chart pull (N8N_CHART_PATH is set; a local-chart run does not exercise worker-pools.tf)"
+elif (( preview_chart_major >= 2 )); then
   worker_pools_renderable=true
+  echo "== Pulling n8n preview chart ${preview_chart_version} (worker pools) =="
+  mkdir -p "$tmp/preview"
+  helm pull "oci://ghcr.io/n8n-io/n8n-helm-chart/n8n" --version "$preview_chart_version" --untar --untardir "$tmp/preview"
 else
   worker_pools_renderable=false
   echo "SKIP: worker pools against chart ${preview_chart_version} (chart major ${preview_chart_major} predates chart 2.0's env model; this module no longer sends the chart 1.x config.extraEnv shape it would need)"
@@ -189,12 +189,20 @@ render_configmaps() {
     [[ -s "$f" ]] || continue
     json=$(console <<< "jsonencode(yamldecode(file(\"$f\")))")
     name=$(echo "$json" | jq -r '.metadata.name')
+    # Explicit mapping, not a catch-all: the chart names the shared
+    # ConfigMap after the release alone ("n8n", matching the "helm template
+    # n8n" calls throughout this script) and every other component by
+    # appending a suffix. A name this does not recognize must fail loudly
+    # here, not silently overwrite the shared file or surface later as a
+    # cryptic jq "Could not open file" on a component whose file was never
+    # written.
     case "$name" in
+      n8n) component=shared ;;
       *-main) component=main ;;
       *-worker) component=worker ;;
       *-webhook-processor) component=webhookProcessor ;;
       *-task-runner) component=taskRunner ;;
-      *) component=shared ;;
+      *) echo "FAIL: render_configmaps got an unrecognized ConfigMap name '${name}' from ${out_prefix}; map it to a component" >&2; exit 1 ;;
     esac
     echo "$json" > "$tmp/${out_prefix}-configmap-${component}.json"
   done
@@ -433,12 +441,15 @@ for fixture in multi-main save-policy save-policy-inverse; do
     save-policy-inverse) success=all  error=none progress=false manual=true ;;
   esac
   for component in main worker webhookProcessor; do
+    f="$tmp/${fixture}-configmap-${component}.json"
+    [[ -e "$f" ]] \
+      || { echo "FAIL: ${fixture} ${component} ConfigMap file missing (${f}); render_configmaps did not produce it" >&2; exit 1; }
     jq -e --arg success "$success" --arg error "$error" --arg progress "$progress" --arg manual "$manual" '
       .data.EXECUTIONS_DATA_SAVE_ON_SUCCESS == $success
       and .data.EXECUTIONS_DATA_SAVE_ON_ERROR == $error
       and .data.EXECUTIONS_DATA_SAVE_ON_PROGRESS == $progress
       and .data.EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS == $manual
-    ' "$tmp/${fixture}-configmap-${component}.json" >/dev/null \
+    ' "$f" >/dev/null \
       || { echo "FAIL: ${fixture} ${component} ConfigMap must carry the expected execution save-policy values" >&2; exit 1; }
   done
 done

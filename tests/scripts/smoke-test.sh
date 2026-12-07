@@ -135,9 +135,9 @@ WEBHOOK_MIN=2
 
 # Multi-main optional load-test settings — no-ops unless LOAD_TEST=true.
 # PLACEHOLDER DEFAULTS, deliberately low and NOT calibrated for chart 2.0.
-# Chart 2.0 no longer renders `queueMode.workerConcurrency` (it fails the
-# render alongside `executions.concurrency.productionLimit`, which this
-# module always sets); each worker's concurrency now comes entirely from
+# This module never sets `queueMode.workerConcurrency` (the chart still
+# renders it as a `--concurrency` flag when non-null, but defaults to
+# `null`); each worker's concurrency now comes entirely from
 # `N8N_CONCURRENCY_PRODUCTION_LIMIT` (`n8n_execution_concurrency_limit`,
 # default 100, not 10), so the in-flight ceiling is far above these seed
 # counts and the queue depth KEDA scales on may never accumulate. The

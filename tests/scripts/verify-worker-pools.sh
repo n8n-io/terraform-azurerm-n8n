@@ -239,11 +239,12 @@ deploy_env() {
   configmaps=$(kubectl get deploy -n "$NAMESPACE" "$deploy" \
     -o jsonpath="{.spec.template.spec.containers[?(@.name==\"n8n-worker\")].envFrom[*].configMapRef.name} {.spec.template.spec.containers[?(@.name==\"n8n-main\")].envFrom[*].configMapRef.name} {.spec.template.spec.containers[?(@.name==\"n8n\")].envFrom[*].configMapRef.name}" \
     2>/dev/null) || return 1
-  local cm
+  local cm read_failed=0
   for cm in $configmaps; do
-    value=$(kubectl get configmap -n "$NAMESPACE" "$cm" -o jsonpath="{.data.$var}" 2>/dev/null) || return 1
+    value=$(kubectl get configmap -n "$NAMESPACE" "$cm" -o jsonpath="{.data.$var}" 2>/dev/null) || { read_failed=1; continue; }
     [[ -n "$value" ]] && { printf '%s' "$value"; return 0; }
   done
+  [[ "$read_failed" -eq 0 ]] || return 1
   return 0
 }
 

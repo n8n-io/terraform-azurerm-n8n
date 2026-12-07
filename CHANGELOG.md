@@ -45,15 +45,18 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
     already covered by this module's `EXECUTIONS_` / `N8N_RUNNERS_` prefix
     reservations.
   - `n8n_worker_concurrency` is a removed tombstone (null-only validation,
-    like `n8n_available_binary_data_modes` before it): chart 2.0 no longer
-    renders `queueMode.workerConcurrency` at all. `executions.concurrency`
-    is also gone from the stable chart (it existed only on the earlier
-    `2.0.0-rc.1` tree), so `n8n_execution_concurrency_limit` (default
-    unchanged, `100`) now reaches workers as
-    `N8N_CONCURRENCY_PRODUCTION_LIMIT` in the new `env.worker` map instead
-    of `executions.concurrency.productionLimit`, emitted only when it is
-    not `-1`. Nothing new conflicts with the already-removed
-    `n8n_worker_concurrency`.
+    like `n8n_available_binary_data_modes` before it): this module never
+    sets `queueMode.workerConcurrency` (the chart still renders it as a
+    `--concurrency` flag when non-null, but now defaults to `null`).
+    The chart-native `executions.concurrency.productionLimit` this module
+    used to set is retired in the stable chart (it only existed on the
+    earlier `2.0.0-rc.1` tree), so `n8n_execution_concurrency_limit`
+    (default unchanged, `100`) now reaches workers as
+    `N8N_CONCURRENCY_PRODUCTION_LIMIT` in the new `env.worker` map
+    instead, emitted only when it is not `-1`. The chart's render fails
+    only if `queueMode.workerConcurrency` and that variable are both set,
+    which never happens here since `n8n_worker_concurrency` has no live
+    value to collide.
   - The caller-managed encryption Secret (`n8n_encryption_key_secret_ref`)
     now needs only `N8N_ENCRYPTION_KEY`; the chart's own `existingSecret`
     no longer reads `N8N_HOST`, `N8N_PORT`, or `N8N_PROTOCOL` from it. A
@@ -83,10 +86,10 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
     (`scaling.tf`) gains `2.0.0`: the stable chart still carries no
     task-runner sidecar on main pods in queue mode.
   - **`database.useExternal` and `redis.useExternal` are no longer sent.**
-    Found live against the published chart: neither key exists on the
-    stable release, and nothing replaces them — `database.type =
-    "postgresdb"` plus `host`, and `redis.host`, already select the
-    module's only mode.
+    Confirmed with `helm template` against the published chart (not a live
+    deployment): neither key exists on the stable release, and nothing
+    replaces them — `database.type = "postgresdb"` plus `host`, and
+    `redis.host`, already select the module's only mode.
   - **`n8n_task_runner_python_enabled` is deprecated.** Chart `2.0.0`
     removed `taskRunners.nativePythonRunner`: the runner image decides
     whether Python runs, and the default `n8nio/runners` image runs both
@@ -107,8 +110,9 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
     `minAvailable: 0`, and the task-runner sidecar gains a default
     liveness probe — see `docs/upgrading-n8n.md` and `AGENTS.md`'s
     "Chart 2.0 adoption" section. This audit predates the chart's stable
-    `2.0.0` release; it has not been independently re-run against that
-    exact tag beyond the `terraform test` suite.
+    `2.0.0` release; `tests/scripts/check-n8n-chart.sh`, pulling the
+    pinned `2.0.0` chart from the OCI registry, has since verified it
+    against that exact tag, alongside the `terraform test` suite.
 
 ## [0.2.0] - 2026-11-12
 

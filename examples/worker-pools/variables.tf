@@ -208,7 +208,7 @@ variable "n8n_chart_repository" {
 }
 
 variable "n8n_chart_version" {
-  description = "n8n Helm chart version to deploy, passed to the module's n8n_chart_version. Required by this example because the module default predates queueMode.workerGroups and would render no pools once local.worker_pools is wired in. Pin the first release that carries the feature once it exists, or a prerelease build (e.g. 1.11.0-preview.workerpools.1, published via n8n-io/n8n-hosting's Preview chart GitHub Action) in the meantime."
+  description = "n8n Helm chart version to deploy, passed to the module's n8n_chart_version. Required by this example because the module default predates queueMode.workerGroups and would render no pools once local.worker_pools is wired in. No chart carries the feature on chart major 2 or higher today; see examples/worker-pools/README.md. Pin the first release that does, or a prerelease build tagged preview.* (e.g. 2.0.0-preview.workerpools.1, published via n8n-io/n8n-hosting's Preview chart GitHub Action) once one exists."
   type        = string
   nullable    = false
 
@@ -222,12 +222,12 @@ variable "n8n_chart_version" {
     # precondition. A looser regex here would let a value pass this example's
     # validation and still fail one level up.
     condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(-.+)?$", var.n8n_chart_version))
-    error_message = "n8n_chart_version must be an exact SemVer version such as \"1.11.0\" or \"1.11.0-preview.workerpools.1\". Helm resolves chart versions literally here, so a range (\">= 1.10\", \"~1.10.0\"), a leading \"v\", or a bare \"+buildmetadata\" suffix with no hyphen is not accepted."
+    error_message = "n8n_chart_version must be an exact SemVer version such as \"2.0.0\" or \"2.0.0-preview.workerpools.1\". Helm resolves chart versions literally here, so a range (\">= 2.0\", \"~2.0.0\"), a leading \"v\", or a bare \"+buildmetadata\" suffix with no hyphen is not accepted."
   }
 }
 
 variable "n8n_worker_pools_chart_verified" {
-  description = "Passed to the module's n8n_worker_pools_chart_verified. Leave false for the documented path, a prerelease build such as 1.11.0-preview.workerpools.1, which the module accepts from the version string alone. Set true only when n8n_chart_version is a numbered build of the feature branch you have confirmed renders queueMode.workerGroups; the module takes that at your word and never re-checks it."
+  description = "Passed to the module's n8n_worker_pools_chart_verified. Leave false for the documented path, a prerelease build tagged preview.* such as 2.0.0-preview.workerpools.1, which the module accepts from the version string alone. Set true only when n8n_chart_version is a numbered build of the feature branch you have confirmed renders queueMode.workerGroups; the module takes that at your word and never re-checks it."
   type        = bool
   default     = false
   nullable    = false

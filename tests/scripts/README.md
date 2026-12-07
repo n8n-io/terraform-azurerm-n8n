@@ -438,25 +438,27 @@ three poll cycles before the warning fires.
 
 KEDA only scales when `bull:jobs:wait` exceeds `listLength × replicas`.
 
-Chart 2.0 no longer renders `queueMode.workerConcurrency` (decision 0012;
-n8n fails the render if that flag is set alongside
-`executions.concurrency.productionLimit`, which this module always sets).
-Each worker's concurrency now comes entirely from
-`N8N_CONCURRENCY_PRODUCTION_LIMIT`, i.e. `n8n_execution_concurrency_limit`,
-whose default is **100**, not the chart's former `workerConcurrency`
-default of 10. With the module's other defaults —
-`n8n_worker_keda_min_replicas = 2` (the floor) and
-`n8n_worker_keda_target_list_length = 5` (the per-replica wait-queue
-target) — the cluster runs `2 × 100 = 200` jobs concurrently, so a seed
-that builds queue depth would have to exceed `2 × 5 = 10` waiting jobs
-*and* the 200 in-flight slots: about **210 jobs**.
+Chart 2.0 changed `queueMode.workerConcurrency`'s default to `null`
+(previously non-null) and checks it against `N8N_CONCURRENCY_PRODUCTION_LIMIT`
+in `env.worker`/`env.shared` at render time, not against the chart's older
+`executions.concurrency.productionLimit`, which is retired in the stable
+chart (it only existed on the `2.0.0-rc.1` tree). This module never sets
+`queueMode.workerConcurrency`, so the two never collide; each worker's
+concurrency comes entirely from `N8N_CONCURRENCY_PRODUCTION_LIMIT`, i.e.
+`n8n_execution_concurrency_limit`, whose default is **100**, not the
+chart's former `workerConcurrency` default of 10. With the module's other
+defaults — `n8n_worker_keda_min_replicas = 1` (the floor) and
+`n8n_worker_keda_jobs_per_replica = 5` (the per-replica wait-queue
+target) — the cluster runs `1 × 100 = 100` jobs concurrently, so a seed
+that builds queue depth would have to exceed `1 × 5 = 5` waiting jobs
+*and* the 100 in-flight slots: about **105 jobs**.
 
 The current defaults (`LOAD_REQUESTS=20`, `LOAD_SEED_JOBS=10`,
 `LOAD_JOB_DURATION_SECS=5`) are deliberately low **placeholders**, not
 calibrated for chart 2.0. At these values the queue will not build and the
 script's scale-up assertion warns harmlessly. To exercise the autoscaler
 either raise the values to the floor above or lower
-`n8n_execution_concurrency_limit` and `n8n_worker_keda_target_list_length`
+`n8n_execution_concurrency_limit` and `n8n_worker_keda_jobs_per_replica`
 for the test, then pick real defaults.
 
 ## Running against a remote deployment

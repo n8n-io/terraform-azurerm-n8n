@@ -9,7 +9,7 @@ A sustained-production reference tier with more warm AKS and n8n capacity than `
 | AKS | Two pools, `Standard_D8s_v5`, 3 to 10 nodes per pool, Standard SKU tier |
 | n8n main | 3 to 16 replicas, 1500m CPU and 3 Gi memory requests |
 | n8n webhook | 4 to 24 replicas, 500m CPU and 1 Gi memory requests |
-| n8n workers | 4 to 30 replicas, 750m CPU and 2 Gi memory requests |
+| n8n workers | 4 to 30 replicas, concurrency limit 300 per worker, 750m CPU and 2 Gi memory requests |
 | PostgreSQL | `GP_Standard_D4s_v3`, 128 GB, 14-day backups |
 | Redis | `Balanced_B5`, single replica |
 | Storage | Private Azure Blob with ZRS |
@@ -35,8 +35,8 @@ The same apply also moves `helm_release.n8n` to chart `2.0.0`, the module's
 new default. With `n8n_image_tag = null` (this example's default) it also
 upgrades n8n from `2.43.5` to `3.4.1` across n8n 3.0's one-way database
 migration — run n8n's Migration Report and back up PostgreSQL together with
-the encryption key first, or set `n8n_image_tag = "2.43.5"` to upgrade the
-chart alone. See
+the encryption key first. A 2.x image tag is rejected with chart 2.0.0, so the
+upgrade cannot be split; pin `n8n_image_tag` to an n8n 3.x version to choose it deliberately. See
 [Moving from chart 1.16.0 to 2.0.0](../../docs/upgrading-n8n.md#moving-from-chart-1160-to-200).
 
 The root default writes binary data to private Azure Blob and requires the separate `feat:binaryDataAz` n8n Enterprise entitlement. Select `database` instead if that entitlement is unavailable; PostgreSQL is the durable queue-mode fallback. 0.1.0 does not support n8n's inline-memory `default` mode or a shared-filesystem mode.

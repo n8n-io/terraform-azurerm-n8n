@@ -906,15 +906,18 @@ entries) and become readable from ConfigMaps in the n8n namespace by
 anyone who can read them there.
 
 **`n8n_worker_concurrency` is a removed tombstone**, validated null-only
-like `n8n_available_binary_data_modes` before it. The chart no longer
-renders `queueMode.workerConcurrency` at all. `executions.concurrency` is
-also gone from the stable chart (it rendered only on the earlier
+like `n8n_available_binary_data_modes` before it. This module never sets
+`queueMode.workerConcurrency` (the chart still renders it as a
+`--concurrency` flag when non-null, but now defaults to `null`).
+`executions.concurrency.productionLimit`, the module's former chart-native
+setting, is retired in the stable chart (it rendered only on the earlier
 `2.0.0-rc.1`/n8n-hosting#250 tree this module briefly tracked);
 `n8n_execution_concurrency_limit` (default unchanged, `100`) now reaches
 workers as `N8N_CONCURRENCY_PRODUCTION_LIMIT` in the new `env.worker` map
-instead, emitted only when it is not `-1`. Nothing new conflicts with the
-already-removed `n8n_worker_concurrency`, since it has no live value to
-collide.
+instead, emitted only when it is not `-1`, and the chart's own render
+fails only if `queueMode.workerConcurrency` and that variable are both
+set — which never happens here, since `n8n_worker_concurrency` stays a
+null-only tombstone with no live value to collide.
 
 **`local.n8n_managed_env_names` no longer reserves `N8N_HOST` or
 `N8N_PROTOCOL`.** They used to be reserved because the module rendered them
@@ -1037,8 +1040,9 @@ above). None needs a module code change:
   `secretRefs.env.N8N_HOST`/`N8N_PROTOCOL`/`N8N_PORT`, all already covered
   above.
 
-`tests/scripts/check-n8n-chart.sh` run with `N8N_CHART_PATH` pointed at the
-chart 2.0 checkout passes end to end (aside from the known,
+`tests/scripts/check-n8n-chart.sh`, pulling the published `2.0.0` chart
+from the OCI registry (its default, now that `n8n_chart_version`'s default
+is `2.0.0`), passes end to end (aside from the known,
 separately-tracked worker-pools-preview section) with no code change for
 any of the above. `tests/scripts/smoke-test.sh`'s live PDB assertion
 already accepts either outcome for single-main — no `PodDisruptionBudget`

@@ -14,7 +14,7 @@ Use this example when some executions need different hardware or isolation: heav
 >
 > - **n8n 2.39.0 or later** on the image (this example's `n8n_image_tag` default). That is the first release that reads `N8N_WORKER_POOLS_ENABLED` and `N8N_WORKER_POOL_NAME`; an older image accepts both and ignores them, so the pods come up healthy with the feature doing nothing. The root module enforces the floor as a validation on `n8n_image_tag` whenever `n8n_worker_pools` is non-empty; its own default (null) resolves to the floating `stable` tag on the preview chart, which the plan cannot verify against that floor, so that validation rejects the plan. That is why this example pins its own default rather than leaving it at the module default.
 > - **A license carrying `feat:workerPools`.** Without it a worker started with `N8N_WORKER_POOL_NAME` exits 1 with `worker pools are not licensed`, every pool pod crash-loops, and the Helm release fails its wait and is rolled back by `atomic`, so the apply fails. Terraform cannot see entitlements at plan, so the log line is the diagnosis: `kubectl -n n8n logs -l n8n.io/worker-pool=<pool> -c n8n-worker --previous | grep licensed`. Multi-main (this example's default) also needs `feat:multipleMainInstances`; set `n8n_main_hpa_min_replicas = 1` to run single-main on a license that lacks it.
-> - **A Helm chart that renders `queueMode.workerGroups`.** No published chart *release* carries it yet; the feature is [n8n-io/n8n-hosting#189](https://github.com/n8n-io/n8n-hosting/pull/189), merged to the chart's `preview/worker-pools` branch. An official prerelease build is published from that branch to `oci://ghcr.io/n8n-io/n8n-helm-chart` via [n8n-io/n8n-hosting#191](https://github.com/n8n-io/n8n-hosting/pull/191)'s `Preview chart` GitHub Action, which is why `n8n_chart_version` is a required input of this example and the root module fails the plan when the pinned chart is a numbered release that predates the feature (prerelease builds are exempt). See [Getting a chart that renders pools](#getting-a-chart-that-renders-pools) below.
+> - **A chart 2.x build that renders `queueMode.workerGroups`.** No published chart carries it yet (neither `1.16.0`, the last 1.x release, nor `2.0.0-rc.1` or `2.0.0` does); the feature is [n8n-io/n8n-hosting#189](https://github.com/n8n-io/n8n-hosting/pull/189), merged to the chart's `preview/worker-pools` branch, which predates chart 2.0's `env.shared`/`env.worker` model and has not been rebased onto it. A pre-2.0 build of that branch (e.g. `1.11.0-preview.workerpools.1`, the one `oci://ghcr.io/n8n-io/n8n-helm-chart` currently publishes) ignores the `env.shared`/`env.worker`/`env.webhookProcessor` values this module sends, so n8n would start with no database, Redis, encryption key, or any other configuration at all. `n8n_chart_version`'s own validation therefore rejects every chart below major 2, with no prerelease exemption. See [Getting a chart that renders pools](#getting-a-chart-that-renders-pools) below.
 >
 > Treat the pool topology as non-production until all three are released.
 
@@ -42,14 +42,16 @@ Pool names are lowercase letters, digits, and hyphens, 1 to 43 characters, start
 
 - A domain you control, delegatable to the public Azure DNS zone this example creates.
 - An n8n Enterprise license carrying `feat:workerPools`. For multi-main (the default) it also needs `feat:multipleMainInstances`; set `n8n_main_hpa_min_replicas = 1` to run single-main on a Business-tier license instead.
-- A chart that renders `queueMode.workerGroups`, reachable from your workstation: the official preview build `1.11.0-preview.workerpools.1` is already published to the default chart repository, `oci://ghcr.io/n8n-io/n8n-helm-chart` (see the next section for how it was built, and for pointing this example at a private mirror instead via `n8n_chart_repository`).
+- A chart 2.x build that renders `queueMode.workerGroups`, reachable from your workstation. **None exists today**: the official preview build, `1.11.0-preview.workerpools.1`, predates chart 2.0's `env.shared`/`env.worker` model and no longer qualifies (see the callout above), and `preview/worker-pools` has not been rebased onto that model. See the next section for how a 2.x build would be produced once that happens, or a registry you control otherwise.
 - `helm` 3.8+ on your workstation, to confirm the pinned chart resolves before applying.
 
 ## Getting a chart that renders pools
 
-Skip this section, and pin your released chart directly with `n8n_worker_pools_chart_verified = true`, once you have confirmed your target chart renders `queueMode.workerGroups`.
+Skip this section, and pin your released chart directly with `n8n_worker_pools_chart_verified = true`, once you have confirmed your target chart renders `queueMode.workerGroups` on the chart 2.0 env model -- today that means a private mirror you have built and checked yourself, since no upstream release carries the feature.
 
-Until then, the fastest path is the chart repo's own **official preview build**. [n8n-io/n8n-hosting#191](https://github.com/n8n-io/n8n-hosting/pull/191) registered a `Preview chart` GitHub Action on `main` that packages the `preview/worker-pools` branch (carrying [#189](https://github.com/n8n-io/n8n-hosting/pull/189)) and pushes a prerelease build to `oci://ghcr.io/n8n-io/n8n-helm-chart`, the module's default `n8n_chart_repository`. Anyone with write access to n8n-io/n8n-hosting can dispatch it:
+**This path is currently blocked.** [n8n-io/n8n-hosting#191](https://github.com/n8n-io/n8n-hosting/pull/191) registered a `Preview chart` GitHub Action on `main` that packages the `preview/worker-pools` branch (carrying [#189](https://github.com/n8n-io/n8n-hosting/pull/189)) and pushes a prerelease build to `oci://ghcr.io/n8n-io/n8n-helm-chart`, this module's default `n8n_chart_repository`, but `preview/worker-pools` is still based on the chart's pre-2.0 tree, so every build it can publish today (e.g. `1.11.0-preview.workerpools.1`) predates the `env.shared`/`env.worker`/`env.webhookProcessor` model and fails this module's chart-version guard. The commands below are kept for when upstream rebases that branch onto main and a chart 2.x build (e.g. `2.0.0-preview.workerpools.1`) becomes possible.
+
+Once a chart 2.x build exists, dispatch it the same way:
 
 ```bash
 # From the GitHub UI: Actions -> Preview chart -> Run workflow, ref preview/worker-pools.
@@ -58,24 +60,24 @@ gh workflow run preview-chart.yml --repo n8n-io/n8n-hosting --ref preview/worker
   -f build=1 -f repository=oci://ghcr.io/n8n-io/n8n-helm-chart
 ```
 
-That publishes `n8n-1.11.0-preview.workerpools.1` (bump `build` for a later attempt; the workflow rejects re-pushing an existing version). Confirm it landed, then pin it:
+That would publish e.g. `n8n-2.0.0-preview.workerpools.1` (bump `build` for a later attempt; the workflow rejects re-pushing an existing version). Confirm it landed, then pin it:
 
 ```bash
-helm show chart oci://ghcr.io/n8n-io/n8n-helm-chart/n8n --version 1.11.0-preview.workerpools.1 | head -5
+helm show chart oci://ghcr.io/n8n-io/n8n-helm-chart/n8n --version 2.0.0-preview.workerpools.1 | head -5
 ```
 
 ```hcl
-n8n_chart_version = "1.11.0-preview.workerpools.1"
-n8n_image_tag     = "2.39.0"
+n8n_chart_version = "2.0.0-preview.workerpools.1"
+n8n_image_tag     = "3.4.1"
 ```
 
-**No write access to n8n-io/n8n-hosting, or want a mirror you control?** The root module's `n8n_chart_repository` input overrides `helm_release.n8n`'s repository (`n8n.tf`), and this example passes it through as its own `n8n_chart_repository` variable, so pushing a build to your own Azure Container Registry is enough to make this module pull from it — no fork required. Package and push exactly the same way the AWS module's private-mirror fallback does, adapted to `az acr`:
+**No write access to n8n-io/n8n-hosting, or want a mirror you control?** Package the chart yourself from the feature branch and push it to a registry you control instead -- subject to the same blocker above: the branch itself has to carry a chart 2.x `Chart.yaml` before this produces anything the module accepts. The root module's `n8n_chart_repository` input overrides `helm_release.n8n`'s repository (`n8n.tf`), and this example passes it through as its own `n8n_chart_repository` variable, so pushing a build to your own Azure Container Registry is enough to make this module pull from it — no fork required. **The module's chart-version guard checks only the version string you pass in `helm package --version`:** it does not inspect what the packaged chart actually renders, so a `2.x` prerelease version stamped onto a branch that still predates the chart 2.0 env-model rewrite passes the guard and `terraform apply` creates a Helm release that leaves n8n unconfigured, same as the official build above. Step 2 below renders locally first specifically to catch that before any apply.
 
 ```bash
 RESOURCE_GROUP=n8n-chart-mirror-rg
 LOCATION=eastus
 ACR_NAME=n8nchartmirror$(openssl rand -hex 3)   # globally unique
-CHART_VERSION="1.11.0-preview.workerpools.1"    # base version of the branch's Chart.yaml, plus a prerelease suffix
+CHART_VERSION="2.0.0-preview.workerpools.1"    # base version of the branch's Chart.yaml, plus a prerelease suffix; must be major 2 or higher
 
 # 1. Check out the branch (#189 is merged into it, not a standalone PR head anymore).
 git clone https://github.com/n8n-io/n8n-hosting.git /tmp/n8n-hosting
@@ -83,12 +85,23 @@ cd /tmp/n8n-hosting
 git checkout preview/worker-pools
 
 # 2. Lint and render once locally, with this example's values shape, before pushing.
+#    The kind counts below only prove workerGroups rendered the Deployments
+#    and scalers; they say nothing about chart 2.0's env model. Grep the
+#    rendered output for the worker ConfigMap too: on chart 2.0 this is
+#    where env.shared/env.worker land (loaded into pods via envFrom), so
+#    its absence means the branch still predates the 2.0 env model even
+#    though its Chart.yaml says major 2.
 helm lint charts/n8n -f charts/n8n/ci/workerGroups-values.yaml
 helm template n8n charts/n8n -f charts/n8n/ci/workerGroups-values.yaml \
   | grep -E '^kind: (Deployment|ScaledObject)$' | sort | uniq -c
+helm template n8n charts/n8n -f charts/n8n/ci/workerGroups-values.yaml \
+  | grep -A5 '^kind: ConfigMap$' | grep -B5 'name: n8n-worker'
 
-# 3. Package with a prerelease version. Helm never picks a prerelease up by
-#    accident, and the module's chart-version check takes one at your word.
+# 3. Package with a prerelease version tagged "preview.*". The module's
+#    chart-version check takes that specific tag at your word -- any other
+#    prerelease ("-rc.<N>", "-beta.N", "-alpha.N") or a numbered version
+#    does not qualify for the automatic exemption and needs
+#    n8n_worker_pools_chart_verified = true instead.
 helm package charts/n8n --version "$CHART_VERSION" --destination /tmp/chart-pkg
 
 # 4. Create the registry and push. The OCI path is <registry>/<repo>/<chart
@@ -101,7 +114,10 @@ helm registry login "$ACR_NAME.azurecr.io" \
   --password "$(az acr login --name "$ACR_NAME" --expose-token --output tsv --query accessToken)"
 helm push "/tmp/chart-pkg/n8n-$CHART_VERSION.tgz" "oci://$ACR_NAME.azurecr.io/n8n-helm-chart"
 
-# 5. Confirm the push landed.
+# 5. Confirm the module will find it. This only prints the chart's
+#    metadata (name, version, description) -- it does not prove the chart
+#    renders queueMode.workerGroups on the chart 2.0 env model; step 2's
+#    rendered output is what proves that.
 helm show chart "oci://$ACR_NAME.azurecr.io/n8n-helm-chart/n8n" --version "$CHART_VERSION" | head -5
 ```
 
@@ -109,10 +125,11 @@ Point this example at the mirror in `terraform.tfvars`:
 
 ```hcl
 n8n_chart_repository = "oci://<ACR_NAME>.azurecr.io/n8n-helm-chart"
-n8n_chart_version    = "1.11.0-preview.workerpools.1"
+n8n_chart_version    = "2.0.0-preview.workerpools.1"
+n8n_image_tag        = "3.4.1"
 ```
 
-`CHART_VERSION` above is suffixed as a prerelease so the chart-version guard takes it at your word without any extra input, the same as the official build. If you would rather package and distribute this internally under a real numbered version (dropping the `-preview.workerpools.1` suffix), pair the mirror with `n8n_worker_pools_chart_verified = true`: that is the one thing the guard cannot infer from a numbered version string, so it has to be an explicit attestation that you have already confirmed that exact chart renders pools.
+`CHART_VERSION` above is suffixed as a prerelease so the chart-version guard takes it at your word without any extra input, the same as the official build. If you would rather package and distribute this internally under a real numbered version (dropping the `-preview.workerpools.1` suffix), pair the mirror with `n8n_worker_pools_chart_verified = true`: that is the one thing the guard cannot infer from a numbered version string, so it has to be an explicit attestation that you have already run steps 2 and 5 successfully against that exact chart.
 
 ## Apply
 
@@ -288,7 +305,7 @@ See [`docs/build-time-decisions.md`](../../docs/build-time-decisions.md) for roo
 | <a name="input_friendly_name_prefix"></a> [friendly\_name\_prefix](#input\_friendly\_name\_prefix) | Lowercase alphanumeric prefix used for Azure resource names. Change it to avoid globally unique name collisions. | `string` | `"n8nwpool"` | no |
 | <a name="input_location"></a> [location](#input\_location) | Azure region for the example. Confirm that the selected AKS, PostgreSQL, Redis, zone, and storage SKUs are available there. | `string` | `"eastus"` | no |
 | <a name="input_n8n_chart_repository"></a> [n8n\_chart\_repository](#input\_n8n\_chart\_repository) | Helm chart repository for the n8n chart, passed through to the module's n8n\_chart\_repository. Override to point this example at a private mirror, e.g. an ACR OCI repository carrying a self-built preview chart. | `string` | `"oci://ghcr.io/n8n-io/n8n-helm-chart"` | no |
-| <a name="input_n8n_chart_version"></a> [n8n\_chart\_version](#input\_n8n\_chart\_version) | n8n Helm chart version to deploy, passed to the module's n8n\_chart\_version. Required by this example because the module default predates queueMode.workerGroups and would render no pools once local.worker\_pools is wired in. Pin the first release that carries the feature once it exists, or a prerelease build (e.g. 1.11.0-preview.workerpools.1, published via n8n-io/n8n-hosting's Preview chart GitHub Action) in the meantime. | `string` | n/a | yes |
+| <a name="input_n8n_chart_version"></a> [n8n\_chart\_version](#input\_n8n\_chart\_version) | n8n Helm chart version to deploy, passed to the module's n8n\_chart\_version. Required by this example because the module default predates queueMode.workerGroups and would render no pools once local.worker\_pools is wired in. No chart carries the feature on chart major 2 or higher today; see examples/worker-pools/README.md. Pin the first release that does, or a prerelease build tagged preview.* (e.g. 2.0.0-preview.workerpools.1, published via n8n-io/n8n-hosting's Preview chart GitHub Action) once one exists. | `string` | n/a | yes |
 | <a name="input_n8n_domain"></a> [n8n\_domain](#input\_n8n\_domain) | Canonical fully-qualified domain for n8n. It must be the Azure DNS zone apex or a subdomain of public\_dns\_zone\_name. | `string` | n/a | yes |
 | <a name="input_n8n_extra_ca_pem"></a> [n8n\_extra\_ca\_pem](#input\_n8n\_extra\_ca\_pem) | PEM-encoded CA certificate(s) n8n should trust for outbound TLS (TLS-inspecting proxy or private CA). Certificates only. Passed to the module; see https://github.com/n8n-io/terraform-azurerm-n8n/blob/main/docs/tls-proxy.md. Changing it rolls the n8n pods. | `string` | `null` | no |
 | <a name="input_n8n_extra_env"></a> [n8n\_extra\_env](#input\_n8n\_extra\_env) | Additional non-secret environment variables for the main, worker, and webhook-processor application containers (not the task-runner sidecars), for example HTTP\_PROXY, HTTPS\_PROXY, and NO\_PROXY for an egress proxy. Passed to the module; see https://github.com/n8n-io/terraform-azurerm-n8n/blob/main/docs/tls-proxy.md. | <pre>list(object({<br/>    name  = string<br/>    value = string<br/>  }))</pre> | `[]` | no |
@@ -297,7 +314,7 @@ See [`docs/build-time-decisions.md`](../../docs/build-time-decisions.md) for roo
 | <a name="input_n8n_main_hpa_min_replicas"></a> [n8n\_main\_hpa\_min\_replicas](#input\_n8n\_main\_hpa\_min\_replicas) | Minimum main replicas passed through to the root module's n8n\_main\_hpa\_min\_replicas, the sole topology selector. The default of 2 keeps this example on multi-main, which needs feat:multipleMainInstances on top of feat:workerPools. Set to 1 to select single-main queue mode for a license without feat:multipleMainInstances (including Business licenses); worker pools still need feat:workerPools either way. | `number` | `2` | no |
 | <a name="input_n8n_worker_keda_max_replicas"></a> [n8n\_worker\_keda\_max\_replicas](#input\_n8n\_worker\_keda\_max\_replicas) | Maximum worker replicas KEDA may scale the default (unlabelled) worker deployment to. | `number` | `10` | no |
 | <a name="input_n8n_worker_keda_min_replicas"></a> [n8n\_worker\_keda\_min\_replicas](#input\_n8n\_worker\_keda\_min\_replicas) | Minimum worker replicas KEDA keeps running for the default (unlabelled) worker deployment. | `number` | `1` | no |
-| <a name="input_n8n_worker_pools_chart_verified"></a> [n8n\_worker\_pools\_chart\_verified](#input\_n8n\_worker\_pools\_chart\_verified) | Passed to the module's n8n\_worker\_pools\_chart\_verified. Leave false for the documented path, a prerelease build such as 1.11.0-preview.workerpools.1, which the module accepts from the version string alone. Set true only when n8n\_chart\_version is a numbered build of the feature branch you have confirmed renders queueMode.workerGroups; the module takes that at your word and never re-checks it. | `bool` | `false` | no |
+| <a name="input_n8n_worker_pools_chart_verified"></a> [n8n\_worker\_pools\_chart\_verified](#input\_n8n\_worker\_pools\_chart\_verified) | Passed to the module's n8n\_worker\_pools\_chart\_verified. Leave false for the documented path, a prerelease build tagged preview.* such as 2.0.0-preview.workerpools.1, which the module accepts from the version string alone. Set true only when n8n\_chart\_version is a numbered build of the feature branch you have confirmed renders queueMode.workerGroups; the module takes that at your word and never re-checks it. | `bool` | `false` | no |
 | <a name="input_partner_id"></a> [partner\_id](#input\_partner\_id) | Azure Customer Usage Attribution (CUA) tracking ID for the azurerm provider's partner\_id, which Microsoft documents as the Terraform route. Defaults to n8n's Microsoft-issued tracking GUID; set to null to opt out, which sends no partner\_id and falls back to the ARM\_PARTNER\_ID environment variable. Accepts `<guid>`, `pid-<guid>`, or `pid-<guid>-partnercenter`. | `string` | `"f1198e81-0323-4ce9-9753-ed1a8c596b19"` | no |
 | <a name="input_pg_backup_retention_days"></a> [pg\_backup\_retention\_days](#input\_pg\_backup\_retention\_days) | Number of days to retain automated PostgreSQL Flexible Server backups, passed through to the root module's pg\_backup\_retention\_days. The default of 7 matches this example's documented sizing (Azure enforces 7-35 days for Flexible Server; it cannot disable backups). | `number` | `7` | no |
 | <a name="input_public_dns_zone_name"></a> [public\_dns\_zone\_name](#input\_public\_dns\_zone\_name) | Public Azure DNS zone created by this example. Delegate its output name servers at the domain registrar. | `string` | n/a | yes |
