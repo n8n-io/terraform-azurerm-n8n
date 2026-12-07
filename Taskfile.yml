@@ -202,10 +202,10 @@ tasks:
   ci:
     desc: >-
       Run the full local loop (fmt, validate, test, chart, smoke-test-self-check,
-      lint, example-parity, docs, markdown, version-drift) plus banners, which
-      CI does not gate on. Mirrors every CI job except checkov, which needs a
-      pinned checkov install the other tasks do not: run `task checkov`
-      separately once you have it.
+      lint, example-parity, docs, markdown,
+      version-drift) plus banners, which CI does not gate on. Mirrors every
+      CI job except checkov, which needs a pinned checkov install the other
+      tasks do not: run `task checkov` separately once you have it.
     cmds:
       - task: fmt
       - task: validate

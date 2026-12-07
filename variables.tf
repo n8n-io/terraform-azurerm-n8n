@@ -1331,18 +1331,47 @@ variable "keda_chart_version" {
 }
 
 variable "n8n_chart_version" {
-  description = "n8n Helm chart version, fetched from n8n_chart_repository (default oci://ghcr.io/n8n-io/n8n-helm-chart). The version-dependent behavior below describes the upstream charts; a mirror must serve this exact version. The default 1.16.0 matches the pin of terraform-aws-n8n #201. Functional changes since 1.11.0 that reach this module: the worker Deployment no longer renders spec.replicas once KEDA owns it (chart #201; this module always enables KEDA for workers, so the ScaledObject is the sole owner, and the first upgrade from an older chart resets the worker count to 1, terminating any surplus worker pods, until the HPA restores the floor), main pods lose the task-runner sidecar in queue mode because n8n offloads manual executions to workers (chart #179), and keda.worker.pause / pausedReplicaCount are usable (added in chart 1.12.0 by #177, reliable only from 1.13.0; see n8n_worker_keda_pause). With n8n_image_tag null (the default) the chart's appVersion is the running n8n version (2.43.5 for 1.16.0), so a chart bump is also an n8n upgrade across its database migrations. Inert here: the webhook-processor KEDA pause (this module scales webhook processors with its own HPA in scaling.tf, not the chart's ScaledObject), and 1.14.0's WEBHOOK_URL to N8N_WEBHOOK_URL rename (chart #184), S3-only N8N_AVAILABLE_BINARY_DATA_MODES removal (chart #185), and aggregated values-validation errors (chart #209): this module sets neither webhook.url nor ingress nor s3 and renders its own N8N_WEBHOOK_URL. 1.15.0 renders database.ssl.enabled as DB_POSTGRESDB_SSL_ENABLED, the name n8n reads, instead of DB_POSTGRESDB_SSL (chart #175); on the upstream repository at a numbered 1.15.0 or newer the module stops setting DB_POSTGRESDB_SSL_ENABLED itself so no container carries it twice, and keeps setting it for older charts, prereleases, and mirrors while PostgreSQL TLS is on (effective ssl_mode other than disable; with disable neither the chart nor the module sets it). 1.15.0's new extraObjects and database.ssl.existingSecret values (chart #219, #222) are not exposed. 1.16.0 stops rendering the main PodDisruptionBudget while main runs one replica (chart #228), so single-main (n8n_main_hpa_min_replicas = 1) loses its minAvailable 0 budget, which permitted every eviction anyway, and adds a liveness probe on the worker task-runner sidecar against the launcher's /healthz on port 5680 (chart #223). Its new render-time guards (more than one main requires multiMain.enabled and license.enabled, chart #229) always pass here, because the module derives multiMain.enabled from n8n_main_hpa_min_replicas, clamps the single-main HPA to 1, and always enables the license. 1.16.0's editor.url, hostAliases, image digests, per-role securityContext, N8N_ENCRYPTION_KEY_FILE, persistence annotations, and taskRunners.probes values (chart #243, #167, #240, #236, #183, #223) are not exposed; the module keeps rendering its own N8N_EDITOR_BASE_URL."
+  description = "n8n Helm chart version to deploy, fetched from n8n_chart_repository (default oci://ghcr.io/n8n-io/n8n-helm-chart). Must be an exact version, not a constraint: the Helm provider resolves this literally. The module requires chart 2.x: it passes n8n's environment through the chart 2.0 env.shared / env.worker / env.webhookProcessor maps, which a 1.x chart silently ignores in favor of its own pre-2.0 config.extraEnv, so n8n would start with no database, Redis, encryption key, or any other configuration at all. The default, 2.0.0, is the stable chart (appVersion 3.4.1, n8n 3.x) verified by this module; a mirror must serve this exact version. See docs/upgrading-n8n.md for the chart 1.16.0 to 2.0.0 migration."
   type        = string
-  default     = "1.16.0"
+  default     = "2.0.0"
 
   validation {
-    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(-.+)?$", var.n8n_chart_version))
-    error_message = "n8n_chart_version must be a semantic version such as 1.10.0 or 1.10.0-rc1."
+    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$", var.n8n_chart_version))
+    error_message = "n8n_chart_version must be an exact SemVer 2 version such as \"2.0.0\" or \"2.1.0-rc.1\". Helm resolves chart versions literally here, so a range (\">= 2.0\", \"~2.0.0\"), a leading \"v\", or a floating tag is not accepted."
+  }
+
+  validation {
+    # Guarded by the SemVer-format validation above: an unparsable version
+    # already failed that one, so this one stays silent on it rather than
+    # crashing on tonumber() below. The major component sits before the
+    # first dot regardless of any "-prerelease" or "+build" suffix, so no
+    # stripping is needed to read it. A prerelease is exempt, matching the
+    # same "trust the caller" boundary local.n8n_chart_renders_worker_pools
+    # (worker-pools.tf) already draws for the 1.11.0-based worker-pools
+    # preview chart: worker-pools.tf is untouched by the chart 2.0
+    # migration and stays on that chart's own major until
+    # n8n-io/n8n-hosting#189 ships queueMode.workerGroups on a chart that
+    # also carries decision 0012's env maps.
+    condition = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+-", var.n8n_chart_version)) ? true : (
+      can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(\\+[0-9A-Za-z.-]+)?$", var.n8n_chart_version)) ? tonumber(split(".", var.n8n_chart_version)[0]) >= 2 : true
+    )
+    error_message = "n8n_chart_version must be chart major 2 or higher, unless it is a prerelease (e.g. the 1.11.0-based worker-pools preview, which predates the chart 2.0 env-map model worker-pools.tf does not use). The module passes n8n's environment through chart 2.0's env.shared / env.worker / env.webhookProcessor maps (see helm_release.n8n), which a chart 1.x silently ignores in favor of its own pre-2.0 config.extraEnv list, so n8n would start with no database, Redis, encryption key, or any other configuration at all."
+  }
+
+  validation {
+    # Ported from terraform-aws-n8n #206: the chart 2.0.0 release candidates
+    # do not take the values this module sends for 2.0.0 (serviceAccount/S3
+    # and runner-settings differences specific to AWS do not apply here, but
+    # both candidates also ship an n8n 2.x appVersion whose main process
+    # cannot start under 2.0.0's runner settings). Later release candidates
+    # are not covered by this rule.
+    condition     = !can(regex("^2\\.0\\.0-rc\\.", var.n8n_chart_version))
+    error_message = "n8n_chart_version 2.0.0-rc.N is a release candidate this module no longer supports: the module's values target the stable 2.0.0, which the candidates do not render correctly. Use \"2.0.0\" or later."
   }
 }
 
 variable "n8n_chart_repository" {
-  description = "Helm chart repository for the n8n chart. Defaults to the public upstream (oci://ghcr.io/n8n-io/n8n-helm-chart). Terraform's Helm provider fetches the chart from wherever `terraform apply` runs, not from inside the AKS cluster, so point this at a private mirror, e.g. an ACR OCI repository, when the machine running Terraform (not the cluster) has no egress to ghcr.io. This does not affect runtime container images pulled by the cluster's nodes; use n8n_image_repository (and n8n_task_runner_image_repository) to mirror those separately. The mirror must serve the exact chart version named by n8n_chart_version; this module does not verify that a mirrored repository actually carries it. Authenticate the Terraform runner to a private OCI mirror outside this module, through the registries attribute of the caller's helm provider configuration; never embed credentials in this URL, which is stored in plans and state and is rejected when it carries user:password@ userinfo. Basic-auth https:// chart repositories are not supported. Any value other than the exact default counts as a mirror whose chart this module cannot verify: check.graceful_shutdown_fits_grace_period and check.worker_keda_pause_requires_a_supported_chart (n8n.tf) are skipped, the advisory capacity model keeps the task-runner sidecar allowance on main pods regardless of n8n_chart_version, and while PostgreSQL TLS is on (effective ssl_mode other than disable) the module keeps its own DB_POSTGRESDB_SSL_ENABLED entry in config.extraEnv even at 1.15.0 or newer, so a mirrored chart that also renders the name gives each n8n container two entries with the same value (see docs/upgrading-n8n.md)."
+  description = "Helm chart repository for the n8n chart. Defaults to the public upstream (oci://ghcr.io/n8n-io/n8n-helm-chart). Terraform's Helm provider fetches the chart from wherever `terraform apply` runs, not from inside the AKS cluster, so point this at a private mirror, e.g. an ACR OCI repository, when the machine running Terraform (not the cluster) has no egress to ghcr.io. This does not affect runtime container images pulled by the cluster's nodes; use n8n_image_repository (and n8n_task_runner_image_repository) to mirror those separately. The mirror must serve the exact chart version named by n8n_chart_version; this module does not verify that a mirrored repository actually carries it. Authenticate the Terraform runner to a private OCI mirror outside this module, through the registries attribute of the caller's helm provider configuration; never embed credentials in this URL, which is stored in plans and state and is rejected when it carries user:password@ userinfo. Basic-auth https:// chart repositories are not supported. Any value other than the exact default counts as a mirror whose chart this module cannot verify: check.graceful_shutdown_fits_grace_period and check.worker_keda_pause_requires_a_supported_chart (n8n.tf) are skipped, and the advisory capacity model keeps the task-runner sidecar allowance on main pods regardless of n8n_chart_version."
   type        = string
   default     = "oci://ghcr.io/n8n-io/n8n-helm-chart"
   nullable    = false
@@ -2076,7 +2105,7 @@ variable "n8n_worker_keda_jobs_per_replica" {
 # variable, the ignore, and its test in the release after next.
 # tflint-ignore: terraform_unused_declarations
 variable "n8n_worker_concurrency" {
-  description = "Removed after 0.1.0. Must stay null; kept for one release only so a configuration that still sets it fails with migration guidance instead of a bare \"Unsupported argument\" error. Chart 2.0 no longer renders queueMode.workerConcurrency; n8n takes each worker's concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT when it is set and ignores the --concurrency flag, and the chart's own render now fails if both are set. This module always renders executions.concurrency.productionLimit from n8n_execution_concurrency_limit, so delete n8n_worker_concurrency. If it held a value you need workers to keep running at, set n8n_execution_concurrency_limit to that value instead (its default is 100, not -1/disabled, so every worker already receives a production limit unless you changed it)."
+  description = "Removed after 0.1.0. Must stay null; kept for one release only so a configuration that still sets it fails with migration guidance instead of a bare \"Unsupported argument\" error. This module never sets queueMode.workerConcurrency; n8n takes each worker's concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT (env.worker) when it is set and ignores the --concurrency flag. Delete n8n_worker_concurrency. If it held a value you need workers to keep running at, set n8n_execution_concurrency_limit to that value instead (its default is 100, not -1/disabled, so every worker already receives a production limit unless you changed it)."
   type        = number
   default     = null
 
@@ -2180,7 +2209,7 @@ variable "n8n_execution_timeout_max" {
 }
 
 variable "n8n_execution_concurrency_limit" {
-  description = "Maximum concurrent production executions, applied process-wide and, in queue mode, to each worker: n8n takes a worker's concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT when this is set, rather than a per-worker --concurrency flag (chart decision 0012; n8n_worker_concurrency, the former way to set that flag, is a removed tombstone because chart 2.0 fails the render when both are set). Set to -1 to disable the limit."
+  description = "Maximum concurrent production executions, applied process-wide and, in queue mode, to each worker: n8n takes a worker's concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT (env.worker) when this is set, rather than a per-worker --concurrency flag (chart decision 0012; n8n_worker_concurrency, the former way to set that flag, is a removed tombstone). Chart 2.0.0 removed executions.concurrency.productionLimit, so this reaches workers only through env.worker, emitted whenever this is not -1. Set to -1 to disable the limit."
   type        = number
   default     = 100
 
@@ -2435,12 +2464,19 @@ variable "n8n_task_runner_request_timeout" {
   }
 }
 
+# Chart 2.0.0 removed the value this used to set, so it is kept only to
+# reject false at plan time until it is removed.
+# tflint-ignore: terraform_unused_declarations
 variable "n8n_task_runner_python_enabled" {
-  description = "Enable the native Python task runner."
+  description = "DEPRECATED: has no effect, and only true is accepted. Chart 2.0.0 removed taskRunners.nativePythonRunner, and n8n 3.0 no longer reads N8N_NATIVE_PYTHON_RUNNER: the task runner image decides whether Python runs, and the default n8nio/runners image runs both JavaScript and Python. Setting this to false fails the plan, because the module can no longer turn Python off. To run without Python, set n8n_task_runner_image_repository and n8n_task_runner_image_tag to a runner image that does not include it. This input will be removed in a future release. Ported from terraform-aws-n8n #206."
   type        = bool
   default     = true
+  nullable    = false
 
-  # no validation: a plain bool needs no additional constraint.
+  validation {
+    condition     = var.n8n_task_runner_python_enabled
+    error_message = "n8n_task_runner_python_enabled = false is no longer supported: chart 2.0.0 removed taskRunners.nativePythonRunner, and the task runner image now decides whether Python runs. Remove the input (it defaults to true and has no effect), and use a runner image without Python through n8n_task_runner_image_repository and n8n_task_runner_image_tag if you need Python off."
+  }
 }
 
 variable "n8n_templates_enabled" {

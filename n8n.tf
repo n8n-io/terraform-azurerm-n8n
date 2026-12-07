@@ -303,15 +303,12 @@ resource "helm_release" "n8n" {
       {
         enabled            = true
         workerReplicaCount = var.n8n_worker_keda_min_replicas
-        # queueMode.workerConcurrency is deliberately never set. Chart 2.0
-        # fails the render if it is set together with
-        # executions.concurrency.productionLimit (below), and this module
-        # always sets productionLimit from n8n_execution_concurrency_limit,
-        # whose non-disabled default (100) would collide with the flag's
-        # own non-empty former default. n8n takes a worker's concurrency
-        # from N8N_CONCURRENCY_PRODUCTION_LIMIT over the flag anyway, so
-        # n8n_execution_concurrency_limit is the one input governing it now;
-        # n8n_worker_concurrency is a removed tombstone (variables.tf).
+        # queueMode.workerConcurrency is deliberately never set.
+        # n8n_worker_concurrency (the former way to set it) is a removed
+        # tombstone (variables.tf): n8n takes a worker's concurrency from
+        # N8N_CONCURRENCY_PRODUCTION_LIMIT (env.worker, local.n8n_env_worker
+        # below) over the --concurrency flag anyway, so
+        # n8n_execution_concurrency_limit is the one input governing it now.
       },
       # One additional worker Deployment and ScaledObject per pool. Omitted
       # entirely on the default path. See worker-pools.tf.
@@ -324,14 +321,17 @@ resource "helm_release" "n8n" {
       disableProductionWebhooksOnMainProcess = true
     }
 
+    # useExternal no longer exists on chart 2.0.0 (confirmed via
+    # helm template against the published chart): database.type =
+    # "postgresdb" plus host already select the external database, the only
+    # mode this module ever sends.
     database = {
-      type        = "postgresdb"
-      useExternal = true
-      host        = local.postgres_connection.host
-      port        = local.postgres_connection.port
-      database    = local.postgres_connection.database
-      schema      = "public"
-      user        = local.postgres_connection.username
+      type     = "postgresdb"
+      host     = local.postgres_connection.host
+      port     = local.postgres_connection.port
+      database = local.postgres_connection.database
+      schema   = "public"
+      user     = local.postgres_connection.username
       # ca is set only while postgres_ssl_ca_pem is set and the mode verifies
       # the certificate (local.postgres_ssl_ca_values in locals.tf). The chart
       # renders it into its ConfigMap as DB_POSTGRESDB_SSL_CA (PEM content),
@@ -350,13 +350,15 @@ resource "helm_release" "n8n" {
       }
     }
 
+    # useExternal no longer exists on chart 2.0.0 (confirmed via helm
+    # template against the published chart): queue mode connects to
+    # redis.host directly, with nothing left to toggle.
     redis = merge({
-      enabled     = true
-      useExternal = true
-      host        = local.redis_connection.host
-      port        = local.redis_connection.port
-      username    = local.redis_connection.username == null ? "" : local.redis_connection.username
-      tls         = local.redis_connection.tls_enabled
+      enabled  = true
+      host     = local.redis_connection.host
+      port     = local.redis_connection.port
+      username = local.redis_connection.username == null ? "" : local.redis_connection.username
+      tls      = local.redis_connection.tls_enabled
       },
       local.redis_password_present ? {
         passwordSecret = {
@@ -415,9 +417,14 @@ resource "helm_release" "n8n" {
     }
 
     executions = {
-      timeout     = var.n8n_execution_timeout
-      timeoutMax  = var.n8n_execution_timeout_max
-      concurrency = { productionLimit = var.n8n_execution_concurrency_limit }
+      timeout    = var.n8n_execution_timeout
+      timeoutMax = var.n8n_execution_timeout_max
+      # No concurrency block: chart 2.0.0 stable removed
+      # executions.concurrency.productionLimit (it rendered in the earlier
+      # 2.0.0-rc.1/n8n-hosting#250 tree, but the stable release does not).
+      # The limit reaches workers as N8N_CONCURRENCY_PRODUCTION_LIMIT in
+      # env.worker instead (local.n8n_env_worker below), matching
+      # terraform-aws-n8n #206.
       data = {
         saveOnError          = var.n8n_executions_data_save_on_error
         saveOnSuccess        = var.n8n_executions_data_save_on_success
@@ -603,7 +610,17 @@ resource "helm_release" "n8n" {
         { for e in var.n8n_extra_env : e.name => e.value },
       )
 
-      worker = { for e in var.n8n_worker_extra_env : e.name => e.value }
+      # N8N_CONCURRENCY_PRODUCTION_LIMIT comes first, only while
+      # n8n_execution_concurrency_limit is not -1 (n8n's own "disabled"
+      # value, nothing to emit for it): chart 2.0.0 removed
+      # executions.concurrency.productionLimit and asks for the variable in
+      # env.worker instead, where n8n uses it as each worker's concurrency.
+      # n8n_worker_extra_env cannot repeat the name while it is set
+      # (local.n8n_managed_env_names), so merge order never decides it.
+      worker = merge(
+        var.n8n_execution_concurrency_limit != -1 ? { N8N_CONCURRENCY_PRODUCTION_LIMIT = tostring(var.n8n_execution_concurrency_limit) } : {},
+        { for e in var.n8n_worker_extra_env : e.name => e.value },
+      )
 
       # The chart renders executions.data only on main and worker pods
       # (re-checked against the pinned chart:
@@ -667,10 +684,14 @@ resource "helm_release" "n8n" {
     # this unconditional keeps every default deployment's dnsConfig omitted.
     dnsConfig = local.n8n_dns_config_values
 
+    # nativePythonRunner no longer exists on chart 2.0.0 (confirmed via
+    # helm template against the published chart): the task runner image
+    # decides whether Python runs, and the default n8nio/runners image runs
+    # both JavaScript and Python. n8n_task_runner_python_enabled is now a
+    # deprecated, accept-true-only input (variables.tf).
     taskRunners = {
-      enabled            = var.n8n_task_runners_enabled
-      mode               = "external"
-      nativePythonRunner = var.n8n_task_runner_python_enabled
+      enabled = var.n8n_task_runners_enabled
+      mode    = "external"
       # repository is merged in only when set, mirroring the top-level
       # image block above, so the chart's default n8nio/runners repository
       # stays the default for every caller who has not mirrored it.
@@ -696,15 +717,20 @@ resource "helm_release" "n8n" {
       }
     }
 
-    # The chart can render the main HPA while KEDA owns workers. Its webhook
-    # HPA is suppressed whenever keda.enabled is true, so scaling.tf owns that
-    # HPA directly instead.
+    # The chart can render the main HPA while KEDA owns workers. chart 2.0
+    # renders its own n8n-webhook-processor HPA by default (ported from
+    # terraform-aws-n8n #206, found live against the released chart), which
+    # collides on name with the Terraform-managed HPA scaling.tf owns, so
+    # that one is explicitly disabled here.
     hpa = {
       main = {
         enabled                        = true
         minReplicas                    = var.n8n_main_hpa_min_replicas
         maxReplicas                    = local.n8n_main_hpa_effective_max_replicas
         targetCPUUtilizationPercentage = var.n8n_main_hpa_cpu_threshold
+      }
+      webhookProcessor = {
+        enabled = false
       }
     }
 
@@ -763,6 +789,26 @@ resource "helm_release" "n8n" {
     precondition {
       condition     = length(var.n8n_worker_pools) > 0 ? local.n8n_chart_renders_worker_pools : true
       error_message = local.n8n_worker_pools_chart_error
+    }
+
+    # Chart 2.x needs n8n 3.x (ported from terraform-aws-n8n #206). Chart
+    # 2.0.0 configures task runners the way n8n 3.x expects (N8N_RUNNERS_MODE
+    # from the launcher, no runner token on main), and an n8n 2.x main then
+    # stops at startup with a missing runner token, so the release never
+    # becomes ready. n8n_chart_version requires chart major 2 for every
+    # numbered release, so this applies there; a prerelease chart (the
+    # 1.11.0-based worker-pools preview, see
+    # local.n8n_chart_version_is_prerelease above) predates chart 2.0's
+    # n8n-3.x requirement entirely and is exempt, same as its chart-major
+    # exemption in variables.tf. Only a readable version is checked
+    # (local.n8n_image_version_parts); a null n8n_image_tag is never
+    # checked, because the chart's own n8n 3.x appVersion applies, and a tag
+    # with no parseable version cannot be judged.
+    precondition {
+      condition = local.n8n_chart_version_is_prerelease || local.n8n_image_version_parts == null ? true : (
+        tonumber(local.n8n_image_version_parts[0]) >= 3
+      )
+      error_message = local.n8n_image_needs_n8n_3_error
     }
   }
 

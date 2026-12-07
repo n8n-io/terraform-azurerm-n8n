@@ -151,6 +151,11 @@ LOAD_SEED_JOBS="${LOAD_SEED_JOBS:-10}"      # phase 1: jobs queued to trigger th
 LOAD_JOB_DURATION_SECS="${LOAD_JOB_DURATION_SECS:-5}"
 SCALE_WAIT_SECS="${SCALE_WAIT_SECS:-240}"
 
+# Set to "true" to leave the Python Code node out of the workflow execution
+# test below, for a deployment whose task runner image has no Python
+# (a custom n8n_task_runner_image_repository / n8n_task_runner_image_tag).
+SMOKE_SKIP_PYTHON="${SMOKE_SKIP_PYTHON:-false}"
+
 # Curl timeout used by the non-load-test reachability checks.
 CURL_TIMEOUT=10
 
@@ -1370,14 +1375,54 @@ else
   esac
 fi
 
-# ── Workflow execution (webhook → set, end-to-end) ────────────────────────────
-# Mirrors the AWS sibling's multi-main "lightweight queue-mode test" —
-# we don't need to exercise the task runner here (the runner-sidecar
-# check above already covers it), so we use a Set node instead of Code.
-# Proves: webhook-processor receives the call, queues it through Redis,
-# a worker picks it up, the result lands in /api/v1/executions.
+# ── Workflow execution (webhook → queue → worker, end-to-end) ─────────────────
+# Webhook → Set, plus a JS Code node when the worker runner sidecar exists
+# and a Python Code node when Python is on. Chart 2.x has no switch for
+# it: chart 2.0.0 removed taskRunners.nativePythonRunner, and the runner
+# image decides, so the default n8nio/runners image always runs Python.
+# Chart 1.x still reads taskRunners.nativePythonRunner. Code nodes run on
+# workers in queue mode, so this is the end-to-end runner check — the
+# sidecar check above only confirms the runner container and its logs.
+# Ported from terraform-aws-n8n #206.
 
 header "Workflow execution via queue"
+
+smoke_js_runner=false
+smoke_py_runner=false
+if echo "$worker_containers" | grep -qiE "runner"; then
+  smoke_js_runner=true
+  # The chart version comes from the worker Deployment's helm.sh/chart
+  # label ("n8n-<version>"), which both chart lines set, so it needs no
+  # helm. worker_chart_label is empty when the Deployment is unreadable
+  # (worker_containers would then be empty too, so this branch would not
+  # have been entered).
+  worker_chart_label=$(kubectl get deployment n8n-worker -n "$NAMESPACE" \
+    -o jsonpath='{.metadata.labels.helm\.sh/chart}' 2>/dev/null || true)
+  worker_chart_major=""
+  [[ "$worker_chart_label" =~ ^n8n-([0-9]+)\. ]] && worker_chart_major="${BASH_REMATCH[1]}"
+  if [[ "$SMOKE_SKIP_PYTHON" == "true" ]]; then
+    info "Python runner not exercised: SMOKE_SKIP_PYTHON=true"
+  elif [[ -n "$worker_chart_major" ]] && (( worker_chart_major >= 2 )); then
+    smoke_py_runner=true
+  # Chart 1.x, or a chart version the label does not show: fall back to
+  # taskRunners.nativePythonRunner, which lives only in chart values and
+  # needs helm. Only an explicit false skips Python quietly; anything that
+  # leaves the answer open is a warning, so a pass never hides an
+  # unverified runner.
+  elif ! command -v helm &>/dev/null; then
+    warn "Python runner not verified: helm not found to read taskRunners.nativePythonRunner"
+  elif ! helm_values=$(helm get values n8n -n "$NAMESPACE" -a -o json 2>/dev/null); then
+    warn "Python runner not verified: helm get values n8n failed"
+  else
+    native_python=$(python3 -c "import sys,json; v=json.load(sys.stdin).get('taskRunners',{}).get('nativePythonRunner'); print('true' if v is True else 'false' if v is False else 'absent' if v is None else 'invalid')" <<<"$helm_values" 2>/dev/null || echo absent)
+    case "$native_python" in
+      true)   smoke_py_runner=true ;;
+      false)  info "Python runner not exercised: taskRunners.nativePythonRunner=false" ;;
+      absent) warn "Python runner not verified: taskRunners.nativePythonRunner not set" ;;
+      *)      warn "Python runner not verified: taskRunners.nativePythonRunner is not a boolean" ;;
+    esac
+  fi
+fi
 
 if [[ -z "$N8N_API_KEY" ]]; then
   skip "Workflow execution test (set N8N_API_KEY to enable)"
@@ -1388,44 +1433,44 @@ elif [[ "$WORKER_DRAINED" == "true" ]]; then
 else
   webhook_path="smoke-test-$$"
 
-  workflow_payload="{
-    \"name\": \"__smoke-test__\",
-    \"nodes\": [
-      {
-        \"id\": \"a1b2c3d4-0001-0001-0001-000000000001\",
-        \"name\": \"Webhook\",
-        \"type\": \"n8n-nodes-base.webhook\",
-        \"typeVersion\": 1,
-        \"position\": [250, 300],
-        \"webhookId\": \"${webhook_path}\",
-        \"parameters\": {
-          \"httpMethod\": \"POST\",
-          \"path\": \"${webhook_path}\",
-          \"responseMode\": \"onReceived\"
-        }
-      },
-      {
-        \"id\": \"a1b2c3d4-0002-0002-0002-000000000002\",
-        \"name\": \"Set\",
-        \"type\": \"n8n-nodes-base.set\",
-        \"typeVersion\": 3.4,
-        \"position\": [450, 300],
-        \"parameters\": {
-          \"assignments\": {
-            \"assignments\": [
-              { \"id\": \"1\", \"name\": \"smoke_test\", \"value\": \"passed\", \"type\": \"string\" }
-            ]
-          }
-        }
-      }
-    ],
-    \"connections\": {
-      \"Webhook\": {
-        \"main\": [[{ \"node\": \"Set\", \"type\": \"main\", \"index\": 0 }]]
-      }
-    },
-    \"settings\": {}
-  }"
+  # Webhook → Set, plus JS/Python Code nodes when the matching task runner
+  # is enabled on the workers.
+  workflow_payload=$(WEBHOOK_PATH="$webhook_path" RUN_JS="$smoke_js_runner" RUN_PY="$smoke_py_runner" python3 - <<'PYEOF'
+import json, os
+p = os.environ["WEBHOOK_PATH"]
+nodes = [
+    {"id": "a1b2c3d4-0001-0001-0001-000000000001", "name": "Webhook",
+     "type": "n8n-nodes-base.webhook", "typeVersion": 1, "position": [250, 300],
+     "webhookId": p,
+     "parameters": {"httpMethod": "POST", "path": p, "responseMode": "onReceived"}},
+    {"id": "a1b2c3d4-0002-0002-0002-000000000002", "name": "Set",
+     "type": "n8n-nodes-base.set", "typeVersion": 3.4, "position": [450, 300],
+     "parameters": {"assignments": {"assignments": [
+         {"id": "1", "name": "smoke_test", "value": "passed", "type": "string"}]}}},
+]
+chain = ["Set"]
+if os.environ["RUN_JS"] == "true":
+    nodes.append({"id": "a1b2c3d4-0003-0003-0003-000000000003", "name": "JS Code",
+        "type": "n8n-nodes-base.code", "typeVersion": 2, "position": [650, 300],
+        "parameters": {"jsCode": "return [{ json: { js_runner: 'passed' } }];"}})
+    chain.append("JS Code")
+if os.environ["RUN_PY"] == "true":
+    # language "python" runs on the native Python runner on n8n 2.x and 3.x
+    # (Pyodide was removed in 2.0).
+    nodes.append({"id": "a1b2c3d4-0004-0004-0004-000000000004", "name": "Python Code",
+        "type": "n8n-nodes-base.code", "typeVersion": 2, "position": [850, 300],
+        "parameters": {"language": "python",
+                       "pythonCode": "return [{'json': {'python_runner': 'passed'}}]"}})
+    chain.append("Python Code")
+conns = {"Webhook": {"main": [[{"node": "Set", "type": "main", "index": 0}]]}}
+for a, b in zip(chain, chain[1:]):
+    conns[a] = {"main": [[{"node": b, "type": "main", "index": 0}]]}
+print(json.dumps({"name": "__smoke-test__", "nodes": nodes, "connections": conns, "settings": {}}))
+PYEOF
+  )
+  exec_success_msg="Execution completed successfully — queue mode is working end-to-end"
+  [[ "$smoke_js_runner" == true ]] && exec_success_msg="$exec_success_msg (JS runner exercised)"
+  [[ "$smoke_py_runner" == true ]] && exec_success_msg="$exec_success_msg (Python runner exercised)"
 
   create_response=$(curl_to_n8n -w "\n%{http_code}" \
     --max-time 15 \
@@ -1484,7 +1529,7 @@ else
             || echo "unknown")
 
           if [[ "$exec_state" == "success" ]]; then
-            pass "Execution completed successfully — queue mode is working end-to-end"
+            pass "$exec_success_msg"
             break
           elif [[ "$exec_state" == "error" || "$exec_state" == "crashed" ]]; then
             fail "Execution ended with status: $exec_state"

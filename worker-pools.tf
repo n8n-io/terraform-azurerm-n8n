@@ -71,8 +71,13 @@ locals {
   # once n8n-io/n8n-hosting#189 merges to main and a numbered release
   # carries the feature; n8n_worker_pools_chart_verified can retire at the
   # same time.
+  # Shared with the n8n-3.x precondition on helm_release.n8n (n8n.tf):
+  # chart 2.0's n8n-3.x requirement does not apply to a prerelease chart
+  # like the 1.11.0-based worker-pools preview, which predates it entirely.
+  n8n_chart_version_is_prerelease = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+-", var.n8n_chart_version))
+
   n8n_chart_renders_worker_pools = (
-    can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+-", var.n8n_chart_version)) ||
+    local.n8n_chart_version_is_prerelease ||
     var.n8n_worker_pools_chart_verified
   )
 

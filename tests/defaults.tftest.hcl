@@ -4222,8 +4222,8 @@ run "controllers_and_base_n8n_release_in_plan" {
   }
 
   assert {
-    condition     = helm_release.n8n.version == "1.16.0" && var.n8n_image_tag == null && local.n8n_image_known_current && !local.n8n_needs_legacy_webhook_url_env
-    error_message = "The base release must pin chart 1.16.0 and leave n8n_image_tag null, so the chart's appVersion runs, counts as known current, and needs no legacy WEBHOOK_URL."
+    condition     = helm_release.n8n.version == "2.0.0" && var.n8n_image_tag == null && local.n8n_image_known_current && !local.n8n_needs_legacy_webhook_url_env
+    error_message = "The base release must pin chart 2.0.0 and leave n8n_image_tag null, so the chart's appVersion runs, counts as known current, and needs no legacy WEBHOOK_URL."
   }
 
   assert {
@@ -4460,7 +4460,7 @@ run "rejects_malformed_n8n_chart_version" {
   command = plan
 
   variables {
-    n8n_image_tag     = "2.35.0"
+    n8n_image_tag     = "3.4.1"
     n8n_chart_version = "latest"
   }
 
@@ -4635,9 +4635,10 @@ run "runtime_controls_defaults_render_in_helm_values" {
   assert {
     condition = (
       !contains(keys(yamldecode(helm_release.n8n.values[0]).queueMode), "workerConcurrency") &&
+      !contains(keys(yamldecode(helm_release.n8n.values[0]).executions), "concurrency") &&
       yamldecode(helm_release.n8n.values[0]).executions.timeout == 7200 &&
       yamldecode(helm_release.n8n.values[0]).executions.timeoutMax == 7200 &&
-      yamldecode(helm_release.n8n.values[0]).executions.concurrency.productionLimit == 100 &&
+      yamldecode(helm_release.n8n.values[0]).env.worker.N8N_CONCURRENCY_PRODUCTION_LIMIT == "100" &&
       yamldecode(helm_release.n8n.values[0]).executions.pruning.enabled &&
       yamldecode(helm_release.n8n.values[0]).executions.pruning.maxAge == 336 &&
       yamldecode(helm_release.n8n.values[0]).executions.pruning.maxCount == 10000 &&
@@ -4682,7 +4683,7 @@ run "runtime_controls_defaults_render_in_helm_values" {
     condition = (
       yamldecode(helm_release.n8n.values[0]).taskRunners.enabled &&
       !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners.image), "tag") &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.nativePythonRunner &&
+      !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners), "nativePythonRunner") &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.launcher.autoShutdownTimeout == 15 &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.resources.requests.cpu == "200m" &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.resources.requests.memory == "512Mi" &&
@@ -4690,7 +4691,7 @@ run "runtime_controls_defaults_render_in_helm_values" {
       yamldecode(helm_release.n8n.values[0]).taskRunners.resources.limits.memory == "1Gi" &&
       yamldecode(helm_release.n8n.values[0]).env.shared["N8N_RUNNERS_TASK_REQUEST_TIMEOUT"] == "300"
     )
-    error_message = "Task-runner enablement, an omitted image tag (the chart's appVersion), Python support, resources, and timeouts must render into Helm values."
+    error_message = "Task-runner enablement, an omitted image tag (the chart's appVersion), no nativePythonRunner key (removed on chart 2.0.0), resources, and timeouts must render into Helm values."
   }
 
   assert {
@@ -5217,7 +5218,6 @@ run "runtime_control_overrides_render_in_helm_values" {
     n8n_task_runner_memory_limit            = "1280Mi"
     n8n_task_runner_auto_shutdown_timeout   = 0
     n8n_task_runner_request_timeout         = 600
-    n8n_task_runner_python_enabled          = false
     n8n_templates_enabled                   = false
     n8n_personalization_enabled             = false
     n8n_reinstall_missing_packages          = true
@@ -5241,10 +5241,10 @@ run "runtime_control_overrides_render_in_helm_values" {
       yamldecode(helm_release.n8n.values[0]).config.timezone == "Europe/Berlin" &&
       !contains(keys(yamldecode(helm_release.n8n.values[0]).queueMode), "workerConcurrency") &&
       yamldecode(helm_release.n8n.values[0]).executions.timeout == -1 &&
-      yamldecode(helm_release.n8n.values[0]).executions.concurrency.productionLimit == -1 &&
+      !contains(keys(yamldecode(helm_release.n8n.values[0]).env.worker), "N8N_CONCURRENCY_PRODUCTION_LIMIT") &&
       yamldecode(helm_release.n8n.values[0]).executions.pruning.maxCount == 0
     )
-    error_message = "Runtime overrides must flow through chart-native timezone, execution, and pruning values, and queueMode.workerConcurrency must never render (removed in chart 2.0)."
+    error_message = "Runtime overrides must flow through chart-native timezone, execution, and pruning values; queueMode.workerConcurrency must never render (removed tombstone), and n8n_execution_concurrency_limit = -1 must omit N8N_CONCURRENCY_PRODUCTION_LIMIT from env.worker entirely."
   }
 
   assert {
@@ -5269,14 +5269,14 @@ run "runtime_control_overrides_render_in_helm_values" {
     condition = (
       !yamldecode(helm_release.n8n.values[0]).taskRunners.enabled &&
       !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners.image), "tag") &&
-      !yamldecode(helm_release.n8n.values[0]).taskRunners.nativePythonRunner &&
+      !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners), "nativePythonRunner") &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.launcher.autoShutdownTimeout == 0 &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.resources.requests.cpu == "250m" &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.resources.requests.memory == "640Mi" &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.resources.limits.cpu == "1200m" &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.resources.limits.memory == "1280Mi"
     )
-    error_message = "Task-runner enablement, an omitted image tag (the chart's appVersion), Python toggle, and auto-shutdown override must render."
+    error_message = "Task-runner enablement, an omitted image tag (the chart's appVersion), no nativePythonRunner key (removed on chart 2.0.0), and auto-shutdown override must render."
   }
 
   assert {
@@ -5301,7 +5301,7 @@ run "rejects_invalid_runtime_string_formats" {
   command = plan
 
   variables {
-    n8n_image_tag                   = "2.35.0"
+    n8n_image_tag                   = "3.4.1"
     n8n_timezone                    = "Europe Berlin"
     n8n_log_level                   = "trace"
     n8n_log_output                  = "json"
@@ -5444,8 +5444,8 @@ run "custom_image_volumes_and_environment_render_on_all_pods" {
     redis_external_host        = "redis.external.example.com"
 
     n8n_image_repository             = "registry.internal:5000/n8n/custom"
-    n8n_image_tag                    = "2.35.0-custom"
-    n8n_task_runner_image_tag        = "2.35.0"
+    n8n_image_tag                    = "3.4.1-custom"
+    n8n_task_runner_image_tag        = "3.4.1"
     n8n_task_runner_image_repository = "registry.internal:5000/n8n/runners"
     n8n_image_pull_secrets           = ["registry-creds", "registry-fallback"]
     n8n_helm_timeout                 = 900
@@ -5520,8 +5520,8 @@ run "custom_image_volumes_and_environment_render_on_all_pods" {
     condition = (
       helm_release.n8n.timeout == 900 &&
       yamldecode(helm_release.n8n.values[0]).image.repository == "registry.internal:5000/n8n/custom" &&
-      yamldecode(helm_release.n8n.values[0]).image.tag == "2.35.0-custom" &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.image.tag == "2.35.0" &&
+      yamldecode(helm_release.n8n.values[0]).image.tag == "3.4.1-custom" &&
+      yamldecode(helm_release.n8n.values[0]).taskRunners.image.tag == "3.4.1" &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.image.repository == "registry.internal:5000/n8n/runners" &&
       !yamldecode(helm_release.n8n.values[0]).serviceAccount.create &&
       yamldecode(helm_release.n8n.values[0]).serviceAccount.name == "n8n-enterprise-pull"
@@ -5556,7 +5556,7 @@ run "rejects_invalid_custom_image_and_volume_inputs" {
   command = plan
 
   variables {
-    n8n_image_tag          = "2.35.0"
+    n8n_image_tag          = "3.4.1"
     n8n_image_repository   = "https://registry.example.com/n8n"
     n8n_image_pull_secrets = ["registry-creds", "registry-creds"]
     n8n_helm_timeout       = 59.5
@@ -5605,9 +5605,9 @@ run "rejects_multiple_custom_extension_paths" {
   command = plan
 
   variables {
-    n8n_image_tag              = "2.35.0"
+    n8n_image_tag              = "3.4.1"
     n8n_image_repository       = "registry.example.com/n8n"
-    n8n_task_runner_image_tag  = "2.35.0"
+    n8n_task_runner_image_tag  = "3.4.1"
     n8n_custom_extensions_path = "/opt/nodes;/opt/more-nodes"
   }
 
@@ -5618,9 +5618,9 @@ run "rejects_unsafe_custom_extension_path" {
   command = plan
 
   variables {
-    n8n_image_tag              = "2.35.0"
+    n8n_image_tag              = "3.4.1"
     n8n_image_repository       = "registry.example.com/n8n"
-    n8n_task_runner_image_tag  = "2.35.0"
+    n8n_task_runner_image_tag  = "3.4.1"
     n8n_custom_extensions_path = "/home/node/.n8n/custom"
   }
 
@@ -5981,8 +5981,8 @@ run "worker_extra_env_omitted_by_default" {
     }
   }
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).env.worker == {}
-    error_message = "env.worker must render as an empty map when n8n_worker_extra_env is empty (the default)."
+    condition     = yamldecode(helm_release.n8n.values[0]).env.worker == { N8N_CONCURRENCY_PRODUCTION_LIMIT = "100" }
+    error_message = "env.worker must render only N8N_CONCURRENCY_PRODUCTION_LIMIT (from the n8n_execution_concurrency_limit default, 100) when n8n_worker_extra_env is empty (the default)."
   }
 }
 
@@ -6118,7 +6118,7 @@ run "warns_when_custom_image_has_no_explicit_runner_tag" {
   command = plan
 
   variables {
-    n8n_image_tag        = "2.35.0"
+    n8n_image_tag        = "3.4.1"
     n8n_image_repository = "registry.example.com/n8n"
   }
 
@@ -6130,8 +6130,8 @@ run "warns_when_runner_tag_mismatches_application_version" {
 
   variables {
     n8n_image_repository      = "registry.example.com/n8n"
-    n8n_image_tag             = "2.35.0-custom"
-    n8n_task_runner_image_tag = "2.34.0"
+    n8n_image_tag             = "3.4.1-custom"
+    n8n_task_runner_image_tag = "3.4.0"
   }
 
   expect_failures = [check.task_runner_image_tag_matches_application_version]
@@ -6151,10 +6151,10 @@ run "image_pull_secrets_with_only_a_runner_mirror_do_not_warn" {
   command = plan
 
   variables {
-    n8n_image_tag                    = "2.35.0"
+    n8n_image_tag                    = "3.4.1"
     n8n_image_pull_secrets           = ["registry-creds"]
     n8n_task_runner_image_repository = "registry.example.com/runners"
-    n8n_task_runner_image_tag        = "2.35.0"
+    n8n_task_runner_image_tag        = "3.4.1"
   }
 }
 
@@ -6185,7 +6185,7 @@ run "warns_when_runner_mirror_has_no_explicit_tag" {
   command = plan
 
   variables {
-    n8n_image_tag                    = "2.35.0"
+    n8n_image_tag                    = "3.4.1"
     n8n_image_repository             = "registry.example.com/n8n"
     n8n_task_runner_image_repository = "registry.example.com/runners"
   }
@@ -6271,9 +6271,9 @@ run "accepts_bare_runner_repository_at_the_normalized_limit" {
   command = plan
 
   variables {
-    n8n_image_tag                    = "2.35.0"
+    n8n_image_tag                    = "3.4.1"
     n8n_task_runner_image_repository = join("", [for i in range(247) : "a"])
-    n8n_task_runner_image_tag        = "2.35.0"
+    n8n_task_runner_image_tag        = "3.4.1"
   }
 }
 
@@ -6293,9 +6293,9 @@ run "rejects_bare_application_repository_over_the_normalized_length" {
   command = plan
 
   variables {
-    n8n_image_tag             = "2.35.0"
+    n8n_image_tag             = "3.4.1"
     n8n_image_repository      = join("", [for i in range(248) : "a"])
-    n8n_task_runner_image_tag = "2.35.0"
+    n8n_task_runner_image_tag = "3.4.1"
   }
 
   expect_failures = [var.n8n_image_repository]
@@ -6309,7 +6309,7 @@ run "accepts_a_255_character_repository_path_behind_a_registry" {
   command = plan
 
   variables {
-    n8n_image_tag              = "2.35.0"
+    n8n_image_tag              = "3.4.1"
     create_database            = false
     postgres_external_host     = "postgres.external.example.com"
     postgres_external_username = "n8n_app"
@@ -6319,7 +6319,7 @@ run "accepts_a_255_character_repository_path_behind_a_registry" {
 
     n8n_image_repository             = "registry.example.com/${join("", [for i in range(255) : "a"])}"
     n8n_task_runner_image_repository = "registry.example.com/${join("", [for i in range(255) : "b"])}"
-    n8n_task_runner_image_tag        = "2.35.0"
+    n8n_task_runner_image_tag        = "3.4.1"
   }
 
   override_resource {
@@ -6388,9 +6388,9 @@ run "warns_when_runner_tag_is_inert" {
   command = plan
 
   variables {
-    n8n_image_tag             = "2.35.0"
+    n8n_image_tag             = "3.4.1"
     n8n_task_runners_enabled  = false
-    n8n_task_runner_image_tag = "2.35.0"
+    n8n_task_runner_image_tag = "3.4.1"
   }
 
   expect_failures = [check.task_runner_image_tag_requires_task_runners]
@@ -6631,7 +6631,11 @@ run "rejects_azure_execution_mode_without_lifecycle_guard" {
   expect_failures = [var.n8n_execution_data_storage_mode]
 }
 
-run "database_only_modes_allow_pre_azure_n8n_version" {
+# The n8n-3.x floor (helm_release.n8n's precondition) is unconditional,
+# unlike the Azure-mode-specific 2.29 floor below it: it applies even to a
+# database-only deployment that never touches Azure storage, because every
+# chart 2.x release needs n8n 3.x regardless of storage mode.
+run "database_only_mode_still_enforces_the_n8n_3_floor" {
   command = plan
 
   variables {
@@ -6640,10 +6644,7 @@ run "database_only_modes_allow_pre_azure_n8n_version" {
     n8n_image_tag                   = "2.28.9"
   }
 
-  assert {
-    condition     = var.n8n_image_tag == "2.28.9" && !local.n8n_azure_storage_enabled
-    error_message = "The n8n 2.29 floor must apply to Azure modes rather than an unrelated database-only deployment."
-  }
+  expect_failures = [helm_release.n8n]
 }
 
 run "retained_azure_read_access_keeps_blob_connection" {
@@ -6852,6 +6853,11 @@ run "renders_legacy_webhook_url_for_pre_2_30_images" {
   command = plan
 
   variables {
+    # local.n8n_needs_legacy_webhook_url_env only reads n8n_image_tag, not
+    # the chart version, but the chart-2.x precondition on helm_release.n8n
+    # requires n8n 3.x for any numbered chart, so a pre-2.30 image needs the
+    # prerelease exemption (worker-pools.tf's preview chart) to plan at all.
+    n8n_chart_version               = "1.11.0-preview.workerpools.1"
     n8n_binary_data_storage_mode    = "database"
     n8n_execution_data_storage_mode = "database"
     n8n_image_tag                   = "2.29.9-custom"
@@ -6874,7 +6880,10 @@ run "omits_legacy_webhook_url_from_2_30_0" {
   command = plan
 
   variables {
-    n8n_image_tag = "2.30.0"
+    # See renders_legacy_webhook_url_for_pre_2_30_images above for why a
+    # pre-3.0 n8n_image_tag needs the prerelease exemption to plan at all.
+    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_image_tag     = "2.30.0"
   }
 
   assert {
@@ -7125,6 +7134,11 @@ run "workload_autoscalers_and_replica_floors_render" {
   }
 
   assert {
+    condition     = yamldecode(helm_release.n8n.values[0]).hpa.webhookProcessor.enabled == false
+    error_message = "hpa.webhookProcessor.enabled must be false: chart 2.0 renders its own n8n-webhook-processor HPA by default, which collides on name with the Terraform-managed HPA scaling.tf owns."
+  }
+
+  assert {
     condition = (
       kubernetes_horizontal_pod_autoscaler_v2.n8n_webhook[0].spec[0].scale_target_ref[0].name == "n8n-webhook-processor" &&
       kubernetes_horizontal_pod_autoscaler_v2.n8n_webhook[0].spec[0].min_replicas == 2 &&
@@ -7324,7 +7338,7 @@ run "warns_when_worker_pause_uses_the_worker_pools_preview_chart" {
   command = plan
 
   variables {
-    n8n_image_tag         = "2.35.0"
+    n8n_image_tag         = "3.4.1"
     n8n_chart_version     = "1.11.0-preview.workerpools.1"
     n8n_worker_keda_pause = true
   }
@@ -7336,7 +7350,13 @@ run "warns_when_worker_pause_uses_chart_1_12_0" {
   command = plan
 
   variables {
-    n8n_chart_version     = "1.12.0"
+    # A numbered 1.12.0 is no longer a valid n8n_chart_version (chart major
+    # 2 or higher is required); the prerelease form keeps this run's floor
+    # check (1.12 predates 1.13's keda.worker.pause fix) exercisable. An
+    # explicit n8n_image_tag keeps check.n8n_image_version_is_known quiet,
+    # since this chart is not the verified worker-pools preview.
+    n8n_chart_version     = "1.12.0-test.1"
+    n8n_image_tag         = "2.35.0"
     n8n_worker_keda_pause = true
   }
 
@@ -7361,7 +7381,7 @@ run "allows_worker_pause_on_a_1_13_preview_chart" {
   command = plan
 
   variables {
-    n8n_image_tag         = "2.35.0"
+    n8n_image_tag         = "3.4.1"
     n8n_chart_version     = "1.13.0-preview.1"
     n8n_worker_keda_pause = true
   }
@@ -7378,9 +7398,9 @@ run "skips_worker_pause_chart_check_on_a_mirrored_chart" {
   command = plan
 
   variables {
-    n8n_image_tag         = "2.35.0"
+    n8n_image_tag         = "3.4.1"
     n8n_chart_repository  = "oci://mirror.example.com/n8n-helm-chart"
-    n8n_chart_version     = "1.12.0"
+    n8n_chart_version     = "2.0.0"
     n8n_worker_keda_pause = true
   }
 
@@ -8768,7 +8788,7 @@ run "rejects_malformed_n8n_chart_repository" {
   command = plan
 
   variables {
-    n8n_image_tag        = "2.35.0"
+    n8n_image_tag        = "3.4.1"
     n8n_chart_repository = "not-a-url"
   }
 
@@ -8780,7 +8800,7 @@ run "rejects_n8n_chart_repository_with_embedded_credentials" {
   command = plan
 
   variables {
-    n8n_image_tag        = "2.35.0"
+    n8n_image_tag        = "3.4.1"
     n8n_chart_repository = "oci://user:token@mirror.example.com/n8n-helm-chart"
   }
 
@@ -8791,7 +8811,7 @@ run "rejects_n8n_chart_repository_without_a_host" {
   command = plan
 
   variables {
-    n8n_image_tag        = "2.35.0"
+    n8n_image_tag        = "3.4.1"
     n8n_chart_repository = "https:///charts"
   }
 
@@ -8802,7 +8822,7 @@ run "rejects_n8n_chart_repository_with_a_hyphen_only_host" {
   command = plan
 
   variables {
-    n8n_image_tag        = "2.35.0"
+    n8n_image_tag        = "3.4.1"
     n8n_chart_repository = "oci://-"
   }
 
@@ -8813,7 +8833,7 @@ run "rejects_n8n_chart_repository_with_an_empty_host_label" {
   command = plan
 
   variables {
-    n8n_image_tag        = "2.35.0"
+    n8n_image_tag        = "3.4.1"
     n8n_chart_repository = "oci://foo..bar/n8n-helm-chart"
   }
 
@@ -8824,7 +8844,7 @@ run "accepts_n8n_chart_repository_with_a_dns_host_and_port" {
   command = plan
 
   variables {
-    n8n_image_tag        = "2.35.0"
+    n8n_image_tag        = "3.4.1"
     n8n_chart_repository = "oci://registry-1.internal.example.com:5000/n8n-helm-chart"
   }
 
@@ -8838,7 +8858,7 @@ run "accepts_n8n_chart_repository_with_a_port_or_ipv6_host" {
   command = plan
 
   variables {
-    n8n_image_tag        = "2.35.0"
+    n8n_image_tag        = "3.4.1"
     n8n_chart_repository = "oci://[2001:db8::1]:5000/n8n-helm-chart"
   }
 
@@ -9453,7 +9473,7 @@ run "passes_custom_n8n_chart_repository_to_the_helm_release" {
   command = plan
 
   variables {
-    n8n_image_tag        = "2.35.0"
+    n8n_image_tag        = "3.4.1"
     n8n_chart_repository = "oci://mirror.example.com/n8n-helm-chart"
   }
 
@@ -10402,7 +10422,7 @@ run "graceful_shutdown_check_skips_for_a_custom_chart_repository" {
   command = plan
 
   variables {
-    n8n_image_tag = "2.35.0"
+    n8n_image_tag = "3.4.1"
     # Same 30 + 31 = 61 over the default 60s grace period that
     # graceful_shutdown_timeout_null_default_warns_when_it_does_not_fit warns
     # on against the upstream chart. A custom n8n_chart_repository's
@@ -12060,6 +12080,26 @@ run "worker_extra_env_rejects_deprecated_binary_data_modes" {
   expect_failures = [var.n8n_worker_extra_env]
 }
 
+run "extra_env_rejects_chart_computed_deployment_artifact" {
+  command = plan
+
+  variables {
+    n8n_extra_env = [{ name = "N8N_DEPLOYMENT_ARTIFACT", value = "custom" }]
+  }
+
+  expect_failures = [var.n8n_extra_env]
+}
+
+run "worker_extra_env_rejects_chart_computed_deployment_artifact" {
+  command = plan
+
+  variables {
+    n8n_worker_extra_env = [{ name = "N8N_DEPLOYMENT_ARTIFACT", value = "custom" }]
+  }
+
+  expect_failures = [var.n8n_worker_extra_env]
+}
+
 run "worker_pools_reject_deprecated_binary_data_modes" {
   command = plan
 
@@ -12169,62 +12209,31 @@ run "capacity_model_drops_main_runner_on_the_default_chart" {
   command = plan
 
   assert {
-    condition     = var.n8n_chart_version == "1.16.0" && local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 15400
-    error_message = "Upstream chart 1.16.0 must count runners only on workers: 15400m at default ceilings, got ${local.n8n_peak_cpu_request_millis}m."
+    condition     = var.n8n_chart_version == "2.0.0" && local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 15400
+    error_message = "The default chart 2.0.0 must count runners only on workers: 15400m at default ceilings, got ${local.n8n_peak_cpu_request_millis}m."
   }
 }
 
-run "capacity_model_drops_main_runner_on_chart_1_15_0" {
+# 1.12.0-1.16.0 are no longer constructible n8n_chart_version pins (chart
+# major 2 or higher is required); their historical verified-list entries in
+# local.n8n_chart_has_worker_only_runners (scaling.tf) stay for the record,
+# but the only way left to exercise an *unverified* chart's conservative
+# fallback is the prerelease and mirror runs below.
+
+# A numbered chart below major 2 is rejected outright (n8n_chart_version's
+# own validation), so "an older chart keeps the conservative main-sidecar
+# allowance" can no longer be constructed as a passing scenario; this now
+# asserts the rejection itself. capacity_model_keeps_main_runner_on_a_preview_chart
+# below covers the still-reachable "unverified chart" conservative-allowance case.
+run "rejects_a_pre_chart_2_numbered_version" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.15.0"
-  }
-
-  assert {
-    condition     = local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 15400
-    error_message = "Upstream chart 1.15.0 places runners on workers only and must stay modeled that way after the 1.16.0 bump."
-  }
-}
-
-run "capacity_model_drops_main_runner_on_chart_1_14_0" {
-  command = plan
-
-  variables {
-    n8n_chart_version = "1.14.0"
-  }
-
-  assert {
-    condition     = local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 15400
-    error_message = "Upstream chart 1.14.0 places runners on workers only and must stay modeled that way after the 1.15.0 bump."
-  }
-}
-
-run "capacity_model_drops_main_runner_on_chart_1_12_0" {
-  command = plan
-
-  variables {
-    n8n_chart_version = "1.12.0"
-  }
-
-  assert {
-    condition     = local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 15400
-    error_message = "Upstream chart 1.12.0 introduced worker-only runners and must be modeled the same as 1.13.0."
-  }
-}
-
-run "capacity_model_keeps_main_runner_on_an_older_chart" {
-  command = plan
-
-  variables {
-    n8n_image_tag     = "2.35.0"
+    n8n_image_tag     = "3.4.1"
     n8n_chart_version = "1.11.0"
   }
 
-  assert {
-    condition     = !local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 16600
-    error_message = "Chart 1.11.0 still renders the main sidecar, so the model must keep 6 x 200m for main: 16600m expected, got ${local.n8n_peak_cpu_request_millis}m."
-  }
+  expect_failures = [var.n8n_chart_version]
 }
 
 # A mirror can serve a rebuilt chart under a verified version number, so the
@@ -12234,12 +12243,12 @@ run "capacity_model_keeps_main_runner_on_a_mirrored_chart" {
   command = plan
 
   variables {
-    n8n_image_tag        = "2.35.0"
+    n8n_image_tag        = "3.4.1"
     n8n_chart_repository = "oci://mirror.example.com/n8n-helm-chart"
   }
 
   assert {
-    condition     = var.n8n_chart_version == "1.16.0" && !local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 16600
+    condition     = var.n8n_chart_version == "2.0.0" && !local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 16600
     error_message = "A mirrored chart at a verified version must keep the main-sidecar allowance: 16600m expected, got ${local.n8n_peak_cpu_request_millis}m."
   }
 }
@@ -12248,7 +12257,7 @@ run "capacity_model_keeps_main_runner_on_a_preview_chart" {
   command = plan
 
   variables {
-    n8n_image_tag     = "2.35.0"
+    n8n_image_tag     = "3.4.1"
     n8n_chart_version = "1.13.0-preview.workerpools.1"
   }
 
@@ -12584,7 +12593,7 @@ run "worker_pools_fail_the_plan_when_the_default_chart_predates_them" {
 
   variables {
     # No n8n_chart_version: the module default, which is a numbered release
-    # (1.11.0 at the time of writing) and so never passes the guard, whatever
+    # (2.0.0 at the time of writing) and so never passes the guard, whatever
     # the number is.
     n8n_image_tag    = "2.39.0"
     n8n_worker_pools = [{ name = "gpu" }]
@@ -12597,8 +12606,8 @@ run "worker_pools_fail_the_plan_on_any_numbered_release" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0"
-    n8n_image_tag     = "2.39.0"
+    n8n_chart_version = "2.1.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu" }]
   }
 
@@ -12614,8 +12623,8 @@ run "worker_pools_reject_the_old_placeholder_minimum_regardless" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.12.0"
-    n8n_image_tag     = "2.39.0"
+    n8n_chart_version = "2.2.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu" }]
   }
 
@@ -12681,8 +12690,8 @@ run "worker_pools_accept_a_numbered_chart_the_caller_has_verified" {
   command = plan
 
   variables {
-    n8n_chart_version               = "1.11.0"
-    n8n_image_tag                   = "2.39.0"
+    n8n_chart_version               = "2.3.0"
+    n8n_image_tag                   = "3.4.1"
     n8n_worker_pools_chart_verified = true
     n8n_worker_pools                = [{ name = "gpu" }]
   }
@@ -12775,12 +12784,12 @@ run "n8n_image_floor_for_pools_is_inert_without_pools" {
   command = plan
 
   variables {
-    n8n_image_tag = "2.30.0"
+    n8n_image_tag = "3.4.1"
   }
 
   assert {
     condition     = length(local.n8n_worker_groups) == 0
-    error_message = "an image older than 2.39 must remain valid while n8n_worker_pools is empty"
+    error_message = "n8n_worker_groups must stay empty while n8n_worker_pools is empty, regardless of n8n_image_tag"
   }
 }
 
@@ -12791,16 +12800,16 @@ run "n8n_image_floor_for_pools_is_inert_without_pools" {
 # (local.n8n_chart_default_image_current). Everywhere else the version is
 # unknown at plan time: check.n8n_image_version_is_known warns, WEBHOOK_URL is
 # still rendered, and n8n_worker_pools fails the plan.
-run "null_image_tag_from_chart_1_12_0_is_known_current" {
+run "null_image_tag_from_chart_2_0_0_is_known_current" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.12.0"
+    n8n_chart_version = "2.0.0"
   }
 
   assert {
     condition     = local.n8n_image_known_current && !local.n8n_needs_legacy_webhook_url_env && length(local.n8n_legacy_webhook_url_env) == 0
-    error_message = "Upstream chart 1.12.0 (appVersion 2.39.6) is the first with a concrete appVersion, so a null tag must count as known current and render no legacy WEBHOOK_URL alias (N8N_WEBHOOK_URL is chart-native via webhook.url)."
+    error_message = "Upstream chart 2.0.0 (appVersion 3.4.1) has a concrete appVersion, so a null tag must count as known current and render no legacy WEBHOOK_URL alias (N8N_WEBHOOK_URL is chart-native via webhook.url)."
   }
 }
 
@@ -12810,7 +12819,10 @@ run "null_image_tag_on_a_floating_chart_warns_and_keeps_legacy_webhook_url" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0"
+    # A numbered 1.11.0 is no longer a valid n8n_chart_version; the
+    # worker-pools preview chart is the one remaining floating-tag, pre-1.12
+    # chart this module can plan with.
+    n8n_chart_version = "1.11.0-preview.workerpools.1"
   }
 
   expect_failures = [check.n8n_image_version_is_known]
@@ -12874,7 +12886,7 @@ run "explicit_image_tag_renders_on_both_images" {
     postgres_external_password = "synthetic-external-postgres-password"
     create_redis               = false
     redis_external_host        = "redis.external.example.com"
-    n8n_image_tag              = "2.35.0"
+    n8n_image_tag              = "3.4.1"
   }
 
   override_resource {
@@ -12889,8 +12901,8 @@ run "explicit_image_tag_renders_on_both_images" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).image.tag == "2.35.0" &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.image.tag == "2.35.0" &&
+      yamldecode(helm_release.n8n.values[0]).image.tag == "3.4.1" &&
+      yamldecode(helm_release.n8n.values[0]).taskRunners.image.tag == "3.4.1" &&
       !local.n8n_image_known_current && !local.n8n_image_version_unknown && !local.n8n_needs_legacy_webhook_url_env
     )
     error_message = "A pinned n8n_image_tag must render as image.tag and, with no runner tag, taskRunners.image.tag, exactly as before the null default, and decide WEBHOOK_URL from the tag itself."
@@ -12901,7 +12913,10 @@ run "explicit_image_tag_below_2_30_keeps_legacy_webhook_url" {
   command = plan
 
   variables {
-    n8n_image_tag = "2.29.0"
+    # See renders_legacy_webhook_url_for_pre_2_30_images for why a pre-3.0
+    # n8n_image_tag needs the prerelease exemption to plan at all.
+    n8n_chart_version = "1.11.0-preview.workerpools.1"
+    n8n_image_tag     = "2.29.0"
   }
 
   assert {

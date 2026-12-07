@@ -179,6 +179,9 @@ locals {
   n8n_image_known_current   = var.n8n_image_tag == null && local.n8n_chart_default_image_current
   n8n_image_version_unknown = var.n8n_image_tag == null && !local.n8n_chart_default_image_current
   n8n_image_version_parts   = var.n8n_image_tag == null ? null : try(regex("^([0-9]+)\\.([0-9]+)\\.", var.n8n_image_tag), null)
+  # Shared by the n8n-3.x precondition on helm_release.n8n, ported from
+  # terraform-aws-n8n #206.
+  n8n_image_needs_n8n_3_error = local.n8n_image_version_parts == null ? "" : "The pinned n8n image reads as version ${local.n8n_image_version_parts[0]}.${local.n8n_image_version_parts[1]} (from n8n_image_tag), but n8n chart 2.x needs n8n 3.x: it configures task runners the way n8n 3.x expects, and an n8n 2.x main stops at startup with a missing runner token. Set n8n_image_tag to an n8n 3.x version, or leave it null to use the chart's own version. Upgrading from n8n 2.x is one-way; see docs/upgrading-n8n.md."
   n8n_needs_legacy_webhook_url_env = local.n8n_image_version_parts != null ? (
     tonumber(local.n8n_image_version_parts[0]) < 2 || (
       tonumber(local.n8n_image_version_parts[0]) == 2 &&
@@ -565,6 +568,9 @@ locals {
   # needs them (see UPGRADING.md's guidance on the chart's own repository).
   n8n_managed_env_names = [
     "EXECUTIONS_MODE",
+    # Chart 2.0 computes this from its own chart metadata (n8n-hosting#250);
+    # ported from terraform-aws-n8n #206's reserved-names review follow-up.
+    "N8N_DEPLOYMENT_ARTIFACT",
     "N8N_COMMUNITY_PACKAGES_PREVENT_LOADING",
     "N8N_COMMUNITY_PACKAGES_REGISTRY",
     "N8N_CONCURRENCY_PRODUCTION_LIMIT",

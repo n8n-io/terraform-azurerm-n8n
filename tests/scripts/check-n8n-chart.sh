@@ -109,6 +109,20 @@ echo "== Pulling n8n preview chart ${preview_chart_version} (worker pools) =="
 mkdir -p "$tmp/preview"
 helm pull "oci://ghcr.io/n8n-io/n8n-helm-chart/n8n" --version "$preview_chart_version" --untar --untardir "$tmp/preview"
 
+# This preview build is cut from the pre-2.0 (queueMode.workerGroups) branch
+# and predates chart 2.0's env-as-maps model (decision 0012): it still reads
+# the chart 1.x config.extraEnv-style lists, which n8n.tf no longer sends,
+# so N8N_WORKER_POOL_NAME/N8N_WORKER_POOLS_ENABLED would render nowhere on
+# it. Render and assert on it only once a chart >= 2.x preview build exists
+# (ported from terraform-aws-n8n #206's same skip).
+preview_chart_major="${preview_chart_version%%.*}"
+if (( preview_chart_major >= 2 )); then
+  worker_pools_renderable=true
+else
+  worker_pools_renderable=false
+  echo "SKIP: worker pools against chart ${preview_chart_version} (chart major ${preview_chart_major} predates chart 2.0's env model; this module no longer sends the chart 1.x config.extraEnv shape it would need)"
+fi
+
 # Export each fixture's exact planned Helm values. Secret references keep the
 # values known and non-sensitive; no credential payload enters the plan.
 echo "== Planning module Helm values with mocked providers =="
@@ -287,13 +301,15 @@ for template in deployment-main deployment-worker deployment-webhook-processor; 
   render "$tmp/license-cert-values.json" license-cert "$template"
 done
 
-# Against the preview chart: Helm's schema validation runs on every one of
-# these calls, so a values shape the workerGroups schema rejects (for example
-# an empty authenticationRef.name) fails here, not at apply.
-for template in deployment-worker-group scaledobject-worker-group scaledobject-worker deployment-main; do
-  render "$tmp/worker-pools-values.json" worker-pools "$template" "$tmp/preview/n8n"
-  render "$tmp/worker-pools-auth-values.json" worker-pools-auth "$template" "$tmp/preview/n8n"
-done
+if [[ "$worker_pools_renderable" == true ]]; then
+  # Against the preview chart: Helm's schema validation runs on every one of
+  # these calls, so a values shape the workerGroups schema rejects (for example
+  # an empty authenticationRef.name) fails here, not at apply.
+  for template in deployment-worker-group scaledobject-worker-group scaledobject-worker deployment-main; do
+    render "$tmp/worker-pools-values.json" worker-pools "$template" "$tmp/preview/n8n"
+    render "$tmp/worker-pools-auth-values.json" worker-pools-auth "$template" "$tmp/preview/n8n"
+  done
+fi
 
 main_min=$(console <<< 'var.n8n_main_hpa_min_replicas')
 main_max=$(console <<< 'var.n8n_main_hpa_max_replicas')
@@ -381,7 +397,10 @@ echo "== Verify topology manifests (single-main, minimum 1, configured maximum 2
 jq -e '.spec.replicas == 1' "$tmp/single-main-deployment-main.json" >/dev/null \
   || { echo "FAIL: single-main deployment-main.spec.replicas must be 1" >&2; exit 1; }
 
-jq -e '.spec.strategy.type == "Recreate" and ((.spec.strategy | has("rollingUpdate")) | not)' \
+# Chart 2.0 renders rollingUpdate as a literal null key (previous chart
+# lines omitted the key entirely for a Recreate strategy); both mean
+# "no rolling-update configuration", so accept either shape.
+jq -e '.spec.strategy.type == "Recreate" and ((.spec.strategy.rollingUpdate // null) == null)' \
   "$tmp/single-main-deployment-main.json" >/dev/null \
   || { echo "FAIL: single-main deployment-main must use Recreate without a rollingUpdate configuration" >&2; exit 1; }
 
@@ -529,8 +548,10 @@ jq -e --arg expected "$expected_shutdown_default" '.data.N8N_GRACEFUL_SHUTDOWN_T
   "$tmp/multi-main-configmap-shared.json" >/dev/null \
   || { echo "FAIL: chart ${chart_version} renders N8N_GRACEFUL_SHUTDOWN_TIMEOUT=$(jq -r '.data.N8N_GRACEFUL_SHUTDOWN_TIMEOUT' "$tmp/multi-main-configmap-shared.json") by default, but local.n8n_chart_default_graceful_shutdown_timeout is ${expected_shutdown_default}; update the local" >&2; exit 1; }
 
-jq -e '.data.QUEUE_WORKER_MAX_STALLED_COUNT == "1"' "$tmp/worker-timing-configmap-shared.json" >/dev/null \
-  || { echo "FAIL: the chart's own QUEUE_WORKER_MAX_STALLED_COUNT default must remain untouched (this module exposes no such input)" >&2; exit 1; }
+# QUEUE_WORKER_MAX_STALLED_COUNT: n8n has ignored it since n8n 2.0 (the
+# chart's own UPGRADING.md says to remove it), and chart 2.0 stopped
+# rendering it entirely, so there is no chart-native default left to
+# protect from an accidental module override here.
 
 echo "PASS: Bull worker timing overrides render exactly once in the shared ConfigMap, and the default fixture keeps the chart's own pinned defaults"
 
@@ -637,71 +658,77 @@ jq -e '.data | has("N8N_WORKER_ONLY_SETTING") | not' "$tmp/multi-main-configmap-
 
 echo "PASS: n8n_worker_extra_env renders in the worker ConfigMap only, and is omitted by default"
 
-echo "== Verify worker pools manifests against the preview chart (${preview_chart_version}) =="
+if [[ "$worker_pools_renderable" == true ]]; then
+  echo "== Verify worker pools manifests against the preview chart (${preview_chart_version}) =="
 
-# One pool Deployment, labelled and carrying N8N_WORKER_POOL_NAME, and the
-# mains carrying N8N_WORKER_POOLS_ENABLED.
-jq -e '
-  .metadata.name == "n8n-worker-gpu"
-  and .metadata.labels["n8n.io/worker-pool"] == "gpu"
-  and .metadata.labels["app.kubernetes.io/component"] == "worker-group"
-  and ([.spec.template.spec.containers[0].env[] | select(.name == "N8N_WORKER_POOL_NAME")] | length == 1 and .[0].value == "gpu")
-  and ([.spec.template.spec.containers[0].env[] | select(.name == "N8N_WORKER_POOLS_ENABLED")] | length == 1 and .[0].value == "true")
-' "$tmp/worker-pools-deployment-worker-group.json" >/dev/null \
-  || { echo "FAIL: the preview chart must render one n8n-worker-gpu Deployment labelled worker-group/n8n.io/worker-pool=gpu with N8N_WORKER_POOL_NAME=gpu and N8N_WORKER_POOLS_ENABLED=true" >&2; exit 1; }
+  # One pool Deployment, labelled and carrying N8N_WORKER_POOL_NAME, and the
+  # mains carrying N8N_WORKER_POOLS_ENABLED.
+  jq -e '
+    .metadata.name == "n8n-worker-gpu"
+    and .metadata.labels["n8n.io/worker-pool"] == "gpu"
+    and .metadata.labels["app.kubernetes.io/component"] == "worker-group"
+    and ([.spec.template.spec.containers[0].env[] | select(.name == "N8N_WORKER_POOL_NAME")] | length == 1 and .[0].value == "gpu")
+    and ([.spec.template.spec.containers[0].env[] | select(.name == "N8N_WORKER_POOLS_ENABLED")] | length == 1 and .[0].value == "true")
+  ' "$tmp/worker-pools-deployment-worker-group.json" >/dev/null \
+    || { echo "FAIL: the preview chart must render one n8n-worker-gpu Deployment labelled worker-group/n8n.io/worker-pool=gpu with N8N_WORKER_POOL_NAME=gpu and N8N_WORKER_POOLS_ENABLED=true" >&2; exit 1; }
 
-jq -e '
-  [.spec.template.spec.containers[0].env[] | select(.name == "N8N_WORKER_POOLS_ENABLED")] | length == 1 and .[0].value == "true"
-' "$tmp/worker-pools-deployment-main.json" >/dev/null \
-  || { echo "FAIL: main pods must carry N8N_WORKER_POOLS_ENABLED=true while pools are declared" >&2; exit 1; }
+  jq -e '
+    [.spec.template.spec.containers[0].env[] | select(.name == "N8N_WORKER_POOLS_ENABLED")] | length == 1 and .[0].value == "true"
+  ' "$tmp/worker-pools-deployment-main.json" >/dev/null \
+    || { echo "FAIL: main pods must carry N8N_WORKER_POOLS_ENABLED=true while pools are declared" >&2; exit 1; }
 
-# Pool ScaledObject on the unauthenticated external Redis path: the pool's
-# own queue, the module's threshold, enableTLS equal to what the default
-# worker's own triggers render (the fixture's external Redis keeps the
-# module default redis_external_tls_enabled = true, so "true" here), and no
-# authenticationRef on either scaler. The pool key must be omitted, not "":
-# the chart schema puts minLength 1 on it, and the helm template call above
-# would already have failed on an empty name.
-default_tls=$(jq -r '.spec.triggers[0].metadata.enableTLS' "$tmp/worker-pools-scaledobject-worker.json")
-[[ "$default_tls" == "true" || "$default_tls" == "false" ]] \
-  || { echo "FAIL: default worker ScaledObject baseline must render enableTLS as \"true\" or \"false\", got '${default_tls}'" >&2; exit 1; }
+  # Pool ScaledObject on the unauthenticated external Redis path: the pool's
+  # own queue, the module's threshold, enableTLS equal to what the default
+  # worker's own triggers render (the fixture's external Redis keeps the
+  # module default redis_external_tls_enabled = true, so "true" here), and no
+  # authenticationRef on either scaler. The pool key must be omitted, not "":
+  # the chart schema puts minLength 1 on it, and the helm template call above
+  # would already have failed on an empty name.
+  default_tls=$(jq -r '.spec.triggers[0].metadata.enableTLS' "$tmp/worker-pools-scaledobject-worker.json")
+  [[ "$default_tls" == "true" || "$default_tls" == "false" ]] \
+    || { echo "FAIL: default worker ScaledObject baseline must render enableTLS as \"true\" or \"false\", got '${default_tls}'" >&2; exit 1; }
 
-jq -e --argjson jobs "$worker_jobs" --arg tls "$default_tls" '
-  .metadata.name == "n8n-worker-gpu"
-  and .spec.scaleTargetRef.name == "n8n-worker-gpu"
-  and .spec.minReplicaCount == 0 and .spec.maxReplicaCount == 3
-  and ([.spec.triggers[].metadata.listName] | sort) == ["bull:jobs-gpu:active", "bull:jobs-gpu:wait"]
-  and (.spec.triggers | all(.metadata.listLength == ($jobs | tostring)))
-  and (.spec.triggers | all(.metadata.enableTLS == $tls))
-  and (.spec.triggers | all(has("authenticationRef") | not))
-  and (.spec.triggers | all(.metadata | has("passwordFromEnv") or has("username") | not))
-' "$tmp/worker-pools-scaledobject-worker-group.json" >/dev/null \
-  || { echo "FAIL: pool ScaledObject (unauthenticated Redis) must watch bull:jobs-gpu:{wait,active} with the module threshold, the default worker's enableTLS (${default_tls}), no authenticationRef, and no credential metadata" >&2; exit 1; }
+  jq -e --argjson jobs "$worker_jobs" --arg tls "$default_tls" '
+    .metadata.name == "n8n-worker-gpu"
+    and .spec.scaleTargetRef.name == "n8n-worker-gpu"
+    and .spec.minReplicaCount == 0 and .spec.maxReplicaCount == 3
+    and ([.spec.triggers[].metadata.listName] | sort) == ["bull:jobs-gpu:active", "bull:jobs-gpu:wait"]
+    and (.spec.triggers | all(.metadata.listLength == ($jobs | tostring)))
+    and (.spec.triggers | all(.metadata.enableTLS == $tls))
+    and (.spec.triggers | all(has("authenticationRef") | not))
+    and (.spec.triggers | all(.metadata | has("passwordFromEnv") or has("username") | not))
+  ' "$tmp/worker-pools-scaledobject-worker-group.json" >/dev/null \
+    || { echo "FAIL: pool ScaledObject (unauthenticated Redis) must watch bull:jobs-gpu:{wait,active} with the module threshold, the default worker's enableTLS (${default_tls}), no authenticationRef, and no credential metadata" >&2; exit 1; }
 
-jq -e '.spec.triggers | all(.authenticationRef.name == "" or (has("authenticationRef") | not))' \
-  "$tmp/worker-pools-scaledobject-worker.json" >/dev/null \
-  || { echo "FAIL: default worker ScaledObject baseline (unauthenticated Redis) must render no effective authenticationRef" >&2; exit 1; }
+  jq -e '.spec.triggers | all(.authenticationRef.name == "" or (has("authenticationRef") | not))' \
+    "$tmp/worker-pools-scaledobject-worker.json" >/dev/null \
+    || { echo "FAIL: default worker ScaledObject baseline (unauthenticated Redis) must render no effective authenticationRef" >&2; exit 1; }
 
-# Authenticated path: both scalers reference the module's TriggerAuthentication.
-jq -e '
-  .spec.triggers | length == 2
-  and all(.authenticationRef.name == "n8n-redis-keda-auth")
-  and all(.metadata | has("passwordFromEnv") or has("username") | not)
-' "$tmp/worker-pools-auth-scaledobject-worker-group.json" >/dev/null \
-  || { echo "FAIL: pool ScaledObject (authenticated Redis) must reference TriggerAuthentication n8n-redis-keda-auth on every trigger and carry no credential metadata" >&2; exit 1; }
+  # Authenticated path: both scalers reference the module's TriggerAuthentication.
+  jq -e '
+    .spec.triggers | length == 2
+    and all(.authenticationRef.name == "n8n-redis-keda-auth")
+    and all(.metadata | has("passwordFromEnv") or has("username") | not)
+  ' "$tmp/worker-pools-auth-scaledobject-worker-group.json" >/dev/null \
+    || { echo "FAIL: pool ScaledObject (authenticated Redis) must reference TriggerAuthentication n8n-redis-keda-auth on every trigger and carry no credential metadata" >&2; exit 1; }
 
-jq -e '.spec.triggers | length == 2 and all(.authenticationRef.name == "n8n-redis-keda-auth")' \
-  "$tmp/worker-pools-auth-scaledobject-worker.json" >/dev/null \
-  || { echo "FAIL: default worker ScaledObject (authenticated Redis) must reference TriggerAuthentication n8n-redis-keda-auth" >&2; exit 1; }
+  jq -e '.spec.triggers | length == 2 and all(.authenticationRef.name == "n8n-redis-keda-auth")' \
+    "$tmp/worker-pools-auth-scaledobject-worker.json" >/dev/null \
+    || { echo "FAIL: default worker ScaledObject (authenticated Redis) must reference TriggerAuthentication n8n-redis-keda-auth" >&2; exit 1; }
+
+  echo "PASS: worker pools render one labelled Deployment and one ScaledObject per pool on the preview chart, with the pool's queue, the module threshold, enableTLS, and the shared TriggerAuthentication matching the default worker's scaler"
+fi
 
 # Default fixture on the pinned numbered chart: no pool objects and no flag.
+# Unconditional — this reads the pinned chart's own rendered manifests, not
+# the preview chart, so it applies whether or not worker pools are renderable.
 for template in deployment-main deployment-worker deployment-webhook-processor; do
   jq -e '[.spec.template.spec.containers[0].env[] | select(.name == "N8N_WORKER_POOLS_ENABLED")] | length == 0' \
     "$tmp/multi-main-${template}.json" >/dev/null \
     || { echo "FAIL: ${template} unexpectedly renders N8N_WORKER_POOLS_ENABLED in the default fixture (no pools)" >&2; exit 1; }
 done
 
-echo "PASS: worker pools render one labelled Deployment and one ScaledObject per pool on the preview chart, with the pool's queue, the module threshold, enableTLS, and the shared TriggerAuthentication matching the default worker's scaler; omitted by default"
+echo "PASS: no pool objects or N8N_WORKER_POOLS_ENABLED render in the default fixture (no pools declared)"
 
 echo "== Verify no deprecated n8n environment variable renders =="
 # n8n deprecated N8N_AVAILABLE_BINARY_DATA_MODES and warns on every start.
@@ -746,11 +773,14 @@ for duplicate_fixture in \
 done
 
 # Every container (sidecars included) of the default and TLS CA fixtures on
-# the pinned chart, and of the preview chart's main and pool Deployments.
-for manifest in \
-  "$tmp"/multi-main-deployment-{main,worker,webhook-processor}.json \
-  "$tmp"/ssl-ca-deployment-{main,worker,webhook-processor}.json \
-  "$tmp"/worker-pools-deployment-{main,worker-group}.json; do
+# the pinned chart, and of the preview chart's main and pool Deployments
+# when worker pools are renderable there (see worker_pools_renderable above).
+dup_manifests=(
+  "$tmp"/multi-main-deployment-{main,worker,webhook-processor}.json
+  "$tmp"/ssl-ca-deployment-{main,worker,webhook-processor}.json
+)
+[[ "$worker_pools_renderable" == true ]] && dup_manifests+=("$tmp"/worker-pools-deployment-{main,worker-group}.json)
+for manifest in "${dup_manifests[@]}"; do
   dup_count=$(jq "$duplicate_detector" "$manifest")
   if [[ "$dup_count" -ne 0 ]]; then
     echo "FAIL: $(basename "$manifest") renders duplicate environment entry names" >&2
