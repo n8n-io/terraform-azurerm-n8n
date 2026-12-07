@@ -175,7 +175,7 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   `/webhook-waiting-telegram`, the paths n8n 2.32.0 and later serves the
   Slack and Telegram human-in-the-loop callbacks on. Callers that build their
   own ingress from the output with a controller that matches whole path
-  elements (NGINX `Prefix`, Istio, Gateway API `PathPrefix`) previously sent
+  elements (NGINX `Prefix`, Gateway API `PathPrefix`) previously sent
   those callbacks to the main pods. The module-managed Ingress is routed
   through them as well. Not tested on a live deployment.
 

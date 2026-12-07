@@ -137,7 +137,7 @@ locals {
   # packages/core/src/utils/hitl-callback-reference.ts), from n8n 2.32.0, giving
   # /webhook-waiting-slack and /webhook-waiting-telegram. A Prefix rule for
   # /webhook-waiting matches whole path elements only on controllers such as
-  # NGINX, Istio, and Gateway API, so a caller-owned ingress needs each path
+  # NGINX and Gateway API, so a caller-owned ingress needs each path
   # (#94). AGIC renders Prefix as a string-prefix pattern, so the module-managed
   # Application Gateway already matched them through /webhook*; they are listed
   # anyway so the output and the Ingress agree.
