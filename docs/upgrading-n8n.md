@@ -370,8 +370,13 @@ Helm release has always run with both on before this release, so a failed
 upgrade was always rolled back automatically. That rollback restores
 Kubernetes objects but not the database, so once an n8n 3.x pod has started,
 it would bring n8n 2.x pods back on a database they cannot run on. Now a
-failed upgrade fails the apply and leaves the release as it is; inspect it,
-then fix the cause and apply again, or follow [Rolling back](#rolling-back).
+failed upgrade fails the apply instead of restoring the previous release:
+Helm applies manifests before it waits for readiness, so some or all of the
+new pod templates and ConfigMaps can already be live even though the
+release shows `failed`. Inspect the actual running workload (`kubectl get
+deploy,pods -n <namespace>`, `helm history n8n -n <namespace>`) rather than
+assuming the previous revision is still what is running, then fix the
+cause and apply again, or follow [Rolling back](#rolling-back).
 Do not set `n8n_helm_atomic = true` for this upgrade. Once you are on n8n
 3.x, set it to `true` to get the old automatic-rollback behavior back for
 upgrades that carry no one-way migration. On `hashicorp/helm` 3.3.0 (this

@@ -139,7 +139,7 @@ Confirm the release is the failed first install, with a single revision:
 helm history n8n -n <namespace>
 ```
 
-Then fix the cause, uninstall it, and apply again. A first install has no older n8n or data to protect:
+Then fix the cause, uninstall it, and apply again. `helm uninstall` removes only the Kubernetes objects the release owns; it never touches PostgreSQL or Redis. On a module-managed database (`create_database = true`) a first install has no prior n8n data in it. On an external database (`create_database = false`), check what the server already holds before you proceed: `helm uninstall` is still safe (it does not reach the database), but confirm no other writer depends on the release before removing it.
 
 ```bash
 helm uninstall n8n -n <namespace> --wait --timeout 5m

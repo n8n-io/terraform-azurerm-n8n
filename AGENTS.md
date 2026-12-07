@@ -1109,10 +1109,10 @@ module moved to chart 2.0:
 - `n8n_pruning_enabled` (new, default `true`, matching the previous
   hardcoded value) wires `executions.pruning.enabled`. Chart 2.0 computes
   `EXECUTIONS_DATA_PRUNE` from that value and fails the render on a
-  duplicate, so this is now the only way to turn pruning off; a caller who
-  previously overrode `EXECUTIONS_DATA_PRUNE` through `n8n_extra_env` on
-  chart `1.x` must move to this input in the same change that adopts
-  chart 2.0.
+  duplicate. This module's own `EXECUTIONS_` prefix guard
+  (`local.n8n_managed_env_prefixes`) already rejected that name in
+  `n8n_extra_env` before this change, so there is no migration here, only
+  a new lever: pruning could never be turned off on this module before.
 
 Neither of the two reserved-name guards needed a new entry: `EXECUTIONS_`
 and `N8N_RUNNERS_` are already prefixes in `local.n8n_managed_env_prefixes`,
