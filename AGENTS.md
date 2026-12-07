@@ -879,10 +879,9 @@ This module targets n8n Helm chart `2.0`, now its default
 [n8n-hosting#250](https://github.com/n8n-io/n8n-hosting/pull/250); see the
 chart's own `UPGRADING.md` and decisions 0012 and 0020 for the upstream
 rationale). `n8n_chart_version` rejects any chart major below `2` and any
-`2.0.0-rc.N` candidate at plan time; only a prerelease chart (the
-`1.11.0`-based `examples/worker-pools` preview, which predates chart 2.0
-entirely) is exempt from both checks, same as its existing
-`n8n_worker_pools_chart_verified` exemption (`worker-pools.tf`).
+`2.0.0-rc.N` candidate at plan time. The worker-pools prerelease exemption
+only applies to the separate `queueMode.workerGroups` support precondition;
+it does not bypass the chart-major requirement.
 `helm_release.n8n` also gains a precondition requiring n8n `3.x` on any
 readable `n8n_image_tag` (a null tag is never checked, since the chart's
 own appVersion applies): chart `2.0.0` configures task runners the n8n 3.x

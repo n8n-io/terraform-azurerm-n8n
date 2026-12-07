@@ -234,9 +234,9 @@ variable "n8n_worker_pools_chart_verified" {
 }
 
 variable "n8n_image_tag" {
-  description = "Pinned n8n application version, passed to the module's n8n_image_tag. Defaults to 2.39.0, the first n8n release that reads N8N_WORKER_POOLS_ENABLED and N8N_WORKER_POOL_NAME; an older image accepts both and silently ignores them once local.worker_pools is wired in, so the pods come up healthy with the feature doing nothing. The root module's default (null) resolves to the floating stable tag on the preview chart, which the plan cannot verify against that floor, which is why this example pins its own default rather than leaving the module default in place."
+  description = "Pinned n8n application version, passed to the module's n8n_image_tag. The floor for N8N_WORKER_POOLS_ENABLED and N8N_WORKER_POOL_NAME is 2.39.0 (an older image accepts both and silently ignores them once local.worker_pools is wired in, so the pods come up healthy with the feature doing nothing), but the default below, 3.4.1, is chosen above that floor to also satisfy chart 2.0's own n8n-3.x requirement (helm_release.n8n's precondition in the root module). The root module's own default (null) resolves to the floating stable tag on the preview chart, which the plan cannot verify against either floor, which is why this example pins its own default rather than leaving the module default in place."
   type        = string
-  default     = "2.39.0"
+  default     = "3.4.1"
   nullable    = false
 
   validation {

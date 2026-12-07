@@ -354,7 +354,7 @@ runner token.
    credentials with the wrong key, and going back to n8n 2.x means
    restoring this backup — see [Rolling back](#rolling-back).
 3. If your database is large, consider raising `n8n_helm_timeout` for this
-   one apply: n8n 3.0 runs its migrations when the first main pod starts,
+   one apply: n8n 3.0 runs its migrations when the first n8n pod starts,
    and the apply fails if the release is not ready within the timeout.
 4. On multi-main, plan for the whole rollout to finish in one apply:
    followers wait for the elected leader's migration signal the same way
