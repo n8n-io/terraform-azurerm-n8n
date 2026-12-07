@@ -17,7 +17,7 @@ Use this example when some executions need different hardware or isolation: heav
 > - **A chart 2.x build that renders `queueMode.workerGroups`.** No published chart carries it yet (neither `1.16.0`, the last 1.x release, nor `2.0.0-rc.1` or `2.0.0` does); the feature is [n8n-io/n8n-hosting#189](https://github.com/n8n-io/n8n-hosting/pull/189), merged to the chart's `preview/worker-pools` branch, which predates chart 2.0's `env.shared`/`env.worker` model and has not been rebased onto it. A pre-2.0 build of that branch (e.g. `1.11.0-preview.workerpools.1`, the one `oci://ghcr.io/n8n-io/n8n-helm-chart` currently publishes) ignores the `env.shared`/`env.worker`/`env.webhookProcessor` values this module sends, so n8n would start with no database, Redis, encryption key, or any other configuration at all. `n8n_chart_version`'s own validation therefore rejects every chart below major 2, with no prerelease exemption. See [Getting a chart that renders pools](#getting-a-chart-that-renders-pools) below.
 >
 > Treat the pool topology as non-production until all three are released.
-
+>
 > **Upgrading an existing `n8n_worker_pools` deployment past module `0.2.0`
 > is unsupported.** This module's `n8n_chart_version` now requires chart
 > major `2` unconditionally (no prerelease exemption); the only
@@ -86,7 +86,7 @@ n8n_image_tag     = "3.4.1"
 RESOURCE_GROUP=n8n-chart-mirror-rg
 LOCATION=eastus
 ACR_NAME=n8nchartmirror$(openssl rand -hex 3)   # globally unique
-CHART_VERSION="2.0.0-preview.workerpools.1"    # base version of the branch's Chart.yaml, plus a prerelease suffix; must be major 2 or higher
+CHART_VERSION="2.0.0-preview.workerpools.1"    # version stamped by helm package --version (overrides Chart.yaml); the module guard checks only this string, so step 2 must confirm the branch renders chart 2.0 env maps
 
 # 1. Check out the branch (#189 is merged into it, not a standalone PR head anymore).
 git clone https://github.com/n8n-io/n8n-hosting.git /tmp/n8n-hosting

@@ -985,7 +985,7 @@ against the AWS sibling's `n8n.tf`; no `n8n_task_runners_broker`
 (`scaling.tf`) gains `2.0.0`, ported from terraform-aws-n8n #206, which
 verified `n8n.mainTaskRunnersEnabled` unchanged on both `2.0.0-rc.1` and
 the stable release: main still carries no task-runner sidecar in queue
-mode. The six `1.x` entries already in the allowlist are now unreachable
+mode. The five `1.x` entries already in the allowlist are now unreachable
 through any numbered `n8n_chart_version` (which requires major `2` or
 higher), kept only because narrowing the list is no behavior change and
 not worth a separate edit.
@@ -1012,11 +1012,12 @@ above). None needs a module code change:
   `hpa.main.maxReplicas`, and clamps the single-main HPA ceiling to `1`
   (`n8n_main_hpa_effective_max_replicas`). None of decision 0005's three
   render-time failure conditions can trigger.
-- **Decision 0005 (security context set per role).** The chart's new
-  `podSecurityContext.<role>` / `containerSecurityContext.<role>` maps
-  default to the exact values the old single `securityContext` block and
-  hardcoded container settings rendered; this module sets neither map, so
-  rendered manifests are unchanged.
+- **Decision 0021 (security contexts merge per role over a shared
+  block).** The chart's `podSecurityContext.shared` /
+  `containerSecurityContext.shared` maps (each role merges over them field
+  by field) default to the exact values the old single `securityContext`
+  block and hardcoded container settings rendered; this module sets no
+  role or shared override, so rendered manifests are unchanged.
 - **Decision 0008 (image digest replaces tag).** This module always sets
   `image.tag` / `taskRunners.image.tag` and never `image.digest`, so the
   tag path stays in effect.
