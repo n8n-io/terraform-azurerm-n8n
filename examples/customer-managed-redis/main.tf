@@ -51,6 +51,7 @@ resource "azurerm_virtual_network" "n8n" {
 }
 
 resource "azurerm_subnet" "aks" {
+  # checkov:skip=CKV2_AZURE_31:Known gap: no subnet-level NSG. The module only creates and associates an NSG for appgw_subnet_id (see ingress.tf azurerm_subnet_network_security_group_association.appgw); aks_network_policy defaults to null and this example leaves it unset, so no AKS network-policy engine restricts pod traffic on the node subnet either.
   name                 = "aks"
   resource_group_name  = azurerm_resource_group.network.name
   virtual_network_name = azurerm_virtual_network.n8n.name
@@ -58,6 +59,7 @@ resource "azurerm_subnet" "aks" {
 }
 
 resource "azurerm_subnet" "appgw" {
+  # checkov:skip=CKV2_AZURE_31:False positive: this subnet is attached to azurerm_network_security_group.appgw via azurerm_subnet_network_security_group_association.appgw inside the module (ingress.tf), created because this example passes appgw_subnet_id and leaves create_ingress at its default of true. Checkov's graph check cannot see the cross-module association.
   name                 = "appgw"
   resource_group_name  = azurerm_resource_group.network.name
   virtual_network_name = azurerm_virtual_network.n8n.name
@@ -65,11 +67,15 @@ resource "azurerm_subnet" "appgw" {
 }
 
 resource "azurerm_subnet" "postgres" {
+  # checkov:skip=CKV2_AZURE_31:Known gap: no subnet-level NSG. This subnet is delegated to Microsoft.DBforPostgreSQL/flexibleServers for VNet integration; the module's azurerm_postgresql_flexible_server sets public_network_access_enabled = false and uses this delegated subnet plus a private DNS zone for connectivity (see database.tf), but no NSG restricts traffic inside the subnet.
   name                 = "postgres"
   resource_group_name  = azurerm_resource_group.network.name
   virtual_network_name = azurerm_virtual_network.n8n.name
   address_prefixes     = ["10.0.9.0/24"]
-  service_endpoints    = ["Microsoft.Storage"]
+
+  service_endpoint {
+    service = "Microsoft.Storage"
+  }
 
   delegation {
     name = "postgres-flexible-server"
@@ -84,6 +90,7 @@ resource "azurerm_subnet" "postgres" {
 }
 
 resource "azurerm_subnet" "redis" {
+  # checkov:skip=CKV2_AZURE_31:Known gap: no subnet-level NSG. This subnet hosts this example's own azurerm_private_endpoint.redis NIC for the external Azure Managed Redis stand-in (private_endpoint_network_policies = "Disabled"; redis_subnet_id is only passed to the module for the now-unused Redis deployment that create_redis = false disables), so traffic reaches Redis exclusively via the private endpoint, but the subnet itself has no NSG.
   name                              = "redis-private-endpoints"
   resource_group_name               = azurerm_resource_group.network.name
   virtual_network_name              = azurerm_virtual_network.n8n.name
@@ -92,6 +99,7 @@ resource "azurerm_subnet" "redis" {
 }
 
 resource "azurerm_subnet" "private_endpoints" {
+  # checkov:skip=CKV2_AZURE_31:Known gap: no subnet-level NSG. This subnet hosts only the storage account private endpoint NIC (private_endpoint_network_policies = "Disabled", passed to the module as private_endpoint_subnet_id), so traffic reaches the storage account exclusively via the private endpoint, but the subnet itself has no NSG.
   name                              = "storage-private-endpoints"
   resource_group_name               = azurerm_resource_group.network.name
   virtual_network_name              = azurerm_virtual_network.n8n.name
@@ -111,11 +119,10 @@ resource "azurerm_private_dns_zone" "redis" {
 }
 
 resource "azurerm_private_dns_zone_virtual_network_link" "redis" {
-  name                  = "${var.friendly_name_prefix}-redis-dns-link"
-  resource_group_name   = azurerm_resource_group.n8n.name
-  private_dns_zone_name = azurerm_private_dns_zone.redis.name
-  virtual_network_id    = azurerm_virtual_network.n8n.id
-  tags                  = local.common_tags
+  name                = "${var.friendly_name_prefix}-redis-dns-link"
+  private_dns_zone_id = azurerm_private_dns_zone.redis.id
+  virtual_network_id  = azurerm_virtual_network.n8n.id
+  tags                = local.common_tags
 }
 
 resource "azurerm_managed_redis" "existing" {
@@ -184,6 +191,11 @@ resource "random_string" "key_vault_suffix" {
 }
 
 resource "azurerm_key_vault" "tls" {
+  # checkov:skip=CKV_AZURE_42:Teardown-friendly example setting: purge_protection_enabled = false is deliberate so the soft-deleted lab TLS vault that `terraform destroy` leaves behind can be purged manually and its name reused.
+  # checkov:skip=CKV_AZURE_110:Same requirement as CKV_AZURE_42 above: purge protection is intentionally disabled for teardown-friendly lab usage.
+  # checkov:skip=CKV_AZURE_109:Known gap: this vault has no network_acls block, so it allows public access from all networks; it only stores a self-signed TLS cert created by modules/tls-self-signed and consumed via app_gateway_tls_cert_secret_id, so a firewall restriction is unnecessary lab convenience, not production data.
+  # checkov:skip=CKV_AZURE_189:Known gap: same as CKV_AZURE_109, public_network_access_enabled defaults to true and no network_acls restrict it, consistent with the lab-only self-signed TLS cert this vault holds.
+  # checkov:skip=CKV2_AZURE_32:Known gap: a private endpoint only helps with restricted network access, which this vault does not implement (see CKV_AZURE_189 above).
   name                       = substr("${var.friendly_name_prefix}-tls-${random_string.key_vault_suffix.result}", 0, 24)
   resource_group_name        = azurerm_resource_group.network.name
   location                   = azurerm_resource_group.network.location
@@ -274,7 +286,9 @@ module "n8n" {
   app_gateway_keyvault_id                      = azurerm_key_vault.tls.id
   app_gateway_keyvault_role_assignment_enabled = true
 
-  n8n_license_key = var.n8n_license_key
+  n8n_license_key  = var.n8n_license_key
+  n8n_extra_ca_pem = var.n8n_extra_ca_pem
+  n8n_extra_env    = var.n8n_extra_env
 
   depends_on = [
     time_sleep.storage_rbac,

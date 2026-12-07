@@ -13,13 +13,7 @@
 #    provider this module declares is mocked so `terraform init` /
 #    `terraform test` succeed without an azurerm/kubernetes/helm backend.)
 
-mock_provider "azurerm" {
-  mock_data "azurerm_resource_group" {
-    defaults = {
-      id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg"
-    }
-  }
-}
+mock_provider "azurerm" {}
 mock_provider "kubernetes" {}
 mock_provider "helm" {}
 mock_provider "random" {}
@@ -286,8 +280,18 @@ run "aks_cluster_resources_in_plan" {
   }
 
   assert {
+    condition     = azurerm_kubernetes_cluster.n8n[0].kubernetes_version == "1.36"
+    error_message = "AKS cluster kubernetes_version must default to \"1.36\" (var.aks_kubernetes_version's default; keep check.aks_tuning_requires_module_managed_aks in step)."
+  }
+
+  assert {
     condition     = azurerm_kubernetes_cluster.n8n[0].oidc_issuer_enabled == true
     error_message = "AKS cluster must have the OIDC issuer enabled (required for n8n workload identity federation)."
+  }
+
+  assert {
+    condition     = azurerm_kubernetes_cluster.n8n[0].node_provisioning_profile[0].mode == "Manual"
+    error_message = "AKS cluster must send node_provisioning_profile mode Manual (required since azurerm 5.0) so the two declared node pools stay the only capacity."
   }
 
   assert {
@@ -348,6 +352,25 @@ run "aks_cluster_resources_in_plan" {
   assert {
     condition     = azurerm_kubernetes_cluster.n8n[0].sku_tier == "Free"
     error_message = "AKS cluster sku_tier must default to \"Free\" (var.aks_sku_tier's default) to keep current behavior."
+  }
+
+  assert {
+    condition = (
+      azurerm_kubernetes_cluster.n8n[0].default_node_pool[0].tags["ManagedBy"] == "terraform" &&
+      azurerm_kubernetes_cluster.n8n[0].default_node_pool[0].tags["Project"] == "n8n" &&
+      azurerm_kubernetes_cluster.n8n[0].default_node_pool[0].tags["Environment"] == "test" &&
+      endswith(azurerm_kubernetes_cluster.n8n[0].default_node_pool[0].tags["Name"], "-aks-system")
+    )
+    error_message = "The system (default) node pool must carry local.common_tags and a Name tag, because AKS does not copy the cluster's tags onto its VM scale set."
+  }
+
+  assert {
+    condition = (
+      azurerm_kubernetes_cluster_node_pool.n8n_user[0].tags["ManagedBy"] == "terraform" &&
+      azurerm_kubernetes_cluster_node_pool.n8n_user[0].tags["Environment"] == "test" &&
+      endswith(azurerm_kubernetes_cluster_node_pool.n8n_user[0].tags["Name"], "-aks-user")
+    )
+    error_message = "The n8nuser node pool must carry local.common_tags and a Name tag."
   }
 
   assert {
@@ -442,6 +465,138 @@ run "aks_cluster_resources_in_plan" {
     condition     = length(azurerm_role_assignment.aks_cluster_vnet_network_contributor) == 0
     error_message = "azurerm_role_assignment.aks_cluster_vnet_network_contributor must not exist by default."
   }
+}
+
+# ── AKS node pool Kubernetes version (issue #85) ─────────────────────────────
+# orchestrator_version is Optional+Computed on both pools. The overrides below
+# stand in for an existing cluster whose pools report 1.35.8: a configured
+# version replaces that value in the plan, an unset one keeps it. Without
+# override_during = plan the unset attribute is unknown at plan time.
+
+run "aks_node_pools_follow_the_cluster_version_by_default" {
+  command = plan
+
+  variables {
+    create_ingress = false
+  }
+
+  override_resource {
+    target          = azurerm_kubernetes_cluster.n8n[0]
+    override_during = plan
+    values = {
+      id                = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ContainerService/managedClusters/n8ntest-aks"
+      default_node_pool = { orchestrator_version = "1.35.8" }
+    }
+  }
+
+  override_resource {
+    target          = azurerm_kubernetes_cluster_node_pool.n8n_user[0]
+    override_during = plan
+    values          = { orchestrator_version = "1.35.8" }
+  }
+
+  assert {
+    condition     = azurerm_kubernetes_cluster.n8n[0].default_node_pool[0].orchestrator_version == "1.36"
+    error_message = "The system pool's orchestrator_version must follow aks_kubernetes_version (\"1.36\") by default."
+  }
+
+  assert {
+    condition     = azurerm_kubernetes_cluster_node_pool.n8n_user[0].orchestrator_version == "1.36"
+    error_message = "The n8nuser pool's orchestrator_version must follow aks_kubernetes_version (\"1.36\") by default."
+  }
+}
+
+run "aks_node_pools_take_the_cluster_version_verbatim" {
+  command = plan
+
+  variables {
+    create_ingress         = false
+    aks_kubernetes_version = "1.36.5"
+  }
+
+  override_resource {
+    target          = azurerm_kubernetes_cluster.n8n[0]
+    override_during = plan
+    values = {
+      id                = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ContainerService/managedClusters/n8ntest-aks"
+      default_node_pool = { orchestrator_version = "1.36" }
+    }
+  }
+
+  override_resource {
+    target          = azurerm_kubernetes_cluster_node_pool.n8n_user[0]
+    override_during = plan
+    values          = { orchestrator_version = "1.36" }
+  }
+
+  # A patch pin reaches both pools unchanged, and a minor alias stays an alias
+  # (the default run above): the module never resolves or truncates it.
+  assert {
+    condition = (
+      azurerm_kubernetes_cluster.n8n[0].kubernetes_version == "1.36.5" &&
+      azurerm_kubernetes_cluster.n8n[0].default_node_pool[0].orchestrator_version == "1.36.5" &&
+      azurerm_kubernetes_cluster_node_pool.n8n_user[0].orchestrator_version == "1.36.5"
+    )
+    error_message = "Both pools must receive aks_kubernetes_version verbatim (\"1.36.5\"), matching the control plane."
+  }
+}
+
+run "aks_node_pools_keep_their_version_when_not_following" {
+  command = plan
+
+  variables {
+    create_ingress                        = false
+    aks_node_pools_follow_cluster_version = false
+  }
+
+  override_resource {
+    target          = azurerm_kubernetes_cluster.n8n[0]
+    override_during = plan
+    values = {
+      id                = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ContainerService/managedClusters/n8ntest-aks"
+      default_node_pool = { orchestrator_version = "1.35.8" }
+    }
+  }
+
+  override_resource {
+    target          = azurerm_kubernetes_cluster_node_pool.n8n_user[0]
+    override_during = plan
+    values          = { orchestrator_version = "1.35.8" }
+  }
+
+  assert {
+    condition     = local.aks_node_pool_orchestrator_version == null
+    error_message = "With aks_node_pools_follow_cluster_version = false the module must leave orchestrator_version unset on both pools."
+  }
+
+  assert {
+    condition = (
+      azurerm_kubernetes_cluster.n8n[0].kubernetes_version == "1.36" &&
+      azurerm_kubernetes_cluster.n8n[0].default_node_pool[0].orchestrator_version == "1.35.8" &&
+      azurerm_kubernetes_cluster_node_pool.n8n_user[0].orchestrator_version == "1.35.8"
+    )
+    error_message = "With aks_node_pools_follow_cluster_version = false only the control plane follows aks_kubernetes_version; both pools must keep the version Azure reports."
+  }
+}
+
+run "warns_when_aks_node_pools_follow_cluster_version_is_inert_on_existing_cluster" {
+  command = plan
+
+  variables {
+    create_aks                                   = false
+    create_ingress                               = false
+    existing_aks_cluster_name                    = "shared-aks"
+    existing_aks_resource_group_name             = "shared-aks-rg"
+    existing_aks_cluster_prerequisites_confirmed = true
+    aks_node_pools_follow_cluster_version        = false
+  }
+
+  assert {
+    condition     = length(azurerm_kubernetes_cluster.n8n) == 0 && length(azurerm_kubernetes_cluster_node_pool.n8n_user) == 0
+    error_message = "create_aks = false must manage no cluster or node pool, so the node pool version setting has nothing to act on."
+  }
+
+  expect_failures = [check.aks_tuning_requires_module_managed_aks]
 }
 
 run "aks_api_authorized_ranges_render_when_supplied" {
@@ -826,6 +981,252 @@ run "capacity_warns_when_tainted_system_pool_leaves_one_pool_too_small" {
   expect_failures = [check.autoscaling_maxima_fit_aks_capacity]
 }
 
+# While paused, KEDA holds the worker Deployment at the paused count, which
+# may exceed n8n_worker_keda_max_replicas, so the capacity model must size
+# the worker term from it (issue #64). 100 held workers cannot fit the
+# default node pools, and they also exceed the default PostgreSQL budget.
+run "capacity_warns_when_paused_replica_count_exceeds_node_capacity" {
+  command = plan
+
+  variables {
+    aks_node_count_max                   = 4
+    n8n_worker_keda_pause                = true
+    n8n_worker_keda_paused_replica_count = 100
+  }
+
+  assert {
+    condition     = local.n8n_worker_modeled_max_replicas == 100
+    error_message = "A paused count of 100 above the worker max must size the capacity model's worker term, got ${local.n8n_worker_modeled_max_replicas}."
+  }
+
+  assert {
+    condition     = local.n8n_worker_paused_count_drives_worker_term
+    error_message = "A paused count above the worker max drives the worker term, so both checks' advice must name n8n_worker_keda_paused_replica_count."
+  }
+
+  expect_failures = [
+    check.autoscaling_maxima_fit_aks_capacity,
+    check.postgres_pool_size_fits_known_max_connections,
+  ]
+}
+
+run "capacity_keeps_worker_max_for_lower_paused_replica_count" {
+  command = plan
+
+  variables {
+    aks_node_count_max                   = 4
+    n8n_worker_keda_pause                = true
+    n8n_worker_keda_paused_replica_count = 1
+  }
+
+  assert {
+    condition     = local.n8n_worker_modeled_max_replicas == var.n8n_worker_keda_max_replicas
+    error_message = "A paused count below the worker max must leave the worker term at the maximum."
+  }
+}
+
+# A paused count equal to the worker max does not raise the worker term, so
+# lowering it would not help and the advice must not name it.
+run "paused_replica_count_equal_to_worker_max_does_not_drive_worker_term" {
+  command = plan
+
+  variables {
+    n8n_worker_keda_pause                = true
+    n8n_worker_keda_paused_replica_count = 10
+    n8n_worker_keda_max_replicas         = 10
+  }
+
+  assert {
+    condition     = local.n8n_worker_modeled_max_replicas == 10 && !local.n8n_worker_paused_count_drives_worker_term
+    error_message = "A paused count equal to the worker max must leave the worker term at the maximum without naming the paused count in the advice."
+  }
+}
+
+# The Reader scope comes from the AGIC identity's resource ID, not a data
+# source, so a caller's module-level depends_on cannot make it unknown at plan
+# time (issue #59). It must be exactly the resource group's ID, with no
+# provider or resource-type suffix.
+run "agic_reader_scope_is_the_resource_group_id_of_the_agic_identity" {
+  command = plan
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.agic
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ntest-agic"
+      principal_id = "44444444-4444-4444-4444-444444444444"
+    }
+  }
+
+  assert {
+    condition     = local.agic_resource_group_scope == "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg"
+    error_message = "The AGIC Reader scope must be the /subscriptions/<sub>/resourceGroups/<rg> prefix of the AGIC identity's ID, got ${coalesce(local.agic_resource_group_scope, "null")}."
+  }
+
+  assert {
+    condition     = azurerm_role_assignment.agic_rg_reader[0].scope == local.agic_resource_group_scope && azurerm_role_assignment.agic_addon_rg_reader[0].scope == local.agic_resource_group_scope
+    error_message = "Both AGIC Reader role assignments must use local.agic_resource_group_scope."
+  }
+}
+
+run "agic_reader_scope_is_null_without_ingress" {
+  command = plan
+
+  variables {
+    create_ingress = false
+  }
+
+  assert {
+    condition     = local.agic_resource_group_scope == null
+    error_message = "No AGIC scope may be computed when create_ingress is false."
+  }
+}
+
+run "capacity_keeps_worker_max_when_pause_has_no_count" {
+  command = plan
+
+  variables {
+    aks_node_count_max    = 4
+    n8n_worker_keda_pause = true
+  }
+
+  assert {
+    condition     = local.n8n_worker_modeled_max_replicas == var.n8n_worker_keda_max_replicas
+    error_message = "A pause with a null count must leave the worker term at the maximum."
+  }
+}
+
+# Application Gateway v2 writes X-Forwarded-For as IP:port (issue #60). The
+# module-owned Ingress must reference an AGIC rewrite that sets the header to
+# {var_add_x_forwarded_for_proxy}, which drops the port but keeps upstream
+# entries (verified live against the AKS add-on's AGIC).
+run "managed_ingress_strips_the_port_from_x_forwarded_for" {
+  command = plan
+
+  assert {
+    condition     = kubernetes_ingress_v1.n8n[0].metadata[0].annotations["appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource"] == "n8n-strip-xff-port"
+    error_message = "The managed Ingress must reference the n8n-strip-xff-port AzureApplicationGatewayRewrite."
+  }
+
+  assert {
+    condition = (
+      yamldecode(kubectl_manifest.appgw_rewrite_xff[0].yaml_body).kind == "AzureApplicationGatewayRewrite" &&
+      yamldecode(kubectl_manifest.appgw_rewrite_xff[0].yaml_body).metadata.name == "n8n-strip-xff-port" &&
+      yamldecode(kubectl_manifest.appgw_rewrite_xff[0].yaml_body).metadata.namespace == local.n8n_namespace &&
+      yamldecode(kubectl_manifest.appgw_rewrite_xff[0].yaml_body).spec.rewriteRules[0].actions.requestHeaderConfigurations[0].actionType == "set" &&
+      yamldecode(kubectl_manifest.appgw_rewrite_xff[0].yaml_body).spec.rewriteRules[0].actions.requestHeaderConfigurations[0].headerName == "X-Forwarded-For" &&
+      yamldecode(kubectl_manifest.appgw_rewrite_xff[0].yaml_body).spec.rewriteRules[0].actions.requestHeaderConfigurations[0].headerValue == "{var_add_x_forwarded_for_proxy}"
+    )
+    error_message = "The rewrite must set X-Forwarded-For to {var_add_x_forwarded_for_proxy} in the n8n namespace; {var_client_ip} would drop upstream proxy entries."
+  }
+}
+
+run "no_xff_rewrite_without_managed_ingress" {
+  command = plan
+
+  variables {
+    create_ingress = false
+  }
+
+  assert {
+    condition     = length(kubectl_manifest.appgw_rewrite_xff) == 0
+    error_message = "No AGIC rewrite may exist when create_ingress is false."
+  }
+}
+
+# The rewrite must coexist with the module's other inputs (issue #60). A
+# caller annotation wins the merge but draws the existing override warning, so
+# replacing the rewrite is possible and visible, never silent.
+run "caller_can_replace_the_rewrite_annotation_with_a_warning" {
+  command = plan
+
+  variables {
+    ingress_annotations = {
+      "appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource" = "platform-rewrite"
+    }
+  }
+
+  assert {
+    condition     = local.appgw_ingress_annotations["appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource"] == "platform-rewrite"
+    error_message = "A caller-supplied rewrite annotation must win the merge."
+  }
+
+  expect_failures = [check.ingress_annotations_override_module_controls]
+}
+
+# AGIC attaches no rewrite rule set to an Ingress that carries both
+# rewrite-rule-set and rewrite-rule-set-custom-resource (it logs "both
+# annotations are defined"), so a caller's gateway-defined rule set must
+# replace the module's custom resource reference, not sit beside it.
+run "caller_gateway_rewrite_rule_set_replaces_the_custom_resource_with_a_warning" {
+  command = plan
+
+  variables {
+    ingress_annotations = {
+      "appgw.ingress.kubernetes.io/rewrite-rule-set" = "platform-rewrite"
+    }
+  }
+
+  assert {
+    condition     = !contains(keys(local.appgw_ingress_annotations), "appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource")
+    error_message = "The Ingress must not carry both AGIC rewrite annotations, or AGIC attaches neither rule set."
+  }
+
+  assert {
+    condition     = local.appgw_ingress_annotations["appgw.ingress.kubernetes.io/rewrite-rule-set"] == "platform-rewrite"
+    error_message = "The caller's gateway-defined rewrite rule set must reach the Ingress."
+  }
+
+  expect_failures = [check.ingress_annotations_override_module_controls]
+}
+
+run "rewrite_is_independent_of_n8n_proxy_hops_zero" {
+  command = plan
+
+  variables {
+    n8n_proxy_hops = 0
+  }
+
+  assert {
+    condition     = yamldecode(kubectl_manifest.appgw_rewrite_xff[0].yaml_body).spec.rewriteRules[0].actions.requestHeaderConfigurations[0].headerValue == "{var_add_x_forwarded_for_proxy}"
+    error_message = "The rewrite must not depend on n8n_proxy_hops."
+  }
+}
+
+run "rewrite_is_independent_of_n8n_proxy_hops_three" {
+  command = plan
+
+  variables {
+    n8n_proxy_hops = 3
+  }
+
+  assert {
+    condition     = local.appgw_ingress_annotations["appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource"] == local.appgw_rewrite_xff_name
+    error_message = "The Ingress must keep referencing the rewrite for any n8n_proxy_hops."
+  }
+}
+
+run "rewrite_follows_a_caller_owned_namespace_on_an_internal_frontend" {
+  command = plan
+
+  variables {
+    appgw_frontend_mode      = "internal"
+    appgw_private_ip_address = "10.0.8.10"
+    create_namespace         = false
+    n8n_namespace            = "platform-n8n"
+  }
+
+  assert {
+    condition     = yamldecode(kubectl_manifest.appgw_rewrite_xff[0].yaml_body).metadata.namespace == "platform-n8n"
+    error_message = "The rewrite must live in the n8n namespace the Ingress uses, or AGIC will not find it."
+  }
+
+  assert {
+    condition     = local.appgw_ingress_annotations["appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource"] == local.appgw_rewrite_xff_name
+    error_message = "The internal frontend must still reference the rewrite."
+  }
+}
+
 run "rejects_zero_aks_node_os_disk_size_gb" {
   command = plan
 
@@ -987,7 +1388,7 @@ run "rejects_versionless_aks_kms_key_vault_key_id" {
     aks_kms_key_vault_key_id         = "https://n8ntest-shared-kv.vault.azure.net/keys/n8n-aks-etcd"
   }
 
-  # azurerm 4.81.0 rejects a versionless key_vault_key_id at plan time
+  # azurerm (4.81.0 and 5.9.0) rejects a versionless key_vault_key_id at plan time
   # ("expected a versioned ID"), so the module rejects it first.
   expect_failures = [
     var.aks_kms_key_vault_key_id,
@@ -1951,6 +2352,11 @@ run "managed_postgres_resources_in_plan" {
   }
 
   assert {
+    condition     = azurerm_private_dns_zone_virtual_network_link.postgres[0].private_dns_zone_id == azurerm_private_dns_zone.postgres[0].id
+    error_message = "The postgres VNet link must address the module-managed zone by its ID (azurerm 5.x)."
+  }
+
+  assert {
     condition     = local.postgres_connection.port == 5432
     error_message = "local.postgres_connection.port must be 5432 when create_database = true."
   }
@@ -2453,7 +2859,7 @@ run "rejects_malformed_postgres_managed_ssl_mode" {
 # the Helm release is what lets a failed upgrade's atomic rollback restore the
 # previous CA, so no module-managed Secret, volume, mount, _FILE entry, or
 # extra checksum annotation may render.
-run "postgres_ssl_ca_pem_reaches_the_chart_and_sets_ssl_enabled_env" {
+run "postgres_ssl_ca_pem_reaches_the_chart_with_ssl_enabled" {
   command = plan
 
   variables {
@@ -2567,6 +2973,87 @@ run "rejects_empty_postgres_ssl_ca_pem" {
   expect_failures = [
     var.postgres_ssl_ca_pem,
   ]
+}
+
+# DB_POSTGRESDB_SSL_CA reaches every n8n container as one environment
+# variable; Linux refuses to exec above 131072 bytes for NAME=value plus NUL,
+# so the trimmed value may be at most 131050 bytes (issue #62).
+run "rejects_postgres_ssl_ca_pem_over_environment_variable_limit" {
+  command = plan
+
+  variables {
+    postgres_ssl_ca_pem = format("%0131051d", 0)
+  }
+
+  expect_failures = [
+    var.postgres_ssl_ca_pem,
+  ]
+}
+
+# length() counts a CRLF pair as one grapheme cluster, but the chart passes
+# both bytes through. 2016 lines of 64 characters joined by CRLF are 131039
+# graphemes (under the limit) but 133054 bytes (over it) after trimming.
+# range() caps at 1024 values, so the lines come from replace().
+run "rejects_crlf_postgres_ssl_ca_pem_over_limit_in_bytes" {
+  command = plan
+
+  variables {
+    postgres_ssl_ca_pem = replace(format("%02016d", 0), "0", "${format("%064d", 1)}\r\n")
+  }
+
+  expect_failures = [
+    var.postgres_ssl_ca_pem,
+  ]
+}
+
+# "ő" is one character but two UTF-8 bytes: 131050 characters, 131051 bytes.
+# Runs in verify-full, where the CA reaches the pods; the CRLF run above
+# keeps the default require mode to cover the modes that ignore it.
+run "rejects_multibyte_postgres_ssl_ca_pem_over_limit_in_bytes" {
+  command = plan
+
+  variables {
+    postgres_managed_ssl_mode = "verify-full"
+    postgres_ssl_ca_pem       = "ő${format("%0131049d", 0)}"
+  }
+
+  expect_failures = [
+    var.postgres_ssl_ca_pem,
+  ]
+}
+
+# RFC 7468 allows explanatory text outside the BEGIN/END lines, and Node's
+# TLS stack ignores it, so non-ASCII labels (common in bundles cut from
+# Mozilla's CA list) must pass. "ő" plus 131048 characters is exactly
+# 131050 bytes.
+run "accepts_non_ascii_postgres_ssl_ca_pem_at_byte_limit" {
+  command = plan
+
+  variables {
+    postgres_managed_ssl_mode = "verify-ca"
+    postgres_ssl_ca_pem       = "ő${format("%0131048d", 0)}"
+  }
+
+  assert {
+    condition     = local.postgres_ssl_ca_values.ca == "ő${format("%0131048d", 0)}"
+    error_message = "A non-ASCII CA bundle of exactly 131050 bytes must pass validation and reach database.ssl.ca unchanged."
+  }
+}
+
+# The limit is measured after trimming, because the trimmed value is what
+# reaches the chart: 131050 characters plus surrounding whitespace passes.
+run "accepts_postgres_ssl_ca_pem_at_environment_variable_limit" {
+  command = plan
+
+  variables {
+    postgres_managed_ssl_mode = "verify-ca"
+    postgres_ssl_ca_pem       = "\n${format("%0131050d", 0)}\n\n"
+  }
+
+  assert {
+    condition     = length(local.postgres_ssl_ca_values.ca) == 131050
+    error_message = "A CA bundle of exactly 131050 characters after trimming must pass validation and reach database.ssl.ca."
+  }
 }
 
 # With ssl_mode = "disable", any non-empty CA would make n8n build a TLS
@@ -2954,6 +3441,11 @@ run "managed_redis_resources_in_plan" {
   }
 
   assert {
+    condition     = azurerm_private_dns_zone_virtual_network_link.redis[0].private_dns_zone_id == azurerm_private_dns_zone.redis[0].id
+    error_message = "The Redis VNet link must address the module-managed zone by its ID (azurerm 5.x)."
+  }
+
+  assert {
     condition     = local.redis_connection.tls_enabled == true
     error_message = "local.redis_connection.tls_enabled must be true when create_redis = true."
   }
@@ -3256,7 +3748,7 @@ run "private_blob_storage_resources_in_plan" {
   }
 
   assert {
-    condition     = azurerm_storage_account.n8n[0].public_network_access_enabled == false
+    condition     = azurerm_storage_account.n8n[0].public_network_access == "Disabled"
     error_message = "Storage account public network access must be disabled."
   }
 
@@ -3293,6 +3785,11 @@ run "private_blob_storage_resources_in_plan" {
   assert {
     condition     = azurerm_private_dns_zone_virtual_network_link.blob[0].virtual_network_id == var.vnet_id
     error_message = "Blob private DNS zone must link to var.vnet_id."
+  }
+
+  assert {
+    condition     = azurerm_private_dns_zone_virtual_network_link.blob[0].private_dns_zone_id == azurerm_private_dns_zone.blob[0].id
+    error_message = "The Blob VNet link must address the module-managed zone by its ID (azurerm 5.x)."
   }
 
   assert {
@@ -3681,6 +4178,15 @@ run "controllers_and_base_n8n_release_in_plan" {
     error_message = "The default root plan must install the KEDA Helm release through modules/controllers."
   }
 
+  # The literal root default, read back from the release modules/controllers
+  # plans, so a revert or a broken pass-through both fail here. KEDA 2.21.0 is
+  # the first release tested on Kubernetes 1.36 and the first patched release
+  # for CVE-2026-77524; 2.15.0 was tested only on 1.28 through 1.30.
+  assert {
+    condition     = module.controllers.keda_chart_version == "2.21.0"
+    error_message = "keda_chart_version must default to 2.21.0, got ${coalesce(module.controllers.keda_chart_version, "null")}."
+  }
+
   assert {
     condition     = kubernetes_namespace.n8n[0].metadata[0].name == local.n8n_namespace && kubernetes_namespace.n8n[0].timeouts.delete == "5m"
     error_message = "The n8n namespace must use the root namespace local and preserve its bounded delete timeout."
@@ -3716,8 +4222,8 @@ run "controllers_and_base_n8n_release_in_plan" {
   }
 
   assert {
-    condition     = helm_release.n8n.version == "1.14.0" && var.n8n_image_tag == "2.35.0"
-    error_message = "The base release must pin chart 1.14.0 and n8n 2.35.0."
+    condition     = helm_release.n8n.version == "1.16.0" && var.n8n_image_tag == null && local.n8n_image_known_current && !local.n8n_needs_legacy_webhook_url_env
+    error_message = "The base release must pin chart 1.16.0 and leave n8n_image_tag null, so the chart's appVersion runs, counts as known current, and needs no legacy WEBHOOK_URL."
   }
 
   assert {
@@ -3803,10 +4309,10 @@ run "external_authenticated_redis_is_shared_by_n8n_and_keda" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).image.tag == var.n8n_image_tag &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.image.tag == var.n8n_image_tag
+      !contains(keys(yamldecode(helm_release.n8n.values[0]).image), "tag") &&
+      !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners.image), "tag")
     )
-    error_message = "The application and task-runner images must stay on the same pinned n8n version."
+    error_message = "With n8n_image_tag null (the default), neither image.tag nor taskRunners.image.tag may be sent, so both images follow the chart's appVersion."
   }
 
   assert {
@@ -3891,6 +4397,27 @@ run "base_release_outputs_match_chart_service_contract" {
 
 }
 
+# The helm provider 3.x models helm_release.metadata as a single object
+# (2.x used a one-element list read as metadata[0]).
+run "helm_release_revision_output_reads_the_metadata_object" {
+  command = plan
+
+  override_resource {
+    target          = helm_release.n8n
+    override_during = plan
+    values = {
+      metadata = {
+        revision = 7
+      }
+    }
+  }
+
+  assert {
+    condition     = output.n8n_helm_release_revision == 7
+    error_message = "n8n_helm_release_revision must read the revision from helm_release.n8n.metadata, a single object on the helm provider 3.x."
+  }
+}
+
 run "caller_supplied_encryption_key_reaches_the_encryption_secret" {
   command = plan
 
@@ -3933,6 +4460,7 @@ run "rejects_malformed_n8n_chart_version" {
   command = plan
 
   variables {
+    n8n_image_tag     = "2.35.0"
     n8n_chart_version = "latest"
   }
 
@@ -4153,7 +4681,7 @@ run "runtime_controls_defaults_render_in_helm_values" {
   assert {
     condition = (
       yamldecode(helm_release.n8n.values[0]).taskRunners.enabled &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.image.tag == var.n8n_image_tag &&
+      !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners.image), "tag") &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.nativePythonRunner &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.launcher.autoShutdownTimeout == 15 &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.resources.requests.cpu == "200m" &&
@@ -4162,7 +4690,7 @@ run "runtime_controls_defaults_render_in_helm_values" {
       yamldecode(helm_release.n8n.values[0]).taskRunners.resources.limits.memory == "1Gi" &&
       yamldecode(helm_release.n8n.values[0]).env.shared["N8N_RUNNERS_TASK_REQUEST_TIMEOUT"] == "300"
     )
-    error_message = "Task-runner enablement, derived image, Python support, resources, and timeouts must render into Helm values."
+    error_message = "Task-runner enablement, an omitted image tag (the chart's appVersion), Python support, resources, and timeouts must render into Helm values."
   }
 
   assert {
@@ -4740,7 +5268,7 @@ run "runtime_control_overrides_render_in_helm_values" {
   assert {
     condition = (
       !yamldecode(helm_release.n8n.values[0]).taskRunners.enabled &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.image.tag == "2.35.0" &&
+      !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners.image), "tag") &&
       !yamldecode(helm_release.n8n.values[0]).taskRunners.nativePythonRunner &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.launcher.autoShutdownTimeout == 0 &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.resources.requests.cpu == "250m" &&
@@ -4748,7 +5276,7 @@ run "runtime_control_overrides_render_in_helm_values" {
       yamldecode(helm_release.n8n.values[0]).taskRunners.resources.limits.cpu == "1200m" &&
       yamldecode(helm_release.n8n.values[0]).taskRunners.resources.limits.memory == "1280Mi"
     )
-    error_message = "Task-runner enablement, explicit image tag, Python toggle, and auto-shutdown override must render."
+    error_message = "Task-runner enablement, an omitted image tag (the chart's appVersion), Python toggle, and auto-shutdown override must render."
   }
 
   assert {
@@ -4773,6 +5301,7 @@ run "rejects_invalid_runtime_string_formats" {
   command = plan
 
   variables {
+    n8n_image_tag                   = "2.35.0"
     n8n_timezone                    = "Europe Berlin"
     n8n_log_level                   = "trace"
     n8n_log_output                  = "json"
@@ -5027,6 +5556,7 @@ run "rejects_invalid_custom_image_and_volume_inputs" {
   command = plan
 
   variables {
+    n8n_image_tag          = "2.35.0"
     n8n_image_repository   = "https://registry.example.com/n8n"
     n8n_image_pull_secrets = ["registry-creds", "registry-creds"]
     n8n_helm_timeout       = 59.5
@@ -5075,6 +5605,7 @@ run "rejects_multiple_custom_extension_paths" {
   command = plan
 
   variables {
+    n8n_image_tag              = "2.35.0"
     n8n_image_repository       = "registry.example.com/n8n"
     n8n_task_runner_image_tag  = "2.35.0"
     n8n_custom_extensions_path = "/opt/nodes;/opt/more-nodes"
@@ -5087,6 +5618,7 @@ run "rejects_unsafe_custom_extension_path" {
   command = plan
 
   variables {
+    n8n_image_tag              = "2.35.0"
     n8n_image_repository       = "registry.example.com/n8n"
     n8n_task_runner_image_tag  = "2.35.0"
     n8n_custom_extensions_path = "/home/node/.n8n/custom"
@@ -5119,6 +5651,7 @@ run "rejects_reserved_additional_environment_names" {
       { name = "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_NAME", value = "override" },
       { name = "AZURE_CLIENT_ID", value = "override" },
       { name = "N8N_LICENSE_ACTIVATION_KEY", value = "override" },
+      { name = "N8N_LICENSE_CERT", value = "override" },
     ]
   }
 
@@ -5136,6 +5669,20 @@ run "rejects_reserved_ssl_ca_environment_name" {
   variables {
     n8n_extra_env = [
       { name = "DB_POSTGRESDB_SSL_CA", value = "override" },
+    ]
+  }
+
+  expect_failures = [var.n8n_extra_env]
+}
+
+# Isolated so the combined fixture above cannot mask N8N_LICENSE_CERT being
+# accepted (the N8N_LICENSE_ prefix reservation is what rejects it).
+run "rejects_reserved_license_cert_environment_name" {
+  command = plan
+
+  variables {
+    n8n_extra_env = [
+      { name = "N8N_LICENSE_CERT", value = "override" },
     ]
   }
 
@@ -5571,6 +6118,7 @@ run "warns_when_custom_image_has_no_explicit_runner_tag" {
   command = plan
 
   variables {
+    n8n_image_tag        = "2.35.0"
     n8n_image_repository = "registry.example.com/n8n"
   }
 
@@ -5603,6 +6151,7 @@ run "image_pull_secrets_with_only_a_runner_mirror_do_not_warn" {
   command = plan
 
   variables {
+    n8n_image_tag                    = "2.35.0"
     n8n_image_pull_secrets           = ["registry-creds"]
     n8n_task_runner_image_repository = "registry.example.com/runners"
     n8n_task_runner_image_tag        = "2.35.0"
@@ -5636,6 +6185,7 @@ run "warns_when_runner_mirror_has_no_explicit_tag" {
   command = plan
 
   variables {
+    n8n_image_tag                    = "2.35.0"
     n8n_image_repository             = "registry.example.com/n8n"
     n8n_task_runner_image_repository = "registry.example.com/runners"
   }
@@ -5721,6 +6271,7 @@ run "accepts_bare_runner_repository_at_the_normalized_limit" {
   command = plan
 
   variables {
+    n8n_image_tag                    = "2.35.0"
     n8n_task_runner_image_repository = join("", [for i in range(247) : "a"])
     n8n_task_runner_image_tag        = "2.35.0"
   }
@@ -5742,6 +6293,7 @@ run "rejects_bare_application_repository_over_the_normalized_length" {
   command = plan
 
   variables {
+    n8n_image_tag             = "2.35.0"
     n8n_image_repository      = join("", [for i in range(248) : "a"])
     n8n_task_runner_image_tag = "2.35.0"
   }
@@ -5757,6 +6309,7 @@ run "accepts_a_255_character_repository_path_behind_a_registry" {
   command = plan
 
   variables {
+    n8n_image_tag              = "2.35.0"
     create_database            = false
     postgres_external_host     = "postgres.external.example.com"
     postgres_external_username = "n8n_app"
@@ -5813,9 +6366,9 @@ run "runner_repository_is_omitted_from_helm_values_when_null" {
   assert {
     condition = (
       !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners.image), "repository") &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.image.tag == var.n8n_image_tag
+      !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners.image), "tag")
     )
-    error_message = "With n8n_task_runner_image_repository null, taskRunners.image must omit repository so the chart's n8nio/runners default applies, and the tag must inherit n8n_image_tag."
+    error_message = "With n8n_task_runner_image_repository null, taskRunners.image must omit repository so the chart's n8nio/runners default applies, and with n8n_image_tag also null the tag must be omitted so the runner follows the chart's appVersion."
   }
 }
 
@@ -5835,6 +6388,7 @@ run "warns_when_runner_tag_is_inert" {
   command = plan
 
   variables {
+    n8n_image_tag             = "2.35.0"
     n8n_task_runners_enabled  = false
     n8n_task_runner_image_tag = "2.35.0"
   }
@@ -6770,6 +7324,7 @@ run "warns_when_worker_pause_uses_the_worker_pools_preview_chart" {
   command = plan
 
   variables {
+    n8n_image_tag         = "2.35.0"
     n8n_chart_version     = "1.11.0-preview.workerpools.1"
     n8n_worker_keda_pause = true
   }
@@ -6798,7 +7353,7 @@ run "allows_worker_pause_on_supported_charts" {
 
   assert {
     condition     = local.n8n_worker_keda_pause_supported
-    error_message = "The default chart 1.14.0 must count as pause-capable."
+    error_message = "The default chart 1.16.0 must count as pause-capable."
   }
 }
 
@@ -6806,6 +7361,7 @@ run "allows_worker_pause_on_a_1_13_preview_chart" {
   command = plan
 
   variables {
+    n8n_image_tag         = "2.35.0"
     n8n_chart_version     = "1.13.0-preview.1"
     n8n_worker_keda_pause = true
   }
@@ -6822,6 +7378,7 @@ run "skips_worker_pause_chart_check_on_a_mirrored_chart" {
   command = plan
 
   variables {
+    n8n_image_tag         = "2.35.0"
     n8n_chart_repository  = "oci://mirror.example.com/n8n-helm-chart"
     n8n_chart_version     = "1.12.0"
     n8n_worker_keda_pause = true
@@ -7292,6 +7849,15 @@ run "public_application_gateway_ingress_renders_by_default" {
 
   assert {
     condition = (
+      azurerm_application_gateway.n8n[0].timeouts.create == null &&
+      azurerm_application_gateway.n8n[0].timeouts.update == null &&
+      azurerm_application_gateway.n8n[0].timeouts.delete == "20m"
+    )
+    error_message = "The Application Gateway must bound delete to 20m and leave create/update at the provider's default."
+  }
+
+  assert {
+    condition = (
       azurerm_public_ip.appgw[0].allocation_method == "Static" &&
       azurerm_public_ip.appgw[0].sku == "Standard" &&
       length(azurerm_application_gateway.n8n[0].frontend_ip_configuration) == 1
@@ -7317,6 +7883,11 @@ run "public_application_gateway_ingress_renders_by_default" {
       azurerm_web_application_firewall_policy.appgw[0].managed_rules[0].managed_rule_set[0].version == "3.2"
     )
     error_message = "WAF_v2 must create an OWASP 3.2 policy in Detection mode by default."
+  }
+
+  assert {
+    condition     = azurerm_web_application_firewall_policy.appgw[0].policy_settings[0].file_upload_enforcement == false
+    error_message = "The WAF policy must pin file_upload_enforcement = false, the value azurerm 4.x always sent, so a provider default change cannot start enforcing the upload limit on existing gateways."
   }
 
   assert {
@@ -7352,7 +7923,8 @@ run "internal_application_gateway_omits_public_frontend" {
   command = plan
 
   variables {
-    appgw_frontend_mode = "internal"
+    appgw_frontend_mode      = "internal"
+    appgw_private_ip_address = "10.0.8.10"
   }
 
   assert {
@@ -7362,11 +7934,11 @@ run "internal_application_gateway_omits_public_frontend" {
 
   assert {
     condition = (
-      azurerm_application_gateway.n8n[0].frontend_ip_configuration[0].private_ip_address_allocation == "Dynamic" &&
+      azurerm_application_gateway.n8n[0].frontend_ip_configuration[0].private_ip_address_allocation == "Static" &&
       azurerm_application_gateway.n8n[0].frontend_ip_configuration[0].subnet_id == var.appgw_subnet_id &&
       azurerm_application_gateway.n8n[0].frontend_ip_configuration[0].public_ip_address_id == null
     )
-    error_message = "Internal mode must use one dynamically allocated private frontend in appgw_subnet_id."
+    error_message = "Internal mode must use one statically allocated private frontend in appgw_subnet_id."
   }
 
   assert {
@@ -7449,6 +8021,9 @@ run "application_gateway_autoscaling_waf_and_annotations_render" {
     condition     = kubernetes_ingress_v1.n8n[0].metadata[0].annotations["appgw.ingress.kubernetes.io/rewrite-rule-set"] == "n8n-rewrites"
     error_message = "Caller AGIC annotations must merge over module defaults."
   }
+
+  # A caller rewrite rule set replaces the module's X-Forwarded-For rewrite.
+  expect_failures = [check.ingress_annotations_override_module_controls]
 }
 
 run "caller_managed_waf_policy_is_attached_without_duplicate_policy" {
@@ -7554,7 +8129,81 @@ run "warns_when_ingress_annotations_override_module_controls" {
   expect_failures = [check.ingress_annotations_override_module_controls]
 }
 
+# Application Gateway v2 rejects a dynamic private frontend (observed live:
+# ApplicationGatewayFrontendIpPrivateIpAddressInvalidAllocationType), so the
+# internal frontend must carry a static address.
+run "internal_frontend_uses_the_static_private_address" {
+  command = plan
+
+  variables {
+    appgw_frontend_mode      = "internal"
+    appgw_private_ip_address = "10.0.8.10"
+  }
+
+  assert {
+    condition = (
+      azurerm_application_gateway.n8n[0].frontend_ip_configuration[0].private_ip_address_allocation == "Static" &&
+      azurerm_application_gateway.n8n[0].frontend_ip_configuration[0].private_ip_address == "10.0.8.10"
+    )
+    error_message = "The internal frontend must be Static at appgw_private_ip_address, never Dynamic."
+  }
+
+  assert {
+    condition     = length(azurerm_public_ip.appgw) == 0
+    error_message = "An internal frontend must not create a public IP."
+  }
+}
+
+run "internal_frontend_requires_a_private_address" {
+  command = plan
+
+  variables {
+    appgw_frontend_mode = "internal"
+  }
+
+  expect_failures = [var.appgw_private_ip_address]
+}
+
+run "rejects_a_malformed_private_address" {
+  command = plan
+
+  variables {
+    appgw_frontend_mode      = "internal"
+    appgw_private_ip_address = "10.0.8.256"
+  }
+
+  expect_failures = [var.appgw_private_ip_address]
+}
+
+run "warns_when_a_private_address_is_set_on_a_public_frontend" {
+  command = plan
+
+  variables {
+    appgw_private_ip_address = "10.0.8.10"
+  }
+
+  expect_failures = [check.appgw_private_ip_requires_internal_frontend]
+}
+
 run "warns_when_ingress_tuning_is_inert" {
+  command = plan
+
+  variables {
+    create_ingress           = false
+    appgw_frontend_mode      = "internal"
+    appgw_private_ip_address = "10.0.8.10"
+  }
+
+  expect_failures = [
+    check.ingress_tuning_requires_module_managed_ingress,
+    check.appgw_private_ip_requires_internal_frontend,
+  ]
+}
+
+# Frontend settings are inert without the module-managed gateway, so the
+# private address is required only when create_ingress is true: internal mode
+# with no address must plan with just the inert-tuning warning.
+run "disabled_ingress_does_not_require_a_private_address" {
   command = plan
 
   variables {
@@ -7563,6 +8212,11 @@ run "warns_when_ingress_tuning_is_inert" {
   }
 
   expect_failures = [check.ingress_tuning_requires_module_managed_ingress]
+
+  assert {
+    condition     = length(azurerm_application_gateway.n8n) == 0 && output.appgw_private_ip_address == null
+    error_message = "create_ingress = false must create no gateway and expose no private frontend address."
+  }
 }
 
 run "rejects_invalid_application_gateway_inputs" {
@@ -7649,10 +8303,19 @@ run "private_azure_dns_routes_internal_frontend" {
 
   variables {
     appgw_frontend_mode       = "internal"
+    appgw_private_ip_address  = "10.0.4.10"
     create_private_dns_record = true
     private_dns_zone_id       = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-dns-rg/providers/Microsoft.Network/privateDnsZones/internal.example.com"
     n8n_domain                = "n8n.internal.example.com"
     n8n_additional_domains    = ["hooks.internal.example.com"]
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_workload
+    override_during = plan
+    values = {
+      id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ntest-n8n-workload"
+    }
   }
 
   override_resource {
@@ -7678,12 +8341,136 @@ run "private_azure_dns_routes_internal_frontend" {
   assert {
     condition = alltrue([
       for domain, record in azurerm_private_dns_a_record.n8n :
-      record.zone_name == "internal.example.com" &&
-      record.resource_group_name == "n8ntest-dns-rg" &&
+      record.private_dns_zone_id == var.private_dns_zone_id &&
       record.name == trimsuffix(domain, ".internal.example.com") &&
       record.records == toset(["10.0.4.10"])
     ])
     error_message = "Every private DNS record must use the caller-owned private zone and target the internal Application Gateway frontend."
+  }
+}
+
+# azurerm 5.x addresses private DNS records by zone ID and replaces them when
+# that string changes. Records created by azurerm 4.x carry a lowercased zone
+# name in their ID, so the module must send the same lowercased form even
+# when the caller's zone ID uses other casing.
+run "private_dns_record_zone_id_uses_lowercased_zone_name" {
+  command = plan
+
+  variables {
+    appgw_frontend_mode       = "internal"
+    appgw_private_ip_address  = "10.0.4.10"
+    create_private_dns_record = true
+    private_dns_zone_id       = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/N8NTest-DNS-RG/providers/Microsoft.Network/privateDnsZones/Internal.Example.com"
+    n8n_domain                = "n8n.internal.example.com"
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_workload
+    override_during = plan
+    values = {
+      id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ntest-n8n-workload"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_application_gateway.n8n[0]
+    override_during = plan
+    values = {
+      id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.Network/applicationGateways/n8ntest-appgw"
+      frontend_ip_configuration = {
+        private_ip_address = "10.0.4.10"
+      }
+    }
+  }
+
+  assert {
+    condition     = azurerm_private_dns_a_record.n8n["n8n.internal.example.com"].private_dns_zone_id == "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/N8NTest-DNS-RG/providers/Microsoft.Network/privateDnsZones/internal.example.com"
+    error_message = "The private DNS record must keep the caller's resource group segment and lowercase only the zone name, matching the zone ID azurerm 5.x derives from records created by 4.x."
+  }
+
+  assert {
+    condition     = azurerm_private_dns_a_record.n8n["n8n.internal.example.com"].name == "n8n"
+    error_message = "The record name must be relative to the lowercased zone name."
+  }
+}
+
+# azurerm 4.x built every private DNS record ID from the provider's
+# subscription ID (Account.SubscriptionId), never from the zone ID, and
+# 5.x rebuilds private_dns_zone_id verbatim from that record ID on refresh. A
+# zone ID whose subscription differs from the provider's only in letter case
+# must therefore send the provider's string, or every record is replaced.
+run "private_dns_record_zone_id_uses_the_provider_subscription_casing" {
+  command = plan
+
+  variables {
+    appgw_frontend_mode       = "internal"
+    appgw_private_ip_address  = "10.0.4.10"
+    create_private_dns_record = true
+    private_dns_zone_id       = "/subscriptions/AAAAAAAA-1111-1111-1111-111111111111/resourceGroups/n8ntest-dns-rg/providers/Microsoft.Network/privateDnsZones/internal.example.com"
+    n8n_domain                = "n8n.internal.example.com"
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_workload
+    override_during = plan
+    values = {
+      id = "/subscriptions/aaaaaaaa-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ntest-n8n-workload"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_application_gateway.n8n[0]
+    override_during = plan
+    values = {
+      id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.Network/applicationGateways/n8ntest-appgw"
+      frontend_ip_configuration = {
+        private_ip_address = "10.0.4.10"
+      }
+    }
+  }
+
+  assert {
+    condition     = azurerm_private_dns_a_record.n8n["n8n.internal.example.com"].private_dns_zone_id == "/subscriptions/aaaaaaaa-1111-1111-1111-111111111111/resourceGroups/n8ntest-dns-rg/providers/Microsoft.Network/privateDnsZones/internal.example.com"
+    error_message = "When the zone ID's subscription matches the provider's ignoring case, the record must use the provider's subscription string, which is what azurerm 4.x wrote into the record ID."
+  }
+}
+
+# A zone in another subscription is addressed through that subscription:
+# azurerm 5.x supports it, and no 4.x record can exist there (4.x always
+# wrote into the provider's subscription).
+run "private_dns_record_zone_id_keeps_a_different_subscription" {
+  command = plan
+
+  variables {
+    appgw_frontend_mode       = "internal"
+    appgw_private_ip_address  = "10.0.4.10"
+    create_private_dns_record = true
+    private_dns_zone_id       = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/connectivity-rg/providers/Microsoft.Network/privateDnsZones/internal.example.com"
+    n8n_domain                = "n8n.internal.example.com"
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_workload
+    override_during = plan
+    values = {
+      id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ntest-n8n-workload"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_application_gateway.n8n[0]
+    override_during = plan
+    values = {
+      id = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.Network/applicationGateways/n8ntest-appgw"
+      frontend_ip_configuration = {
+        private_ip_address = "10.0.4.10"
+      }
+    }
+  }
+
+  assert {
+    condition     = azurerm_private_dns_a_record.n8n["n8n.internal.example.com"].private_dns_zone_id == "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/connectivity-rg/providers/Microsoft.Network/privateDnsZones/internal.example.com"
+    error_message = "A private DNS zone in a different subscription must keep that subscription in the record's zone ID."
   }
 }
 
@@ -7757,6 +8544,7 @@ run "rejects_dns_zone_and_frontend_mismatches" {
 
   variables {
     appgw_frontend_mode      = "internal"
+    appgw_private_ip_address = "10.0.8.10"
     create_public_dns_record = true
     public_dns_zone_id       = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-dns-rg/providers/Microsoft.Network/dnsZones/example.com"
   }
@@ -7828,6 +8616,7 @@ run "rejects_malformed_private_dns_zone_id" {
 
   variables {
     appgw_frontend_mode       = "internal"
+    appgw_private_ip_address  = "10.0.8.10"
     create_private_dns_record = true
     private_dns_zone_id       = "not-a-private-zone-id"
   }
@@ -7979,6 +8768,7 @@ run "rejects_malformed_n8n_chart_repository" {
   command = plan
 
   variables {
+    n8n_image_tag        = "2.35.0"
     n8n_chart_repository = "not-a-url"
   }
 
@@ -7990,6 +8780,7 @@ run "rejects_n8n_chart_repository_with_embedded_credentials" {
   command = plan
 
   variables {
+    n8n_image_tag        = "2.35.0"
     n8n_chart_repository = "oci://user:token@mirror.example.com/n8n-helm-chart"
   }
 
@@ -8000,6 +8791,7 @@ run "rejects_n8n_chart_repository_without_a_host" {
   command = plan
 
   variables {
+    n8n_image_tag        = "2.35.0"
     n8n_chart_repository = "https:///charts"
   }
 
@@ -8010,6 +8802,7 @@ run "rejects_n8n_chart_repository_with_a_hyphen_only_host" {
   command = plan
 
   variables {
+    n8n_image_tag        = "2.35.0"
     n8n_chart_repository = "oci://-"
   }
 
@@ -8020,6 +8813,7 @@ run "rejects_n8n_chart_repository_with_an_empty_host_label" {
   command = plan
 
   variables {
+    n8n_image_tag        = "2.35.0"
     n8n_chart_repository = "oci://foo..bar/n8n-helm-chart"
   }
 
@@ -8030,6 +8824,7 @@ run "accepts_n8n_chart_repository_with_a_dns_host_and_port" {
   command = plan
 
   variables {
+    n8n_image_tag        = "2.35.0"
     n8n_chart_repository = "oci://registry-1.internal.example.com:5000/n8n-helm-chart"
   }
 
@@ -8043,6 +8838,7 @@ run "accepts_n8n_chart_repository_with_a_port_or_ipv6_host" {
   command = plan
 
   variables {
+    n8n_image_tag        = "2.35.0"
     n8n_chart_repository = "oci://[2001:db8::1]:5000/n8n-helm-chart"
   }
 
@@ -8260,6 +9056,23 @@ run "warns_when_aks_sku_tier_is_inert_on_existing_cluster" {
     existing_aks_resource_group_name             = "shared-aks-rg"
     existing_aks_cluster_prerequisites_confirmed = true
     aks_sku_tier                                 = "Standard"
+  }
+
+  expect_failures = [check.aks_tuning_requires_module_managed_aks]
+}
+
+# The CHANGELOG upgrade note for the 1.36 default: a create_aks = false caller
+# still passing the previous default explicitly gets the non-failing warning.
+run "warns_when_aks_kubernetes_version_is_inert_on_existing_cluster" {
+  command = plan
+
+  variables {
+    create_aks                                   = false
+    create_ingress                               = false
+    existing_aks_cluster_name                    = "shared-aks"
+    existing_aks_resource_group_name             = "shared-aks-rg"
+    existing_aks_cluster_prerequisites_confirmed = true
+    aks_kubernetes_version                       = "1.35"
   }
 
   expect_failures = [check.aks_tuning_requires_module_managed_aks]
@@ -8629,12 +9442,18 @@ run "passes_custom_keda_chart_settings_through_to_controllers" {
     condition     = module.controllers.keda_release_name == "keda"
     error_message = "modules/controllers must still install KEDA when only the chart repository and version are overridden."
   }
+
+  assert {
+    condition     = module.controllers.keda_chart_version == "2.16.1"
+    error_message = "The root keda_chart_version must reach the KEDA release in modules/controllers."
+  }
 }
 
 run "passes_custom_n8n_chart_repository_to_the_helm_release" {
   command = plan
 
   variables {
+    n8n_image_tag        = "2.35.0"
     n8n_chart_repository = "oci://mirror.example.com/n8n-helm-chart"
   }
 
@@ -9583,6 +10402,7 @@ run "graceful_shutdown_check_skips_for_a_custom_chart_repository" {
   command = plan
 
   variables {
+    n8n_image_tag = "2.35.0"
     # Same 30 + 31 = 61 over the default 60s grace period that
     # graceful_shutdown_timeout_null_default_warns_when_it_does_not_fit warns
     # on against the upstream chart. A custom n8n_chart_repository's
@@ -10247,6 +11067,195 @@ run "license_key_secret_ref_creates_no_managed_secret" {
   }
 }
 
+run "license_cert_secret_ref_creates_no_managed_secret" {
+  command = plan
+
+  variables {
+    n8n_license_key             = null
+    n8n_license_cert_secret_ref = { name = "platform-n8n-license-cert", key = "cert" }
+    create_database             = false
+    postgres_external_host      = "postgres.external.example.com"
+    postgres_external_username  = "n8n_app"
+    postgres_external_password  = "synthetic-external-postgres-password"
+    create_redis                = false
+    redis_external_host         = "redis.external.example.com"
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_workload
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ntest-n8n-workload"
+      client_id    = "33333333-3333-3333-3333-333333333333"
+      principal_id = "44444444-4444-4444-4444-444444444444"
+    }
+  }
+
+  assert {
+    condition     = length(kubernetes_secret.n8n_license) == 0
+    error_message = "kubernetes_secret.n8n_license must not exist when n8n_license_cert_secret_ref is set."
+  }
+
+  assert {
+    condition = (
+      yamldecode(helm_release.n8n.values[0]).license.enabled == true &&
+      contains(keys(yamldecode(helm_release.n8n.values[0]).license), "existingSecret") == false &&
+      contains(keys(yamldecode(helm_release.n8n.values[0]).license), "activationKey") == false
+    )
+    error_message = "The cert path must keep license.enabled = true (multi-main setup detection depends on it) while omitting existingSecret and activationKey, which only ever map to N8N_LICENSE_ACTIVATION_KEY."
+  }
+
+  assert {
+    condition = yamldecode(helm_release.n8n.values[0]).env.shared.N8N_LICENSE_CERT == {
+      secretKeyRef = {
+        name = "platform-n8n-license-cert"
+        key  = "cert"
+      }
+    }
+    error_message = "env.shared must carry exactly one N8N_LICENSE_CERT entry sourced from n8n_license_cert_secret_ref via secretKeyRef."
+  }
+}
+
+run "rejects_license_key_and_cert_secret_ref_together" {
+  command = plan
+
+  variables {
+    n8n_license_cert_secret_ref = { name = "platform-n8n-license-cert", key = "cert" }
+  }
+
+  expect_failures = [var.n8n_license_key]
+}
+
+run "rejects_license_key_secret_ref_and_cert_secret_ref_together" {
+  command = plan
+
+  variables {
+    n8n_license_key             = null
+    n8n_license_key_secret_ref  = { name = "platform-n8n-license", key = "license-key" }
+    n8n_license_cert_secret_ref = { name = "platform-n8n-license-cert", key = "cert" }
+  }
+
+  expect_failures = [var.n8n_license_key]
+}
+
+run "rejects_empty_license_cert_secret_ref_name" {
+  command = plan
+
+  variables {
+    n8n_license_key             = null
+    n8n_license_cert_secret_ref = { name = "", key = "cert" }
+  }
+
+  expect_failures = [var.n8n_license_cert_secret_ref]
+}
+
+run "rejects_invalid_license_cert_secret_ref_name" {
+  command = plan
+
+  variables {
+    n8n_license_key             = null
+    n8n_license_cert_secret_ref = { name = "N8n_License_Cert", key = "cert" }
+  }
+
+  expect_failures = [var.n8n_license_cert_secret_ref]
+}
+
+run "rejects_overlong_license_cert_secret_ref_name" {
+  command = plan
+
+  variables {
+    n8n_license_key             = null
+    n8n_license_cert_secret_ref = { name = join(".", [for i in range(4) : join("", [for j in range(63) : "a"])]), key = "cert" }
+  }
+
+  expect_failures = [var.n8n_license_cert_secret_ref]
+}
+
+run "rejects_whitespace_license_cert_secret_ref_key" {
+  command = plan
+
+  variables {
+    n8n_license_key             = null
+    n8n_license_cert_secret_ref = { name = "platform-n8n-license-cert", key = " " }
+  }
+
+  expect_failures = [var.n8n_license_cert_secret_ref]
+}
+
+run "rejects_invalid_license_cert_secret_ref_key" {
+  command = plan
+
+  variables {
+    n8n_license_key             = null
+    n8n_license_cert_secret_ref = { name = "platform-n8n-license-cert", key = "bad/key" }
+  }
+
+  expect_failures = [var.n8n_license_cert_secret_ref]
+}
+
+run "rejects_dot_license_cert_secret_ref_key" {
+  command = plan
+
+  variables {
+    n8n_license_key             = null
+    n8n_license_cert_secret_ref = { name = "platform-n8n-license-cert", key = "." }
+  }
+
+  expect_failures = [var.n8n_license_cert_secret_ref]
+}
+
+# Kubernetes (IsConfigMapKey) rejects any Secret key starting with "..",
+# including ".." itself.
+run "rejects_double_dot_prefixed_license_cert_secret_ref_key" {
+  command = plan
+
+  variables {
+    n8n_license_key             = null
+    n8n_license_cert_secret_ref = { name = "platform-n8n-license-cert", key = "..cert" }
+  }
+
+  expect_failures = [var.n8n_license_cert_secret_ref]
+}
+
+run "rejects_overlong_license_cert_secret_ref_key" {
+  command = plan
+
+  variables {
+    n8n_license_key             = null
+    n8n_license_cert_secret_ref = { name = "platform-n8n-license-cert", key = join("", [for i in range(254) : "k"]) }
+  }
+
+  expect_failures = [var.n8n_license_cert_secret_ref]
+}
+
+run "accepts_boundary_license_cert_secret_ref_key" {
+  command = plan
+
+  variables {
+    n8n_license_key             = null
+    n8n_license_cert_secret_ref = { name = "platform-n8n-license-cert", key = ".${join("", [for i in range(252) : "k"])}" }
+  }
+
+  assert {
+    condition     = length(local.n8n_license_cert_env.N8N_LICENSE_CERT.secretKeyRef.key) == 253
+    error_message = "A 253-character key with a single leading '.' is a valid Secret key and must pass validation."
+  }
+}
+
+run "accepts_dotted_license_cert_secret_ref_name_and_key" {
+  command = plan
+
+  variables {
+    n8n_license_key             = null
+    n8n_license_cert_secret_ref = { name = "platform.n8n-license-cert", key = "license.cert_v2" }
+  }
+
+  assert {
+    condition     = local.n8n_license_cert_env.N8N_LICENSE_CERT.secretKeyRef.name == "platform.n8n-license-cert" && local.n8n_license_cert_env.N8N_LICENSE_CERT.secretKeyRef.key == "license.cert_v2"
+    error_message = "A dotted DNS-1123 Secret name and a key using '.', '_' and '-' must pass validation and reach the N8N_LICENSE_CERT secretKeyRef unchanged."
+  }
+}
+
 run "encryption_key_secret_ref_creates_no_managed_secret_or_random_password" {
   command = plan
 
@@ -10713,9 +11722,10 @@ run "redis_exporter_cpu_demand_increases_by_exactly_its_request" {
 # and n8n_image_tag to 2.39.0. The module's default chart predates
 # queueMode.workerGroups and the precondition on helm_release.n8n fails the
 # plan on that pairing (tested separately below), and the module's default
-# n8n_image_tag (2.35.0) predates the pool env vars, which fails the
-# n8n_image_tag validation on every other run in this section (also tested
-# separately below). A prerelease chart is the honest pin: at the time of
+# n8n_image_tag (null) runs the preview chart's floating stable tag, which the
+# plan cannot check against the pool floor, so it fails the n8n_image_tag
+# validation on every other run in this section (also tested separately
+# below). A prerelease chart is the honest pin: at the time of
 # writing the only chart that renders pools is a preview build from
 # n8n-io/n8n-hosting#189, and the guard takes a prerelease at the caller's
 # word rather than comparing it against a release that does not exist yet.
@@ -11159,8 +12169,34 @@ run "capacity_model_drops_main_runner_on_the_default_chart" {
   command = plan
 
   assert {
-    condition     = var.n8n_chart_version == "1.14.0" && local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 15400
-    error_message = "Upstream chart 1.14.0 must count runners only on workers: 15400m at default ceilings, got ${local.n8n_peak_cpu_request_millis}m."
+    condition     = var.n8n_chart_version == "1.16.0" && local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 15400
+    error_message = "Upstream chart 1.16.0 must count runners only on workers: 15400m at default ceilings, got ${local.n8n_peak_cpu_request_millis}m."
+  }
+}
+
+run "capacity_model_drops_main_runner_on_chart_1_15_0" {
+  command = plan
+
+  variables {
+    n8n_chart_version = "1.15.0"
+  }
+
+  assert {
+    condition     = local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 15400
+    error_message = "Upstream chart 1.15.0 places runners on workers only and must stay modeled that way after the 1.16.0 bump."
+  }
+}
+
+run "capacity_model_drops_main_runner_on_chart_1_14_0" {
+  command = plan
+
+  variables {
+    n8n_chart_version = "1.14.0"
+  }
+
+  assert {
+    condition     = local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 15400
+    error_message = "Upstream chart 1.14.0 places runners on workers only and must stay modeled that way after the 1.15.0 bump."
   }
 }
 
@@ -11181,6 +12217,7 @@ run "capacity_model_keeps_main_runner_on_an_older_chart" {
   command = plan
 
   variables {
+    n8n_image_tag     = "2.35.0"
     n8n_chart_version = "1.11.0"
   }
 
@@ -11197,11 +12234,12 @@ run "capacity_model_keeps_main_runner_on_a_mirrored_chart" {
   command = plan
 
   variables {
+    n8n_image_tag        = "2.35.0"
     n8n_chart_repository = "oci://mirror.example.com/n8n-helm-chart"
   }
 
   assert {
-    condition     = var.n8n_chart_version == "1.14.0" && !local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 16600
+    condition     = var.n8n_chart_version == "1.16.0" && !local.n8n_chart_has_worker_only_runners && local.n8n_peak_cpu_request_millis == 16600
     error_message = "A mirrored chart at a verified version must keep the main-sidecar allowance: 16600m expected, got ${local.n8n_peak_cpu_request_millis}m."
   }
 }
@@ -11210,6 +12248,7 @@ run "capacity_model_keeps_main_runner_on_a_preview_chart" {
   command = plan
 
   variables {
+    n8n_image_tag     = "2.35.0"
     n8n_chart_version = "1.13.0-preview.workerpools.1"
   }
 
@@ -11685,9 +12724,12 @@ run "worker_pools_reject_a_pinned_n8n_image_that_predates_them" {
   expect_failures = [var.n8n_image_tag]
 }
 
-# The module's own default image tag (2.35.0) predates pools, so declaring a
-# pool without also pinning n8n_image_tag must fail rather than warn.
-run "worker_pools_reject_the_module_default_n8n_image" {
+# The module's default image tag is null, which on the preview chart runs the
+# floating stable tag the plan cannot check, so declaring a pool without also
+# pinning n8n_image_tag must fail rather than warn. Only the variable failure
+# is expected: once n8n_image_tag's validation fails, checks that read it
+# (check.n8n_image_version_is_known) are not evaluated.
+run "worker_pools_reject_a_null_image_tag_on_the_preview_chart" {
   command = plan
 
   variables {
@@ -11739,5 +12781,459 @@ run "n8n_image_floor_for_pools_is_inert_without_pools" {
   assert {
     condition     = length(local.n8n_worker_groups) == 0
     error_message = "an image older than 2.39 must remain valid while n8n_worker_pools is empty"
+  }
+}
+
+# ── n8n_image_tag null: the chart's appVersion runs ──────────────────────────
+# A null tag sends no image.tag, so the chart's own default runs. Only an
+# upstream numbered chart at 1.12.0 or later has a concrete appVersion
+# (2.39.6 and up) that meets every floor this module checks
+# (local.n8n_chart_default_image_current). Everywhere else the version is
+# unknown at plan time: check.n8n_image_version_is_known warns, WEBHOOK_URL is
+# still rendered, and n8n_worker_pools fails the plan.
+run "null_image_tag_from_chart_1_12_0_is_known_current" {
+  command = plan
+
+  variables {
+    n8n_chart_version = "1.12.0"
+  }
+
+  assert {
+    condition     = local.n8n_image_known_current && !local.n8n_needs_legacy_webhook_url_env && length(local.n8n_legacy_webhook_url_env) == 0
+    error_message = "Upstream chart 1.12.0 (appVersion 2.39.6) is the first with a concrete appVersion, so a null tag must count as known current and render no legacy WEBHOOK_URL alias (N8N_WEBHOOK_URL is chart-native via webhook.url)."
+  }
+}
+
+# Chart 1.11.0 defaults to the floating stable tag. The default Azure Blob
+# mode must still plan (warning, not a hard stop on the 2.29.0 floor).
+run "null_image_tag_on_a_floating_chart_warns_and_keeps_legacy_webhook_url" {
+  command = plan
+
+  variables {
+    n8n_chart_version = "1.11.0"
+  }
+
+  expect_failures = [check.n8n_image_version_is_known]
+
+  assert {
+    condition     = local.n8n_azure_storage_enabled && !local.n8n_image_known_current && local.n8n_needs_legacy_webhook_url_env && length(local.n8n_legacy_webhook_url_env) == 1
+    error_message = "Chart 1.11.0 defaults to the floating stable tag, so a null tag must not count as known current, must keep the legacy WEBHOOK_URL alias (N8N_WEBHOOK_URL is chart-native via webhook.url), and must not fail the default Azure Blob mode's 2.29.0 floor."
+  }
+}
+
+run "null_image_tag_on_a_mirrored_chart_warns" {
+  command = plan
+
+  variables {
+    n8n_chart_repository = "oci://n8nmirror.azurecr.io/helm"
+  }
+
+  expect_failures = [check.n8n_image_version_is_known]
+
+  assert {
+    condition     = !local.n8n_image_known_current && local.n8n_needs_legacy_webhook_url_env
+    error_message = "A mirrored chart's default tag cannot be verified even at 1.16.0, so a null tag must not count as known current and must keep WEBHOOK_URL."
+  }
+}
+
+# The worker-pools preview proves a prerelease can carry the stable tag.
+run "null_image_tag_on_a_prerelease_chart_warns" {
+  command = plan
+
+  variables {
+    n8n_chart_version = "1.15.0-rc.1"
+  }
+
+  expect_failures = [check.n8n_image_version_is_known]
+
+  assert {
+    condition     = !local.n8n_image_known_current && local.n8n_needs_legacy_webhook_url_env
+    error_message = "A prerelease chart cannot be verified, so a null tag must not count as known current even at 1.15.0."
+  }
+}
+
+# A malformed chart version must surface as that variable's own error, not as
+# a tonumber() evaluation error inside local.n8n_chart_default_image_current.
+run "null_image_tag_with_malformed_chart_version_fails_cleanly" {
+  command = plan
+
+  variables {
+    n8n_chart_version = "latest"
+  }
+
+  expect_failures = [var.n8n_chart_version]
+}
+
+run "explicit_image_tag_renders_on_both_images" {
+  command = plan
+
+  variables {
+    create_database            = false
+    postgres_external_host     = "postgres.external.example.com"
+    postgres_external_username = "n8n_app"
+    postgres_external_password = "synthetic-external-postgres-password"
+    create_redis               = false
+    redis_external_host        = "redis.external.example.com"
+    n8n_image_tag              = "2.35.0"
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_workload
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ntest-n8n-workload"
+      client_id    = "33333333-3333-3333-3333-333333333333"
+      principal_id = "44444444-4444-4444-4444-444444444444"
+    }
+  }
+
+  assert {
+    condition = (
+      yamldecode(helm_release.n8n.values[0]).image.tag == "2.35.0" &&
+      yamldecode(helm_release.n8n.values[0]).taskRunners.image.tag == "2.35.0" &&
+      !local.n8n_image_known_current && !local.n8n_image_version_unknown && !local.n8n_needs_legacy_webhook_url_env
+    )
+    error_message = "A pinned n8n_image_tag must render as image.tag and, with no runner tag, taskRunners.image.tag, exactly as before the null default, and decide WEBHOOK_URL from the tag itself."
+  }
+}
+
+run "explicit_image_tag_below_2_30_keeps_legacy_webhook_url" {
+  command = plan
+
+  variables {
+    n8n_image_tag = "2.29.0"
+  }
+
+  assert {
+    condition     = local.n8n_needs_legacy_webhook_url_env && length(local.n8n_legacy_webhook_url_env) == 1
+    error_message = "An explicit tag below 2.30.0 must keep the legacy WEBHOOK_URL alias (N8N_WEBHOOK_URL is chart-native via webhook.url)."
+  }
+}
+
+run "worker_pools_accept_a_null_image_tag_on_a_known_current_chart" {
+  command = plan
+
+  variables {
+    n8n_worker_pools                = [{ name = "gpu" }]
+    n8n_worker_pools_chart_verified = true
+  }
+
+  assert {
+    condition     = length(local.n8n_worker_groups) == 1
+    error_message = "On the default upstream chart (appVersion 2.43.5) a null tag meets the 2.39.0 pool floor and must not fail n8n_image_tag."
+  }
+}
+
+run "worker_pools_reject_a_null_image_tag_on_a_mirrored_chart" {
+  command = plan
+
+  variables {
+    n8n_chart_repository            = "oci://n8nmirror.azurecr.io/helm"
+    n8n_worker_pools                = [{ name = "gpu" }]
+    n8n_worker_pools_chart_verified = true
+  }
+
+  expect_failures = [var.n8n_image_tag]
+}
+
+# Exactly one warning: custom_image_tag_needs_a_task_runner_tag stays quiet
+# while the tag is null, since the runner inherits the chart's appVersion.
+run "custom_image_repository_with_null_tag_warns_once" {
+  command = plan
+
+  variables {
+    n8n_image_repository = "registry.example.com/n8n"
+  }
+
+  expect_failures = [check.custom_image_repository_needs_an_explicit_tag]
+}
+
+run "runner_tag_with_null_image_tag_warns" {
+  command = plan
+
+  variables {
+    n8n_task_runner_image_tag = "2.42.4"
+  }
+
+  expect_failures = [check.task_runner_image_tag_matches_application_version]
+}
+
+# ── n8n_extra_ca_pem ──────────────────────────────────────────────────────────
+
+run "extra_ca_default_omits_bundle" {
+  command = plan
+
+  variables {
+    create_database            = false
+    postgres_external_host     = "postgres.external.example.com"
+    postgres_external_username = "n8n_app"
+    postgres_external_password = "synthetic-external-postgres-password"
+    create_redis               = false
+    redis_external_host        = "redis.external.example.com"
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_workload
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ntest-n8n-workload"
+      client_id    = "33333333-3333-3333-3333-333333333333"
+      principal_id = "44444444-4444-4444-4444-444444444444"
+    }
+  }
+
+  assert {
+    condition = (
+      length(kubernetes_secret_v1.n8n_ca_bundle) == 0 &&
+      !contains(keys(yamldecode(helm_release.n8n.values[0]).env.shared), "NODE_EXTRA_CA_CERTS") &&
+      length([for v in yamldecode(helm_release.n8n.values[0]).extraVolumes : v if v.name == "ca-bundle"]) == 0 &&
+      !contains(keys(yamldecode(helm_release.n8n.values[0])), "podAnnotations")
+    )
+    error_message = "Without n8n_extra_ca_pem no Secret, env var, volume, or podAnnotations key may render."
+  }
+}
+
+run "extra_ca_renders_secret_volume_mount_and_env" {
+  command = plan
+
+  variables {
+    create_database            = false
+    postgres_external_host     = "postgres.external.example.com"
+    postgres_external_username = "n8n_app"
+    postgres_external_password = "synthetic-external-postgres-password"
+    create_redis               = false
+    redis_external_host        = "redis.external.example.com"
+    n8n_extra_ca_pem           = "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n"
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_workload
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ntest-n8n-workload"
+      client_id    = "33333333-3333-3333-3333-333333333333"
+      principal_id = "44444444-4444-4444-4444-444444444444"
+    }
+  }
+
+  assert {
+    condition = (
+      length(kubernetes_secret_v1.n8n_ca_bundle) == 1 &&
+      kubernetes_secret_v1.n8n_ca_bundle[0].data["ca.crt"] == "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----"
+    )
+    error_message = "The PEM must be stored trimmed under ca.crt in a module-managed Secret."
+  }
+
+  assert {
+    condition = (
+      yamldecode(helm_release.n8n.values[0]).env.shared.NODE_EXTRA_CA_CERTS == "/etc/n8n-certs/ca-bundle.crt" &&
+      one([for v in yamldecode(helm_release.n8n.values[0]).extraVolumes : v.secret.secretName if v.name == "ca-bundle"]) == "n8n-ca-bundle-secret" &&
+      one([for m in yamldecode(helm_release.n8n.values[0]).extraVolumeMounts : m if m.name == "ca-bundle"]).mountPath == "/etc/n8n-certs/ca-bundle.crt" &&
+      one([for m in yamldecode(helm_release.n8n.values[0]).extraVolumeMounts : m if m.name == "ca-bundle"]).readOnly == true &&
+      one([for m in yamldecode(helm_release.n8n.values[0]).extraVolumeMounts : m if m.name == "ca-bundle"]).subPath == "ca.crt"
+    )
+    error_message = "The bundle must mount read-only at /etc/n8n-certs/ca-bundle.crt and NODE_EXTRA_CA_CERTS must point at it."
+  }
+
+  assert {
+    condition     = yamldecode(helm_release.n8n.values[0]).podAnnotations["checksum/extra-ca"] == sha256("-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----")
+    error_message = "A set PEM must render a checksum/extra-ca pod annotation (the trimmed PEM's SHA-256) so a changed PEM rolls every pod."
+  }
+}
+
+run "extra_ca_keeps_caller_volumes_alongside_bundle" {
+  command = plan
+
+  variables {
+    create_database            = false
+    postgres_external_host     = "postgres.external.example.com"
+    postgres_external_username = "n8n_app"
+    postgres_external_password = "synthetic-external-postgres-password"
+    create_redis               = false
+    redis_external_host        = "redis.external.example.com"
+    n8n_extra_ca_pem           = "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n"
+    n8n_extra_volumes          = [{ name = "scratch", config_map = { name = "scratch-cm" } }]
+    n8n_extra_volume_mounts    = [{ name = "scratch", mount_path = "/etc/scratch" }]
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_workload
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ntest-n8n-workload"
+      client_id    = "33333333-3333-3333-3333-333333333333"
+      principal_id = "44444444-4444-4444-4444-444444444444"
+    }
+  }
+
+  assert {
+    condition = (
+      [for v in yamldecode(helm_release.n8n.values[0]).extraVolumes : v.name] == ["scratch", "ca-bundle"] &&
+      [for m in yamldecode(helm_release.n8n.values[0]).extraVolumeMounts : m.name] == ["scratch", "ca-bundle"]
+    )
+    error_message = "Caller volumes and mounts must keep their order with the CA bundle appended last."
+  }
+}
+
+run "extra_ca_rejects_non_certificate" {
+  command = plan
+
+  variables {
+    n8n_extra_ca_pem = "not a pem"
+  }
+
+  expect_failures = [var.n8n_extra_ca_pem]
+}
+
+run "extra_ca_rejects_private_key" {
+  command = plan
+
+  variables {
+    n8n_extra_ca_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n"
+  }
+
+  expect_failures = [var.n8n_extra_ca_pem]
+}
+
+run "extra_ca_rejects_node_extra_ca_certs_in_extra_env" {
+  command = plan
+
+  variables {
+    n8n_extra_ca_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    n8n_extra_env    = [{ name = "NODE_EXTRA_CA_CERTS", value = "/x.crt" }]
+  }
+
+  expect_failures = [var.n8n_extra_ca_pem]
+}
+
+run "extra_ca_rejects_node_extra_ca_certs_in_worker_extra_env" {
+  command = plan
+
+  variables {
+    n8n_extra_ca_pem     = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    n8n_worker_extra_env = [{ name = "NODE_EXTRA_CA_CERTS", value = "/x.crt" }]
+  }
+
+  expect_failures = [var.n8n_extra_ca_pem]
+}
+
+run "extra_ca_rejects_reserved_volume_name" {
+  command = plan
+
+  variables {
+    n8n_extra_ca_pem        = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    n8n_extra_volumes       = [{ name = "ca-bundle", config_map = { name = "x" } }]
+    n8n_extra_volume_mounts = [{ name = "ca-bundle", mount_path = "/etc/other" }]
+  }
+
+  expect_failures = [var.n8n_extra_ca_pem]
+}
+
+run "extra_ca_rejects_node_extra_ca_certs_in_worker_pool_extra_env" {
+  command = plan
+
+  variables {
+    n8n_extra_ca_pem                = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    n8n_image_tag                   = "2.39.0"
+    n8n_worker_pools_chart_verified = true
+    n8n_worker_pools = [{
+      name      = "gpu"
+      extra_env = [{ name = "NODE_EXTRA_CA_CERTS", value = "/x.crt" }]
+    }]
+  }
+
+  expect_failures = [var.n8n_extra_ca_pem]
+}
+
+run "extra_ca_rejects_reserved_mount_path" {
+  command = plan
+
+  variables {
+    n8n_extra_ca_pem        = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    n8n_extra_volumes       = [{ name = "own-ca", config_map = { name = "x" } }]
+    n8n_extra_volume_mounts = [{ name = "own-ca", mount_path = "/etc/n8n-certs/ca-bundle.crt" }]
+  }
+
+  expect_failures = [var.n8n_extra_ca_pem]
+}
+
+run "extra_ca_leaves_node_extra_ca_certs_usable_when_unset" {
+  command = plan
+
+  variables {
+    n8n_extra_env = [{ name = "NODE_EXTRA_CA_CERTS", value = "/mnt/own-ca.crt" }]
+  }
+}
+
+run "extra_ca_rejects_empty_certificate_block" {
+  command = plan
+
+  variables {
+    n8n_extra_ca_pem = "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n"
+  }
+
+  expect_failures = [var.n8n_extra_ca_pem]
+}
+
+# The chart renders a budget for main only; these two are module-owned. The
+# selectors must match the labels the chart puts on the pods or the budget
+# guards nothing, and mocks cannot catch a typo there, so pin them (checked
+# against helm template of chart 1.16.0).
+run "webhook_and_worker_pdbs_default_to_max_unavailable_one" {
+  command = plan
+
+  assert {
+    condition = (
+      kubernetes_pod_disruption_budget_v1.n8n_webhook[0].spec[0].max_unavailable == "1" &&
+      kubernetes_pod_disruption_budget_v1.n8n_webhook[0].spec[0].selector[0].match_labels == tomap({
+        "app.kubernetes.io/name"      = "n8n"
+        "app.kubernetes.io/component" = "webhook-processor"
+        "app.kubernetes.io/instance"  = "n8n"
+      })
+    )
+    error_message = "The webhook-processor budget must allow one unavailable pod and select the chart's webhook-processor pod labels."
+  }
+
+  assert {
+    condition = (
+      kubernetes_pod_disruption_budget_v1.n8n_worker[0].spec[0].max_unavailable == "1" &&
+      kubernetes_pod_disruption_budget_v1.n8n_worker[0].spec[0].selector[0].match_labels == tomap({
+        "app.kubernetes.io/name"      = "n8n"
+        "app.kubernetes.io/component" = "worker"
+        "app.kubernetes.io/instance"  = "n8n"
+      })
+    )
+    error_message = "The worker budget must allow one unavailable pod and select the chart's default worker pod labels."
+  }
+
+  assert {
+    condition     = kubernetes_pod_disruption_budget_v1.n8n_webhook[0].metadata[0].namespace == "n8n" && kubernetes_pod_disruption_budget_v1.n8n_worker[0].metadata[0].namespace == "n8n"
+    error_message = "Both budgets must live in the n8n namespace with the pods they select."
+  }
+}
+
+run "webhook_and_worker_pdbs_can_be_disabled_independently" {
+  command = plan
+
+  variables {
+    n8n_webhook_pdb_enabled = false
+  }
+
+  assert {
+    condition     = length(kubernetes_pod_disruption_budget_v1.n8n_webhook) == 0 && length(kubernetes_pod_disruption_budget_v1.n8n_worker) == 1
+    error_message = "n8n_webhook_pdb_enabled = false must drop only the webhook-processor budget."
+  }
+}
+
+run "worker_pdb_can_be_disabled_independently" {
+  command = plan
+
+  variables {
+    n8n_worker_pdb_enabled = false
+  }
+
+  assert {
+    condition     = length(kubernetes_pod_disruption_budget_v1.n8n_worker) == 0 && length(kubernetes_pod_disruption_budget_v1.n8n_webhook) == 1
+    error_message = "n8n_worker_pdb_enabled = false must drop only the worker budget."
   }
 }

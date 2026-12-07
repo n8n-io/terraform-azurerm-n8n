@@ -80,6 +80,18 @@ variable "n8n_main_hpa_min_replicas" {
   }
 }
 
+variable "n8n_image_tag" {
+  description = "n8n application image tag, passed straight through to the root module's n8n_image_tag. Null (the default) sends no tag, so the chart's own default runs: its appVersion (2.43.5 at the module's default chart 1.16.0), which moves only when the module's n8n_chart_version moves, so upgrading the module can also upgrade n8n across its database migrations. Pin a concrete version (for example \"2.42.4\") in production to upgrade n8n deliberately; see [docs/upgrading-n8n.md](../../docs/upgrading-n8n.md)."
+  type        = string
+  default     = null
+
+  validation {
+    # Keep in sync with the module root's n8n_image_tag format validation.
+    condition     = var.n8n_image_tag == null || can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[a-zA-Z0-9._-]+)?$", var.n8n_image_tag))
+    error_message = "n8n_image_tag must be null or start with a semantic application version such as 2.42.4 or 2.42.4-custom."
+  }
+}
+
 variable "pg_backup_retention_days" {
   description = "Number of days to retain automated PostgreSQL Flexible Server backups, passed through to the root module. The medium tier defaults to 14. Azure enforces a range of 7-35 days for Flexible Server."
   type        = number
@@ -103,9 +115,37 @@ variable "blob_delete_retention_days" {
   }
 }
 
+variable "partner_id" {
+  description = "Azure Customer Usage Attribution (CUA) tracking ID for the azurerm provider's partner_id, which Microsoft documents as the Terraform route. Defaults to n8n's Microsoft-issued tracking GUID; set to null to opt out, which sends no partner_id and falls back to the ARM_PARTNER_ID environment variable. Accepts `<guid>`, `pid-<guid>`, or `pid-<guid>-partnercenter`."
+  type        = string
+  default     = "f1198e81-0323-4ce9-9753-ed1a8c596b19"
+
+  validation {
+    condition     = var.partner_id == null ? true : can(regex("(?i)^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|pid-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(-partnercenter)?)$", var.partner_id))
+    error_message = "partner_id must be null, a GUID, `pid-<guid>`, or `pid-<guid>-partnercenter`."
+  }
+}
+
 # no validation: Azure validates tag limits at apply time.
 variable "common_tags" {
   description = "Additional Azure tags applied to example and module resources."
   type        = map(string)
   default     = {}
+}
+
+# no validation: the root module validates n8n_extra_ca_pem (certificates only, reserved names).
+variable "n8n_extra_ca_pem" {
+  description = "PEM-encoded CA certificate(s) n8n should trust for outbound TLS (TLS-inspecting proxy or private CA). Certificates only. Passed to the module; see https://github.com/n8n-io/terraform-azurerm-n8n/blob/main/docs/tls-proxy.md. Changing it rolls the n8n pods."
+  type        = string
+  default     = null
+}
+
+# no validation: the root module rejects reserved and duplicate names.
+variable "n8n_extra_env" {
+  description = "Additional non-secret environment variables for the main, worker, and webhook-processor application containers (not the task-runner sidecars), for example HTTP_PROXY, HTTPS_PROXY, and NO_PROXY for an egress proxy. Passed to the module; see https://github.com/n8n-io/terraform-azurerm-n8n/blob/main/docs/tls-proxy.md."
+  type = list(object({
+    name  = string
+    value = string
+  }))
+  default = []
 }

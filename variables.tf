@@ -92,14 +92,23 @@ variable "aks_subnet_id" {
 # AKS controls" requirement).
 
 variable "aks_kubernetes_version" {
-  description = "Kubernetes version for the AKS cluster (e.g. 1.35, 1.35.6). Must be a version Azure currently supports on the standard plan in the target region — check with `az aks get-versions --location <region>` and the AKS support-plan matrix at https://learn.microsoft.com/azure/aks/supported-kubernetes-versions. Defaults to 1.35; bump deliberately. Versions outside the standard support window are LTS-only and require a Premium-tier cluster to provision."
+  description = "Kubernetes version for the AKS cluster (e.g. 1.36, 1.36.5). Must be a version Azure currently supports on the standard plan in the target region; check with `az aks get-versions --location <region>` and the AKS support-plan matrix at https://learn.microsoft.com/azure/aks/supported-kubernetes-versions. Defaults to 1.36; bump deliberately. On a module-managed cluster (create_aks = true), changing it on an existing cluster upgrades the control plane and then, while aks_node_pools_follow_cluster_version is true (the default), the system and n8nuser node pools in place, one after the other: a surge upgrade that drains every node and restarts n8n pods. Minor versions cannot be skipped, and AKS cannot downgrade. With create_aks = false the module does not manage the cluster, so this input has no effect (an explicit value only triggers a non-failing check). Versions outside the standard support window are LTS-only and require a Premium-tier cluster to provision."
   type        = string
-  default     = "1.35"
+  default     = "1.36"
 
   validation {
     condition     = can(regex("^[0-9]+\\.[0-9]+(\\.[0-9]+)?$", var.aks_kubernetes_version))
-    error_message = "aks_kubernetes_version must be a Kubernetes version like 1.35 or 1.35.6."
+    error_message = "aks_kubernetes_version must be a Kubernetes version like 1.36 or 1.36.5."
   }
+}
+
+variable "aks_node_pools_follow_cluster_version" {
+  description = "When true (the default), both AKS node pools (system and n8nuser) set `orchestrator_version` to aks_kubernetes_version, so a version change upgrades the control plane first and then each pool in place, in the same apply. AKS surge-upgrades a pool: it adds aks_node_upgrade_max_surge extra nodes per pool at a time (an integer is used as is; a percentage is rounded up against the pool's node count, so the default 10% is one node for pools of 1 to 10 nodes), then cordons, drains, and replaces each node, so n8n pods restart; with n8n_main_hpa_min_replicas = 1 the editor is briefly unavailable, and a single worker replica pauses queue processing while it moves. A minor alias (1.36) resolves to the latest GA patch at upgrade time; a later patch release does not upgrade the nodes or change the plan. A cluster whose pools already run the cluster's version plans no change when the version does not change; a cluster whose control plane was upgraded earlier with the pools left behind (as every earlier version of this module did) plans the pool upgrades on the first apply with this setting on, even though aks_kubernetes_version did not change, and that upgrade drains every node. Set false to manage only the control plane from Terraform and upgrade the pools out of band with `az aks nodepool upgrade` (see docs/troubleshooting.md); switching from true to false plans no change. Has no effect when create_aks = false."
+  type        = bool
+  default     = true
+  nullable    = false
+
+  # no validation: a plain bool needs no additional constraint.
 }
 
 variable "aks_sku_tier" {
@@ -647,7 +656,7 @@ variable "postgres_managed_ssl_mode" {
 }
 
 variable "postgres_ssl_ca_pem" {
-  description = "PEM-encoded CA certificate bundle to trust for the PostgreSQL connection, covering both the managed and external database paths. When set and the effective `ssl_mode` (`postgres_managed_ssl_mode` or `postgres_external_ssl_mode`) is `verify-ca` or `verify-full`, the module passes it (whitespace-trimmed) to the n8n Helm chart's `database.ssl.ca` value, which the chart renders into its ConfigMap as `DB_POSTGRESDB_SSL_CA` for main, worker, and webhook-processor pods. Because the CA is part of the Helm release, a failed upgrade's rollback restores the previous CA, and changing the CA rolls the pods. Needed for `verify-ca`/`verify-full` unless the pod image's default trust store already trusts the server's issuing CA (for Azure Database for PostgreSQL Flexible Server, Microsoft recommends trusting both current roots: DigiCert Global Root G2 and Microsoft RSA Root CA 2017). In every other mode (`disable`, `allow`, `prefer`, `require`) the module ignores it and a plan-time warning fires. See `docs/postgresql-tls.md`."
+  description = "PEM-encoded CA certificate bundle to trust for the PostgreSQL connection, covering both the managed and external database paths. When set and the effective `ssl_mode` (`postgres_managed_ssl_mode` or `postgres_external_ssl_mode`) is `verify-ca` or `verify-full`, the module passes it (whitespace-trimmed) to the n8n Helm chart's `database.ssl.ca` value, which the chart renders into its ConfigMap as `DB_POSTGRESDB_SSL_CA` for main, worker, and webhook-processor pods. Because the CA is part of the Helm release, a failed upgrade's rollback restores the previous CA, and changing the CA rolls the pods. Needed for `verify-ca`/`verify-full` unless the pod image's default trust store already trusts the server's issuing CA (for Azure Database for PostgreSQL Flexible Server, Microsoft recommends trusting both current roots: DigiCert Global Root G2 and Microsoft RSA Root CA 2017). In every other mode (`disable`, `allow`, `prefer`, `require`) the module ignores it and a plan-time warning fires. The trimmed value must be at most 131050 bytes in UTF-8 (CRLF line endings count as two bytes per line break). In `verify-ca`/`verify-full` the chart passes it to every n8n container as one environment variable, `DB_POSTGRESDB_SSL_CA`, and Linux refuses to start a process whose single environment string exceeds 131072 bytes (including the name and terminating NUL), failing every pod with `argument list too long`. The limit is checked at plan time in every `ssl_mode`, including the modes that never deliver the CA, so a bundle that cannot work fails before you switch to a verifying mode. Trim a concatenated bundle to the roots you need. See `docs/postgresql-tls.md`."
   type        = string
   default     = null
   nullable    = true
@@ -655,6 +664,24 @@ variable "postgres_ssl_ca_pem" {
   validation {
     condition     = var.postgres_ssl_ca_pem == null ? true : length(trimspace(var.postgres_ssl_ca_pem)) > 0
     error_message = "postgres_ssl_ca_pem must be null or a non-empty PEM-encoded CA bundle."
+  }
+
+  # Linux caps one environment string ("NAME=value" plus its NUL) at 32 pages
+  # (MAX_ARG_STRLEN), 131072 bytes with 4 KiB pages; larger pages only raise
+  # it. 131072 minus "DB_POSTGRESDB_SSL_CA=" (21) minus the NUL leaves 131050.
+  # length() counts grapheme clusters, not bytes: a multibyte character counts
+  # once, and so does a CRLF pair. base64encode() encodes the string's UTF-8
+  # bytes, so its length / 4 * 3, less the "=" padding, is the exact byte
+  # count. Measured on the trimmed value, which is what reaches the chart
+  # (local.postgres_ssl_ca_values). Not gated on ssl_mode, matching
+  # terraform-aws-n8n: a bundle this large can never work, so it fails now
+  # rather than in the apply that switches to verify-ca or verify-full.
+  validation {
+    condition = var.postgres_ssl_ca_pem == null ? true : (
+      length(base64encode(trimspace(var.postgres_ssl_ca_pem))) / 4 * 3 -
+      length(regex("=*$", base64encode(trimspace(var.postgres_ssl_ca_pem)))) <= 131050
+    )
+    error_message = "postgres_ssl_ca_pem is ${var.postgres_ssl_ca_pem == null ? 0 : length(base64encode(trimspace(var.postgres_ssl_ca_pem))) / 4 * 3 - length(regex("=*$", base64encode(trimspace(var.postgres_ssl_ca_pem))))} bytes in UTF-8 after trimming (CRLF line endings count two bytes each); the limit is 131050, checked in every ssl_mode. In verify-ca and verify-full the chart passes it to every n8n container as the single environment variable DB_POSTGRESDB_SSL_CA, and Linux refuses to start a process whose environment string exceeds 131072 bytes (argument list too long). In disable, allow, prefer, and require the module does not deliver the CA, but the limit still applies so the bundle cannot fail every pod later, when you switch to a verifying mode. Use a smaller bundle containing only the CA certificates your server chain needs, or remove it if you do not verify the server certificate."
   }
 }
 
@@ -917,7 +944,7 @@ variable "azure_blob_container_stores_execution_data" {
 }
 
 variable "storage_account_replication_type" {
-  description = "Replication type for the module-managed StorageV2 account used by Azure Blob: LRS, ZRS, GRS, RAGRS, GZRS, or RAGZRS. The default LRS minimizes cost; production deployments that need zone or regional durability should select a replication type available in their Azure region. Changing between a non-zonal type (LRS, GRS, RAGRS) and a zone-redundant type (ZRS, GZRS, RAGZRS) makes Terraform replace the storage account, losing the data in it; changes within one group update in place. See docs/build-time-decisions.md."
+  description = "Replication type for the module-managed StorageV2 account used by Azure Blob: LRS, ZRS, GRS, RAGRS, GZRS, or RAGZRS. The default LRS minimizes cost; production deployments that need zone or regional durability should select a replication type available in their Azure region. Changes within one group (LRS, GRS, RAGRS or ZRS, GZRS, RAGZRS) update in place, and so do the paired moves LRS/ZRS, GRS/GZRS and RAGRS/RAGZRS, which azurerm 5.x submits as an Azure storage account migration that can take a long time. Any other move between the non-zonal and zone-redundant groups, for example LRS to GZRS, makes Terraform replace the storage account, losing the data in it. See docs/build-time-decisions.md."
   type        = string
   default     = "LRS"
 
@@ -939,7 +966,7 @@ variable "blob_delete_retention_days" {
 }
 
 variable "appgw_subnet_id" {
-  description = "Resource ID of the subnet the Application Gateway attaches to. Must be dedicated to Application Gateway (no other workloads), with a /24 or larger CIDR per Azure App Gateway sizing guidance. No subnet delegation required. Format: /subscriptions/<sub>/.../subnets/<name>."
+  description = "Resource ID of the subnet the Application Gateway attaches to. Must be dedicated to Application Gateway (no other workloads), with a /24 or larger CIDR per Azure App Gateway sizing guidance. No subnet delegation is required unless the subscription has the Microsoft.Network/EnableApplicationGatewayNetworkIsolation feature registered (it is required for private-only gateways; the capability is generally available, although the portal lists its registration under Preview features); then Azure rejects every v2 gateway outside a subnet delegated to Microsoft.Network/applicationGateways with ApplicationGatewayNetworkIsolationRequiresSubnetDelegation, so delegate the subnet first (see docs/troubleshooting.md). A private-only gateway (appgw_frontend_mode = internal) has no public IP, so it needs private access to the Key Vault holding the TLS certificate named by app_gateway_tls_cert_secret_id: either the Microsoft.KeyVault service endpoint on this subnet, or a private endpoint for the vault with the privatelink.vaultcore.azure.net private DNS zone linked to this subnet's VNet (a private endpoint without that link fails the same way). Without either, Azure fails the gateway create with a bare InternalServerError. Format: /subscriptions/<sub>/.../subnets/<name>."
   type        = string
 
   validation {
@@ -962,7 +989,7 @@ variable "create_ingress" {
 }
 
 variable "appgw_frontend_mode" {
-  description = "Frontend exposure for the module-managed Application Gateway: public creates a static Standard public IP, while internal creates only a dynamically allocated private frontend in appgw_subnet_id. Ignored when create_ingress is false."
+  description = "Frontend exposure for the module-managed Application Gateway: public creates a static Standard public IP, while internal creates only a private frontend with the static address appgw_private_ip_address in appgw_subnet_id. Application Gateway v2 rejects a dynamic private frontend, and a private-only gateway needs the Microsoft.Network/EnableApplicationGatewayNetworkIsolation feature registered on the subscription, a subnet delegated to Microsoft.Network/applicationGateways, and private access to the Key Vault holding the TLS certificate, through either a Microsoft.KeyVault service endpoint on that subnet or a private endpoint for the vault whose privatelink.vaultcore.azure.net zone is linked to the VNet (see appgw_subnet_id and docs/troubleshooting.md). Ignored when create_ingress is false."
   type        = string
   default     = "public"
   nullable    = false
@@ -970,6 +997,22 @@ variable "appgw_frontend_mode" {
   validation {
     condition     = contains(["public", "internal"], var.appgw_frontend_mode)
     error_message = "appgw_frontend_mode must be either public or internal."
+  }
+}
+
+variable "appgw_private_ip_address" {
+  description = "Static private IPv4 address of the Application Gateway frontend in appgw_subnet_id. Required when create_ingress is true and appgw_frontend_mode = internal, because Application Gateway v2 rejects a dynamically allocated private frontend. It must lie inside appgw_subnet_id, must not be in use, and must not be one of the five addresses Azure reserves in every subnet (the first four and the last), so in 10.0.8.0/24 the assignable range is 10.0.8.4 through 10.0.8.254 (for example 10.0.8.10). Ignored, with a plan-time warning, when appgw_frontend_mode = public or create_ingress is false."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = !var.create_ingress || var.appgw_frontend_mode != "internal" || var.appgw_private_ip_address != null
+    error_message = "appgw_private_ip_address is required when create_ingress is true and appgw_frontend_mode = internal: Application Gateway v2 only accepts a static private frontend address."
+  }
+
+  validation {
+    condition     = var.appgw_private_ip_address == null ? true : can(regex("^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$", var.appgw_private_ip_address))
+    error_message = "appgw_private_ip_address must be a dotted-quad IPv4 address."
   }
 }
 
@@ -1101,7 +1144,7 @@ variable "appgw_allowed_inbound_cidrs" {
 }
 
 variable "ingress_annotations" {
-  description = "Additional annotations for the module-managed AGIC Ingress, merged over module defaults. Use this for AGIC features such as rewrite rule sets. Overrides of module-owned TLS, frontend, backend, draining, timeout, or affinity annotations emit a warning because the caller value wins. Ignored when create_ingress is false."
+  description = "Additional annotations for the module-managed AGIC Ingress, merged over module defaults. Overrides of module-owned TLS, frontend, backend, draining, timeout, affinity, or rewrite rule set annotations emit a warning because the caller value wins. AGIC attaches one rewrite rule set per Ingress, so a caller rewrite-rule-set or rewrite-rule-set-custom-resource replaces the module's X-Forwarded-For port rewrite. Ignored when create_ingress is false."
   type        = map(string)
   default     = {}
   nullable    = false
@@ -1277,20 +1320,20 @@ variable "private_endpoint_subnet_id" {
 # ── Controllers and base n8n release ─────────────────────────────────────
 
 variable "keda_chart_version" {
-  description = "KEDA Helm chart version from the official kedacore repository. Pinning the controller keeps the CRD shape used by the root kubectl_manifest deterministic."
+  description = "KEDA Helm chart version from the official kedacore repository, passed through to modules/controllers. Pinning the controller keeps the CRD shape used by the root kubectl_manifest deterministic. KEDA tests the 2.21.0 default on Kubernetes 1.34 through 1.36 (https://keda.sh/docs/2.21/operate/cluster/#kubernetes-compatibility), which covers the aks_kubernetes_version default of 1.36 but not the next minor, 1.37. On any cluster outside that window, pin a release whose tested window covers it (2.20.2 on 1.33, 2.19.0 on 1.32, 2.18.3 on 1.31) as a temporary hold. None of those releases carries the fix for KEDA's critical CVE-2026-77524 (GHSA-637c-6jxx-4rwm, privilege escalation from namespace admin to cluster admin through TriggerAuthentication, https://github.com/advisories/GHSA-637c-6jxx-4rwm), which affects every release before 2.21.0; the 2.21.0 default is the first patched release. Compare it with the Kubernetes version of the cluster KEDA runs on: aks_kubernetes_version when create_aks = true, or the caller-managed cluster's own version when create_aks = false. KEDA is cluster-wide, so changing this upgrades the controller for every ScaledObject and ScaledJob in the cluster. Ignored when install_keda = false: the module installs no KEDA then, and the owner of that installation chooses its version."
   type        = string
-  default     = "2.15.0"
+  default     = "2.21.0"
 
   validation {
     condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(-.+)?$", var.keda_chart_version))
-    error_message = "keda_chart_version must be a semantic version such as 2.15.0 or 2.15.0-rc1."
+    error_message = "keda_chart_version must be a semantic version such as 2.21.0 or 2.21.0-rc1."
   }
 }
 
 variable "n8n_chart_version" {
-  description = "n8n Helm chart version, fetched from n8n_chart_repository (default oci://ghcr.io/n8n-io/n8n-helm-chart). The version-dependent behavior below describes the upstream charts; a mirror must serve this exact version. The default 1.14.0 matches the AWS sibling's pin. Functional changes since 1.11.0 that reach this module: the worker Deployment no longer renders spec.replicas once KEDA owns it (chart #201; this module always enables KEDA for workers, so the ScaledObject is the sole owner, and the first upgrade from an older chart resets the worker count to 1, terminating any surplus worker pods, until the HPA restores the floor), main pods lose the task-runner sidecar in queue mode because n8n offloads manual executions to workers (chart #179), and keda.worker.pause / pausedReplicaCount are usable (added in chart 1.12.0 by #177, reliable only from 1.13.0; see n8n_worker_keda_pause). Inert here: the chart's image.tag default moving from a floating stable tag to its appVersion (this module always sets n8n_image_tag), the webhook-processor KEDA pause (this module scales webhook processors with its own HPA in scaling.tf, not the chart's ScaledObject), and 1.14.0's WEBHOOK_URL to N8N_WEBHOOK_URL rename (chart #184), S3-only N8N_AVAILABLE_BINARY_DATA_MODES removal (chart #185), and aggregated values-validation errors (chart #209): this module sets neither webhook.url nor ingress nor s3 and renders its own N8N_WEBHOOK_URL."
+  description = "n8n Helm chart version, fetched from n8n_chart_repository (default oci://ghcr.io/n8n-io/n8n-helm-chart). The version-dependent behavior below describes the upstream charts; a mirror must serve this exact version. The default 1.16.0 matches the pin of terraform-aws-n8n #201. Functional changes since 1.11.0 that reach this module: the worker Deployment no longer renders spec.replicas once KEDA owns it (chart #201; this module always enables KEDA for workers, so the ScaledObject is the sole owner, and the first upgrade from an older chart resets the worker count to 1, terminating any surplus worker pods, until the HPA restores the floor), main pods lose the task-runner sidecar in queue mode because n8n offloads manual executions to workers (chart #179), and keda.worker.pause / pausedReplicaCount are usable (added in chart 1.12.0 by #177, reliable only from 1.13.0; see n8n_worker_keda_pause). With n8n_image_tag null (the default) the chart's appVersion is the running n8n version (2.43.5 for 1.16.0), so a chart bump is also an n8n upgrade across its database migrations. Inert here: the webhook-processor KEDA pause (this module scales webhook processors with its own HPA in scaling.tf, not the chart's ScaledObject), and 1.14.0's WEBHOOK_URL to N8N_WEBHOOK_URL rename (chart #184), S3-only N8N_AVAILABLE_BINARY_DATA_MODES removal (chart #185), and aggregated values-validation errors (chart #209): this module sets neither webhook.url nor ingress nor s3 and renders its own N8N_WEBHOOK_URL. 1.15.0 renders database.ssl.enabled as DB_POSTGRESDB_SSL_ENABLED, the name n8n reads, instead of DB_POSTGRESDB_SSL (chart #175); on the upstream repository at a numbered 1.15.0 or newer the module stops setting DB_POSTGRESDB_SSL_ENABLED itself so no container carries it twice, and keeps setting it for older charts, prereleases, and mirrors while PostgreSQL TLS is on (effective ssl_mode other than disable; with disable neither the chart nor the module sets it). 1.15.0's new extraObjects and database.ssl.existingSecret values (chart #219, #222) are not exposed. 1.16.0 stops rendering the main PodDisruptionBudget while main runs one replica (chart #228), so single-main (n8n_main_hpa_min_replicas = 1) loses its minAvailable 0 budget, which permitted every eviction anyway, and adds a liveness probe on the worker task-runner sidecar against the launcher's /healthz on port 5680 (chart #223). Its new render-time guards (more than one main requires multiMain.enabled and license.enabled, chart #229) always pass here, because the module derives multiMain.enabled from n8n_main_hpa_min_replicas, clamps the single-main HPA to 1, and always enables the license. 1.16.0's editor.url, hostAliases, image digests, per-role securityContext, N8N_ENCRYPTION_KEY_FILE, persistence annotations, and taskRunners.probes values (chart #243, #167, #240, #236, #183, #223) are not exposed; the module keeps rendering its own N8N_EDITOR_BASE_URL."
   type        = string
-  default     = "1.14.0"
+  default     = "1.16.0"
 
   validation {
     condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(-.+)?$", var.n8n_chart_version))
@@ -1299,7 +1342,7 @@ variable "n8n_chart_version" {
 }
 
 variable "n8n_chart_repository" {
-  description = "Helm chart repository for the n8n chart. Defaults to the public upstream (oci://ghcr.io/n8n-io/n8n-helm-chart). Terraform's Helm provider fetches the chart from wherever `terraform apply` runs, not from inside the AKS cluster, so point this at a private mirror, e.g. an ACR OCI repository, when the machine running Terraform (not the cluster) has no egress to ghcr.io. This does not affect runtime container images pulled by the cluster's nodes; use n8n_image_repository (and n8n_task_runner_image_repository) to mirror those separately. The mirror must serve the exact chart version named by n8n_chart_version; this module does not verify that a mirrored repository actually carries it. Authenticate the Terraform runner to a private OCI mirror outside this module, through a registry block in the caller's helm provider configuration; never embed credentials in this URL, which is stored in plans and state and is rejected when it carries user:password@ userinfo. Basic-auth https:// chart repositories are not supported. Any value other than the exact default counts as a mirror whose chart this module cannot verify: check.graceful_shutdown_fits_grace_period and check.worker_keda_pause_requires_a_supported_chart (n8n.tf) are skipped, and the advisory capacity model keeps the task-runner sidecar allowance on main pods regardless of n8n_chart_version."
+  description = "Helm chart repository for the n8n chart. Defaults to the public upstream (oci://ghcr.io/n8n-io/n8n-helm-chart). Terraform's Helm provider fetches the chart from wherever `terraform apply` runs, not from inside the AKS cluster, so point this at a private mirror, e.g. an ACR OCI repository, when the machine running Terraform (not the cluster) has no egress to ghcr.io. This does not affect runtime container images pulled by the cluster's nodes; use n8n_image_repository (and n8n_task_runner_image_repository) to mirror those separately. The mirror must serve the exact chart version named by n8n_chart_version; this module does not verify that a mirrored repository actually carries it. Authenticate the Terraform runner to a private OCI mirror outside this module, through the registries attribute of the caller's helm provider configuration; never embed credentials in this URL, which is stored in plans and state and is rejected when it carries user:password@ userinfo. Basic-auth https:// chart repositories are not supported. Any value other than the exact default counts as a mirror whose chart this module cannot verify: check.graceful_shutdown_fits_grace_period and check.worker_keda_pause_requires_a_supported_chart (n8n.tf) are skipped, the advisory capacity model keeps the task-runner sidecar allowance on main pods regardless of n8n_chart_version, and while PostgreSQL TLS is on (effective ssl_mode other than disable) the module keeps its own DB_POSTGRESDB_SSL_ENABLED entry in config.extraEnv even at 1.15.0 or newer, so a mirrored chart that also renders the name gives each n8n container two entries with the same value (see docs/upgrading-n8n.md)."
   type        = string
   default     = "oci://ghcr.io/n8n-io/n8n-helm-chart"
   nullable    = false
@@ -1328,13 +1371,13 @@ variable "n8n_helm_timeout" {
 }
 
 variable "n8n_image_tag" {
-  description = "Pinned n8n application version used by the main, worker, webhook-processor, and task-runner images. Azure Blob binary and execution-data modes require n8n 2.29.0 or later. Environment-managed log streaming requires n8n 2.19.0 or later. n8n_worker_pools (early alpha) requires n8n 2.39.0 or later. The default 2.35.0 includes the Azure container-scoped credential startup probe fix."
+  description = "n8n application image tag for the main, worker, and webhook-processor pods and, unless n8n_task_runner_image_tag is set, the task-runner sidecar, such as 2.43.5 or 2.43.5-custom. Null (the default) sends no image.tag, so the chart's own default applies. Upstream charts from 1.12.0 use their appVersion (2.43.5 for chart 1.16.0), a fixed version that moves only when n8n_chart_version moves. Charts before 1.12.0 and the 1.11.0-based worker-pools preview use the floating stable tag. Bumping n8n_chart_version therefore upgrades an unpinned application across n8n's database migrations. Pin this in production to upgrade n8n deliberately (docs/upgrading-n8n.md). Floors: Azure Blob modes need 2.29.0, n8n_log_streaming_managed_by_env needs 2.19.0, and n8n_worker_pools (early alpha) needs 2.39.0. They are validated against an explicit tag, and every upstream numbered chart from 1.12.0 meets them. With a null tag on any other chart, check.n8n_image_version_is_known warns instead, and n8n_worker_pools fails the plan until the tag is pinned."
   type        = string
-  default     = "2.35.0"
+  default     = null
 
   validation {
-    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[a-zA-Z0-9._-]+)?$", var.n8n_image_tag))
-    error_message = "n8n_image_tag must start with a semantic application version such as 2.35.0 or 2.35.0-custom."
+    condition     = var.n8n_image_tag == null || can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[a-zA-Z0-9._-]+)?$", var.n8n_image_tag))
+    error_message = "n8n_image_tag must be null or start with a semantic application version such as 2.42.4 or 2.42.4-custom."
   }
 
   validation {
@@ -1368,8 +1411,13 @@ variable "n8n_image_tag" {
     # floors above rather than an advisory check: an older image accepts and
     # ignores N8N_WORKER_POOLS_ENABLED and N8N_WORKER_POOL_NAME, so pool
     # workers come up healthy while consuming the default queue and every
-    # pool queue stays empty. Not a no-op, but wrong capacity.
-    condition = !can(regex("^([0-9]+)\\.([0-9]+)\\.([0-9]+)", var.n8n_image_tag)) ? true : (
+    # pool queue stays empty. Not a no-op, but wrong capacity. A null tag
+    # passes only on a chart whose default image is verified current
+    # (local.n8n_chart_default_image_current, tag-independent so this
+    # validation does not form a cycle through its own variable).
+    condition = var.n8n_image_tag == null ? (
+      length(var.n8n_worker_pools) == 0 || local.n8n_chart_default_image_current
+      ) : !can(regex("^([0-9]+)\\.([0-9]+)\\.([0-9]+)", var.n8n_image_tag)) ? true : (
       length(var.n8n_worker_pools) > 0 ? (
         tonumber(regex("^([0-9]+)\\.([0-9]+)\\.([0-9]+)", var.n8n_image_tag)[0]) > 2 ? true : (
           tonumber(regex("^([0-9]+)\\.([0-9]+)\\.([0-9]+)", var.n8n_image_tag)[0]) == 2 ? (
@@ -1378,12 +1426,12 @@ variable "n8n_image_tag" {
         )
       ) : true
     )
-    error_message = "n8n_worker_pools requires n8n_image_tag 2.${local.n8n_worker_pools_min_n8n_minor}.0 or later, the first n8n release that reads N8N_WORKER_POOLS_ENABLED and N8N_WORKER_POOL_NAME. Older images accept both variables and ignore them: mains never route to a pool and pool workers consume the default queue, so the pods come up healthy while every pool queue stays empty. Pin n8n_image_tag to 2.${local.n8n_worker_pools_min_n8n_minor}.0 or later, or remove the pools."
+    error_message = "n8n_worker_pools requires n8n_image_tag 2.${local.n8n_worker_pools_min_n8n_minor}.0 or later, the first n8n release that reads N8N_WORKER_POOLS_ENABLED and N8N_WORKER_POOL_NAME. Older images accept both variables and ignore them: mains never route to a pool and pool workers consume the default queue, so the pods come up healthy while every pool queue stays empty. Pin n8n_image_tag to 2.${local.n8n_worker_pools_min_n8n_minor}.0 or later, or remove the pools. With n8n_image_tag null, the chart's default must be a verified upstream numbered chart at 1.12.0 or later; the worker-pools preview and mirrored charts default to a tag this module cannot check (the preview uses the floating stable tag), so pin n8n_image_tag."
   }
 }
 
 variable "n8n_image_repository" {
-  description = "Optional container image repository for every n8n application pod, without a tag or digest. Null uses the chart default docker.n8n.io/n8nio/n8n. Use n8n_image_tag for the application tag. Private registries can use existing dockerconfigjson Secrets named by n8n_image_pull_secrets; this module accepts Secret names only and never registry credentials."
+  description = "Optional container image repository for every n8n application pod, without a tag or digest. Null uses the chart default docker.n8n.io/n8nio/n8n. Use n8n_image_tag for the application tag; with a custom repository and a null tag, a plan-time warning fires because the chart appends its own default tag, which the repository may not carry. Private registries can use existing dockerconfigjson Secrets named by n8n_image_pull_secrets; this module accepts Secret names only and never registry credentials."
   type        = string
   default     = null
 
@@ -2256,6 +2304,24 @@ variable "n8n_prestop_sleep" {
   }
 }
 
+variable "n8n_webhook_pdb_enabled" {
+  description = "When true (the default), the module creates a PodDisruptionBudget with maxUnavailable = 1 for the webhook-processor Deployment, so a voluntary node drain (AKS node-image or Kubernetes upgrade, cluster-autoscaler scale-down, kubectl drain) evicts at most one webhook processor at a time. The n8n chart renders a budget for the main pods only (checked on 1.16.0), so without this every webhook processor can be stopped at once. maxUnavailable rather than minAvailable, so a single-replica Deployment can still be evicted: with n8n_webhook_hpa_min_replicas = 1 the budget permits evicting the only replica and protects nothing. With several replicas, a replica that is already unavailable (for example Pending) blocks further evictions until it recovers. Set to false to manage your own budget. Voluntary-disruption guard only: if a budget still blocks a node drain when the AKS drain timeout expires (30 minutes unless the node pool sets another), AKS fails a user-initiated upgrade with UpgradeFailed unless the upgrade is forced or the node pool's undrainable-node behavior is set to Cordon; a platform-initiated upgrade drains normally first and overrides the budget only when that drain times out or fails."
+  type        = bool
+  default     = true
+  nullable    = false
+
+  # no validation: a plain bool needs no extra check.
+}
+
+variable "n8n_worker_pdb_enabled" {
+  description = "When true (the default), the module creates a PodDisruptionBudget with maxUnavailable = 1 for the default worker Deployment, so a voluntary node drain evicts at most one worker at a time. The n8n chart renders a budget for the main pods only (checked on 1.16.0). maxUnavailable rather than minAvailable, because minAvailable = 1 on a one-replica Deployment blocks every voluntary eviction and stalls drains: at the default n8n_worker_keda_min_replicas = 1 the budget therefore protects nothing until KEDA scales to two or more workers; raising the floor to 2 makes it effective at the cost of one more pod. Evicted workers still depend on n8n_termination_grace_period for in-flight executions. n8n_worker_pools Deployments are not covered. Set to false to manage your own budget."
+  type        = bool
+  default     = true
+  nullable    = false
+
+  # no validation: a plain bool needs no extra check.
+}
+
 variable "n8n_task_runners_enabled" {
   description = "Enable task-runner sidecars for isolated JavaScript and Python code execution. The advisory capacity model adds the runner CPU request to every main and worker replica when enabled."
   type        = bool
@@ -2266,18 +2332,18 @@ variable "n8n_task_runners_enabled" {
 }
 
 variable "n8n_task_runner_image_tag" {
-  description = "Optional image tag for the n8nio/runners sidecar. Null inherits n8n_image_tag. Set this to the underlying n8n version when a custom application image uses a suffixed tag, such as n8n_image_tag = \"2.35.0-custom\" with n8n_task_runner_image_tag = \"2.35.0\", so the runner image exists and its protocol matches the application."
+  description = "Optional image tag for the n8nio/runners sidecar. Null inherits n8n_image_tag, or the chart's appVersion when that is also null. Set this to the underlying n8n version when a custom application image uses a suffixed tag, such as n8n_image_tag = \"2.42.4-custom\" with n8n_task_runner_image_tag = \"2.42.4\", so the runner image exists and its protocol matches the application."
   type        = string
   default     = null
 
   validation {
     condition     = var.n8n_task_runner_image_tag == null ? true : can(regex("^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$", var.n8n_task_runner_image_tag))
-    error_message = "n8n_task_runner_image_tag must be null or a valid Docker tag with no whitespace, such as 2.35.0."
+    error_message = "n8n_task_runner_image_tag must be null or a valid Docker tag with no whitespace, such as 2.42.4."
   }
 }
 
 variable "n8n_task_runner_image_repository" {
-  description = "Optional container image repository for the n8nio/runners task-runner sidecar, without a tag or digest. Null uses the chart default n8nio/runners. Set alongside n8n_image_repository when mirroring both images into the same private registry; the two are independent because the application and runner images can live in different repositories on the same mirror. Use n8n_task_runner_image_tag for the runner tag: when it is null the sidecar inherits n8n_image_tag, and a plan-time warning fires because the mirror may not carry that tag. Ignored, with a plan-time warning, when n8n_task_runners_enabled = false. Any private-registry pull access is granted the same way as n8n_image_repository, through n8n_image_pull_secrets on the module-managed ServiceAccount."
+  description = "Optional container image repository for the n8nio/runners task-runner sidecar, without a tag or digest. Null uses the chart default n8nio/runners. Set alongside n8n_image_repository when mirroring both images into the same private registry; the two are independent because the application and runner images can live in different repositories on the same mirror. Use n8n_task_runner_image_tag for the runner tag: when it is null the sidecar inherits n8n_image_tag (or the chart's appVersion when that is also null), and a plan-time warning fires because the mirror may not carry that tag. Ignored, with a plan-time warning, when n8n_task_runners_enabled = false. Any private-registry pull access is granted the same way as n8n_image_repository, through n8n_image_pull_secrets on the module-managed ServiceAccount."
   type        = string
   default     = null
 
@@ -2303,7 +2369,7 @@ variable "n8n_task_runner_image_repository" {
 }
 
 variable "n8n_task_runner_cpu_request" {
-  description = "CPU request for each task-runner sidecar, such as 200m or 0.2. Included in the advisory capacity model for every worker replica when task runners are enabled, and for every main replica unless the chart comes from the default n8n_chart_repository at a version verified to place runners on workers alone (1.12.0, 1.13.0, and 1.14.0, n8n-hosting #179): on those, queue-mode main pods carry no sidecar because n8n offloads manual executions to workers, so the main ceiling is not multiplied by this."
+  description = "CPU request for each task-runner sidecar, such as 200m or 0.2. Included in the advisory capacity model for every worker replica when task runners are enabled, and for every main replica unless the chart comes from the default n8n_chart_repository at a version verified to place runners on workers alone (1.12.0, 1.13.0, 1.14.0, and 1.15.0, n8n-hosting #179): on those, queue-mode main pods carry no sidecar because n8n offloads manual executions to workers, so the main ceiling is not multiplied by this."
   type        = string
   default     = "200m"
   nullable    = false
@@ -2779,7 +2845,7 @@ variable "n8n_worker_extra_env" {
 # per entry, alongside the chart's own unlabelled worker deployment.
 
 variable "n8n_worker_pools" {
-  description = "EARLY ALPHA, SUBJECT TO CHANGE WITHOUT NOTICE: tracks n8n's own worker pools feature and the chart support for it, both alpha upstream. Labelled worker pools to run beside the chart's own unlabelled worker deployment. Each entry becomes one queueMode.workerGroups entry in the Helm release, which renders one Deployment (identical to the chart's worker pods but carrying N8N_WORKER_POOL_NAME) and one KEDA ScaledObject watching that pool's own `jobs-<name>` queue, so a pool autoscales on its own backlog rather than the default queue's. Requires an n8n_chart_version whose chart supports queueMode.workerGroups: that feature (n8n-io/n8n-hosting#189) is merged to the chart's preview/worker-pools branch but not released to a numbered chart version, and an older chart accepts the key and renders nothing for it, so a precondition on the Helm release fails the plan for every numbered chart version (only a prerelease, taken at the caller's word, passes). Also requires n8n_image_tag 2.39.0 or later (validated on that variable). Each pool's KEDA ScaledObject authenticates to Redis through the same TriggerAuthentication the default worker's scaler uses. An official preview build can be published from that branch's Preview chart GitHub Action (n8n-io/n8n-hosting#191) to oci://ghcr.io/n8n-io/n8n-helm-chart, n8n_chart_repository's default, at a version such as 1.11.0-preview.workerpools.1, which is what to pin in n8n_chart_version; a caller who cannot dispatch that Action, or whose Terraform runner has no egress to ghcr.io, can point n8n_chart_repository at their own mirror instead (this redirects only the chart download for `terraform apply`, not the runtime images the cluster's nodes pull; see n8n_image_repository for those). See examples/worker-pools/README.md for the exact command and a private-mirror fallback. A pool's extra_env is rejected at plan time for the same module-managed and deprecated names as n8n_worker_extra_env, and for N8N_WORKER_POOL_NAME, which the pool's name owns."
+  description = "EARLY ALPHA, SUBJECT TO CHANGE WITHOUT NOTICE: tracks n8n's own worker pools feature and the chart support for it, both alpha upstream. Labelled worker pools to run beside the chart's own unlabelled worker deployment. Each entry becomes one queueMode.workerGroups entry in the Helm release, which renders one Deployment (identical to the chart's worker pods but carrying N8N_WORKER_POOL_NAME) and one KEDA ScaledObject watching that pool's own `jobs-<name>` queue, so a pool autoscales on its own backlog rather than the default queue's. Requires an n8n_chart_version whose chart supports queueMode.workerGroups: that feature (n8n-io/n8n-hosting#189) is merged to the chart's preview/worker-pools branch but not released to a numbered chart version, and an older chart accepts the key and renders nothing for it, so a precondition on the Helm release fails the plan for every numbered chart version (only a prerelease, taken at the caller's word, passes). Also requires n8n_image_tag 2.39.0 or later (validated on that variable; set it explicitly unless the chart is an upstream numbered release at 1.12.0 or later). Each pool's KEDA ScaledObject authenticates to Redis through the same TriggerAuthentication the default worker's scaler uses. An official preview build can be published from that branch's Preview chart GitHub Action (n8n-io/n8n-hosting#191) to oci://ghcr.io/n8n-io/n8n-helm-chart, n8n_chart_repository's default, at a version such as 1.11.0-preview.workerpools.1, which is what to pin in n8n_chart_version; a caller who cannot dispatch that Action, or whose Terraform runner has no egress to ghcr.io, can point n8n_chart_repository at their own mirror instead (this redirects only the chart download for `terraform apply`, not the runtime images the cluster's nodes pull; see n8n_image_repository for those). See examples/worker-pools/README.md for the exact command and a private-mirror fallback. A pool's extra_env is rejected at plan time for the same module-managed and deprecated names as n8n_worker_extra_env, and for N8N_WORKER_POOL_NAME, which the pool's name owns."
   type = list(object({
     name         = string
     min_replicas = optional(number, 1)
@@ -3039,6 +3105,67 @@ variable "n8n_credentials_overwrite_secret_ref" {
   }
 }
 
+variable "n8n_extra_ca_pem" {
+  description = <<-EOT
+    PEM-encoded CA certificate(s) every n8n role should trust for outbound
+    TLS, in addition to Node's built-in roots. Use it when egress passes
+    through a TLS-intercepting proxy or reaches endpoints signed by a private
+    CA. The module stores the PEM (public certificates only, never private
+    keys) in a module-managed Secret, mounts it read-only at
+    /etc/n8n-certs/ca-bundle.crt on main, worker, and webhook-processor pods,
+    and points NODE_EXTRA_CA_CERTS at it. Combine with n8n_extra_env
+    HTTP_PROXY/HTTPS_PROXY/NO_PROXY to route traffic through the proxy; the
+    module does not manage those. A change rewrites the Secret and rolls every
+    n8n pod (worker pools included) through a checksum/extra-ca pod
+    annotation, because Node reads the file only at start. The task-runner
+    sidecars are not covered; see docs/tls-proxy.md. Null (default) leaves
+    NODE_EXTRA_CA_CERTS unset. While this is set, NODE_EXTRA_CA_CERTS is
+    rejected in n8n_extra_env, n8n_worker_extra_env, and every
+    n8n_worker_pools entry's extra_env, and the volume name "ca-bundle" and
+    mount path "/etc/n8n-certs/ca-bundle.crt" are reserved. It also needs a
+    module-managed namespace or an existing one the Kubernetes provider can
+    write a Secret into. Inbound proxies in front of the ingress are covered
+    by n8n_proxy_hops, not by this input.
+  EOT
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.n8n_extra_ca_pem == null ? true : can(regex("-----BEGIN CERTIFICATE-----[[:space:]]*[A-Za-z0-9+/=]+[A-Za-z0-9+/=[:space:]]*-----END CERTIFICATE-----", var.n8n_extra_ca_pem))
+    error_message = "n8n_extra_ca_pem must contain at least one PEM-encoded certificate (-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----)."
+  }
+
+  validation {
+    condition     = var.n8n_extra_ca_pem == null ? true : !can(regex("PRIVATE KEY-----", var.n8n_extra_ca_pem))
+    error_message = "n8n_extra_ca_pem must contain certificates only; remove any private key block."
+  }
+
+  validation {
+    condition     = var.n8n_extra_ca_pem == null ? true : !anytrue([for e in var.n8n_extra_env : e.name == "NODE_EXTRA_CA_CERTS"])
+    error_message = "n8n_extra_ca_pem sets NODE_EXTRA_CA_CERTS itself while set; remove the conflicting n8n_extra_env entry."
+  }
+
+  validation {
+    condition     = var.n8n_extra_ca_pem == null ? true : !anytrue([for e in var.n8n_worker_extra_env : e.name == "NODE_EXTRA_CA_CERTS"])
+    error_message = "n8n_extra_ca_pem sets NODE_EXTRA_CA_CERTS itself while set; remove the conflicting n8n_worker_extra_env entry."
+  }
+
+  validation {
+    condition     = var.n8n_extra_ca_pem == null ? true : !anytrue(flatten([for p in var.n8n_worker_pools : [for e in p.extra_env : e.name == "NODE_EXTRA_CA_CERTS"]]))
+    error_message = "n8n_extra_ca_pem sets NODE_EXTRA_CA_CERTS itself while set; remove the conflicting extra_env entry from n8n_worker_pools."
+  }
+
+  validation {
+    condition     = var.n8n_extra_ca_pem == null ? true : !contains([for v in var.n8n_extra_volumes : v.name], "ca-bundle")
+    error_message = "n8n_extra_ca_pem reserves the \"ca-bundle\" volume name while set; remove or rename the conflicting n8n_extra_volumes entry."
+  }
+
+  validation {
+    condition     = var.n8n_extra_ca_pem == null ? true : !contains([for m in var.n8n_extra_volume_mounts : m.mount_path], "/etc/n8n-certs/ca-bundle.crt")
+    error_message = "n8n_extra_ca_pem reserves the mount path \"/etc/n8n-certs/ca-bundle.crt\" while set; move or remove the conflicting n8n_extra_volume_mounts entry."
+  }
+}
+
 # ── n8n domain, certificate, and license ─────────────────────────────────
 # The remaining inputs the single-module-deployment spec's "Deploy from the
 # root" scenario calls out: domain, certificate, and license. Application
@@ -3281,14 +3408,16 @@ variable "aks_kms_cluster_identity_enabled" {
 }
 
 variable "n8n_license_key" {
-  description = "n8n Enterprise license activation key. Get one at https://n8n.io/pricing. Leave null when n8n_license_key_secret_ref selects a caller-managed Kubernetes Secret instead — exactly one of the two must be set. Marked sensitive — keep out of plan output and Git history; supply via environment variable (TF_VAR_n8n_license_key) or a secret-managed terraform.tfvars. The placeholder sentinel `REPLACE_ME_WITH_YOUR_N8N_LICENSE_KEY` is rejected by the validation block below."
+  description = "n8n Enterprise license activation key. Get one at https://n8n.io/pricing. Leave null when n8n_license_key_secret_ref selects a caller-managed Kubernetes Secret holding the key instead, or when n8n_license_cert_secret_ref selects a caller-managed Secret holding an offline N8N_LICENSE_CERT certificate for air-gapped or egress-restricted clusters that cannot reach n8n's license server — exactly one of the three must be set. Marked sensitive — keep out of plan output and Git history; supply via environment variable (TF_VAR_n8n_license_key) or a secret-managed terraform.tfvars. The placeholder sentinel `REPLACE_ME_WITH_YOUR_N8N_LICENSE_KEY` is rejected by the validation block below."
   type        = string
   default     = null
   sensitive   = true
 
   validation {
-    condition     = (var.n8n_license_key != null) != (var.n8n_license_key_secret_ref != null)
-    error_message = "Set exactly one of n8n_license_key or n8n_license_key_secret_ref."
+    condition = length([
+      for v in [var.n8n_license_key, var.n8n_license_key_secret_ref, var.n8n_license_cert_secret_ref] : v if v != null
+    ]) == 1
+    error_message = "Set exactly one of n8n_license_key, n8n_license_key_secret_ref, or n8n_license_cert_secret_ref."
   }
 
   validation {
@@ -3561,7 +3690,7 @@ variable "n8n_webhook_hpa_enabled" {
 }
 
 variable "n8n_license_key_secret_ref" {
-  description = "Existing Kubernetes Secret name and key holding the n8n Enterprise license key, for callers who manage this credential outside Terraform. Mutually exclusive with n8n_license_key — exactly one must be set. The module does not read the Secret's value; Terraform renders only the name and key into the n8n chart."
+  description = "Existing Kubernetes Secret name and key holding the n8n Enterprise license key, for callers who manage this credential outside Terraform. Mutually exclusive with n8n_license_key and n8n_license_cert_secret_ref — exactly one of the three must be set. The module does not read the Secret's value; Terraform renders only the name and key into the n8n chart."
   type = object({
     name = string
     key  = string
@@ -3571,6 +3700,35 @@ variable "n8n_license_key_secret_ref" {
   validation {
     condition     = var.n8n_license_key_secret_ref == null ? true : (trimspace(var.n8n_license_key_secret_ref.name) != "" && trimspace(var.n8n_license_key_secret_ref.key) != "")
     error_message = "n8n_license_key_secret_ref.name and .key must be non-empty when set."
+  }
+}
+
+variable "n8n_license_cert_secret_ref" {
+  description = "Existing Kubernetes Secret name and key holding a base64-encoded n8n Enterprise offline license certificate (N8N_LICENSE_CERT), for air-gapped or egress-restricted clusters that cannot reach n8n's license server to activate var.n8n_license_key. Mutually exclusive with n8n_license_key and n8n_license_key_secret_ref — exactly one of the three must be set. The module does not read the Secret's value; Terraform renders only the name and key into the shared env.shared map as a {secretKeyRef} value (n8n.tf, local.n8n_license_cert_env), not into the chart's license.existingSecret block, which only ever maps to N8N_LICENSE_ACTIVATION_KEY. license.enabled still renders true on this path because the chart also gates N8N_MULTI_MAIN_SETUP_ENABLED on license.enabled, independent of which credential backs it."
+  type = object({
+    name = string
+    key  = string
+  })
+  default = null
+
+  validation {
+    condition = (
+      var.n8n_license_cert_secret_ref == null ? true :
+      can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.n8n_license_cert_secret_ref.name))
+      && length(var.n8n_license_cert_secret_ref.name) <= 253
+    )
+    error_message = "n8n_license_cert_secret_ref.name must be a DNS-1123 subdomain of 253 characters or fewer, which is what Kubernetes requires of a Secret name: lowercase alphanumerics, hyphens and dots, starting and ending with an alphanumeric, with no empty label (e.g. \"n8n-license-cert\")."
+  }
+
+  validation {
+    condition = (
+      var.n8n_license_cert_secret_ref == null ? true :
+      can(regex("^[-._a-zA-Z0-9]+$", var.n8n_license_cert_secret_ref.key))
+      && length(var.n8n_license_cert_secret_ref.key) <= 253
+      && var.n8n_license_cert_secret_ref.key != "."
+      && !startswith(var.n8n_license_cert_secret_ref.key, "..")
+    )
+    error_message = "n8n_license_cert_secret_ref.key must be a valid Secret key of 253 characters or fewer: alphanumerics, '-', '_' and '.' only, not '.' and not starting with '..' (e.g. \"cert\")."
   }
 }
 

@@ -71,6 +71,16 @@ its own ConfigMap as `DB_POSTGRESDB_SSL_CA`, which every main, worker, and
 webhook-processor pod reads, and n8n passes that value to the TLS connection
 as PEM content. This works for both the managed and external paths.
 
+The trimmed bundle can be at most 131050 bytes in UTF-8. Because the value
+reaches each container as one environment variable, Linux refuses to start
+the process above that size and every pod fails with `argument list too
+long`. CRLF line endings count two bytes per line break, and non-ASCII
+explanatory text outside the `BEGIN`/`END` lines counts its full UTF-8
+length. The module checks this at plan time in every `ssl_mode`, including
+the modes that never deliver the CA, so a bundle that cannot work fails
+before you switch to a verifying mode. If a bundle is too large, keep only
+the roots your server chain needs.
+
 Because the CA is part of the Helm release:
 
 - Changing the CA rolls the pods through the chart's own `checksum/config`
@@ -150,22 +160,22 @@ certificate signed by a CA your bundle does not include. `require` mode
 (the default) is unaffected by CA rotation since it never validates the
 certificate chain.
 
-## Upgrading an existing deployment
+## Upgrading to chart 2.0
 
-The `DB_POSTGRESDB_SSL_ENABLED` workaround adds an environment entry to every
-deployment whose mode is not `disable`, so the first apply after upgrading
-shows a Helm values diff and rolls the pods even if you change no input.
-
-- **Default `require` (managed or external):** connection behavior does not
-  change. The connection was already encrypted and stays unverified.
-- **External `verify-ca` / `verify-full`:** the connection goes from
-  plaintext to TLS with certificate verification. If the server does not
-  accept TLS, uses a private CA that the pod image does not trust, or
-  presents a certificate whose name does not match `postgres_external_host`,
-  the pods fail every database connection after the rollout, and Helm's
-  atomic rollback fails the apply. Before upgrading, confirm the server
-  accepts TLS and supply its CA with `postgres_ssl_ca_pem` if needed. Test in
-  a non-production environment first.
+Charts before 1.15.0 rendered `database.ssl.enabled` into the wrong
+ConfigMap key (`DB_POSTGRESDB_SSL` instead of `DB_POSTGRESDB_SSL_ENABLED`),
+so this module rendered `DB_POSTGRESDB_SSL_ENABLED=true` itself through
+`config.extraEnv` whenever the effective `ssl_mode` was not `disable`. The
+previous module release already fixed the connection for every mode by
+gating that workaround on the pinned chart version: charts from 1.15.0 set
+the variable correctly on their own. Chart 2.0 does too, so this module's
+workaround entry is removed outright (see
+[`DB_POSTGRESDB_SSL_ENABLED`](#db_postgresdb_ssl_enabled-chart-20-and-later)
+above). **No mode's connection behavior changes on this upgrade** — this
+only removes a now-redundant environment entry. The removal is folded into
+the larger `env.shared`/`env.worker`/`env.webhookProcessor` migration this
+release performs, which rolls every n8n pod once regardless; see
+[`docs/upgrading-n8n.md`](./upgrading-n8n.md).
 
 Changing `postgres_managed_ssl_mode`, `postgres_external_ssl_mode`, or
 `postgres_ssl_ca_pem` only changes what n8n's application containers send as

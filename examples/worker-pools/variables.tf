@@ -136,6 +136,17 @@ variable "blob_delete_retention_days" {
   }
 }
 
+variable "partner_id" {
+  description = "Azure Customer Usage Attribution (CUA) tracking ID for the azurerm provider's partner_id, which Microsoft documents as the Terraform route. Defaults to n8n's Microsoft-issued tracking GUID; set to null to opt out, which sends no partner_id and falls back to the ARM_PARTNER_ID environment variable. Accepts `<guid>`, `pid-<guid>`, or `pid-<guid>-partnercenter`."
+  type        = string
+  default     = "f1198e81-0323-4ce9-9753-ed1a8c596b19"
+
+  validation {
+    condition     = var.partner_id == null ? true : can(regex("(?i)^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|pid-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(-partnercenter)?)$", var.partner_id))
+    error_message = "partner_id must be null, a GUID, `pid-<guid>`, or `pid-<guid>-partnercenter`."
+  }
+}
+
 # no validation: Azure validates tag limits at apply time.
 variable "common_tags" {
   description = "Additional Azure tags applied to example and module resources."
@@ -223,7 +234,7 @@ variable "n8n_worker_pools_chart_verified" {
 }
 
 variable "n8n_image_tag" {
-  description = "Pinned n8n application version, passed to the module's n8n_image_tag. Defaults to 2.39.0, the first n8n release that reads N8N_WORKER_POOLS_ENABLED and N8N_WORKER_POOL_NAME; an older image accepts both and silently ignores them once local.worker_pools is wired in, so the pods come up healthy with the feature doing nothing. The root module's own default (2.35.0) predates that floor, which is why this example pins its own default rather than leaving the module default in place."
+  description = "Pinned n8n application version, passed to the module's n8n_image_tag. Defaults to 2.39.0, the first n8n release that reads N8N_WORKER_POOLS_ENABLED and N8N_WORKER_POOL_NAME; an older image accepts both and silently ignores them once local.worker_pools is wired in, so the pods come up healthy with the feature doing nothing. The root module's default (null) resolves to the floating stable tag on the preview chart, which the plan cannot verify against that floor, which is why this example pins its own default rather than leaving the module default in place."
   type        = string
   default     = "2.39.0"
   nullable    = false
@@ -233,4 +244,21 @@ variable "n8n_image_tag" {
     condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[a-zA-Z0-9._-]+)?$", var.n8n_image_tag))
     error_message = "n8n_image_tag must start with a semantic application version such as 2.39.0 or 2.39.0-custom."
   }
+}
+
+# no validation: the root module validates n8n_extra_ca_pem (certificates only, reserved names).
+variable "n8n_extra_ca_pem" {
+  description = "PEM-encoded CA certificate(s) n8n should trust for outbound TLS (TLS-inspecting proxy or private CA). Certificates only. Passed to the module; see https://github.com/n8n-io/terraform-azurerm-n8n/blob/main/docs/tls-proxy.md. Changing it rolls the n8n pods."
+  type        = string
+  default     = null
+}
+
+# no validation: the root module rejects reserved and duplicate names.
+variable "n8n_extra_env" {
+  description = "Additional non-secret environment variables for the main, worker, and webhook-processor application containers (not the task-runner sidecars), for example HTTP_PROXY, HTTPS_PROXY, and NO_PROXY for an egress proxy. Passed to the module; see https://github.com/n8n-io/terraform-azurerm-n8n/blob/main/docs/tls-proxy.md."
+  type = list(object({
+    name  = string
+    value = string
+  }))
+  default = []
 }

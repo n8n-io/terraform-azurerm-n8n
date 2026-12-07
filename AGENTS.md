@@ -138,7 +138,14 @@ per-component maps; see "Chart 2.0 adoption" below). Keep feature
 variables omitted when their defaults match n8n, but always render
 `N8N_LICENSE_DETACH_FLOATING_ON_SHUTDOWN=false` because n8n's upstream `true`
 default can invalidate the shared floating certificate during a multi-main
-rollout.
+rollout. Offline license activation (`n8n_license_cert_secret_ref`,
+`N8N_LICENSE_CERT`) is mutually exclusive with `n8n_license_key` and
+`n8n_license_key_secret_ref` and renders through `env.shared` as a
+`{secretKeyRef}` value, not through the chart's `license.existingSecret` block — that
+block's `licenseEnv` helper only ever maps to `N8N_LICENSE_ACTIVATION_KEY`.
+`license.enabled` stays `true` on the cert path because the chart also gates
+`N8N_MULTI_MAIN_SETUP_ENABLED` on `license.enabled`, not on which credential
+backs it.
 
 **Custom workload configuration.** The chart does not render image pull
 Secrets, so root Terraform takes over the n8n ServiceAccount only when
@@ -148,8 +155,8 @@ moves the workload-identity federated subject with it. Inputs contain existing
 Secret names only, never registry credentials. Keep `local.n8n_managed_env_names` and
 `local.n8n_managed_env_prefixes` synchronized with every environment variable
 the module or chart owns before adding to `n8n_extra_env` /
-`n8n_worker_extra_env`. The one deliberate
-exception is `CREDENTIALS_OVERWRITE_DATA_FILE`: `n8n_credentials_overwrite_secret_ref`
+`n8n_worker_extra_env`. There are two deliberate exceptions. The first is
+`CREDENTIALS_OVERWRITE_DATA_FILE`: `n8n_credentials_overwrite_secret_ref`
 (ported from `terraform-aws-n8n` PR #119) appends a `credentials-overwrite`
 Secret volume, a read-only mount at `/etc/n8n/credentials-overwrite`, and that
 env var after the caller's `n8n_extra_volumes` / `n8n_extra_volume_mounts`
@@ -158,6 +165,17 @@ entries, but its conflict checks (`CREDENTIALS_OVERWRITE_DATA[_FILE]` in
 the new variable and fire only while it is non-null, so callers already
 delivering the file through the escape hatches keep working. The module never
 reads the Secret's payload, so Secret rotation needs a manual rollout restart.
+The second is `NODE_EXTRA_CA_CERTS`: `n8n_extra_ca_pem` (ported from
+`terraform-aws-n8n`) stores the PEM in the module-managed
+`n8n-ca-bundle-secret`, appends a `ca-bundle` volume and a read-only subPath
+mount at `/etc/n8n-certs/ca-bundle.crt`, and sets that env var. Its conflict
+checks (the env var in every extra-env input, the reserved volume name and
+mount path) are validations on the variable that fire only while it is
+non-null. Because the module holds this payload, a changed PEM rolls the pods
+through a `checksum/extra-ca` entry in `local.n8n_pod_annotations`, the one
+seam for forced-rollout pod annotations; merge any future annotation source
+into that local rather than setting `podAnnotations` a second time in the Helm
+values `merge()`.
 
 **Data and observability configuration.** Root `n8n.tf` renders binary mode,
 historical binary modes, execution-data mode, Azure connection, metrics,
@@ -210,7 +228,20 @@ Containers or the application routing add-on. Keep that doc's settings table
 and the caller-owned example Ingress annotations in step with
 `local.appgw_ingress_default_annotations`. `n8n_proxy_hops` guidance follows
 `terraform-aws-n8n`: count only proxies that add an `X-Forwarded-For` entry
-(a layer 4 Azure Load Balancer does not), and `0` is valid.
+(a layer 4 Azure Load Balancer does not), and `0` is valid. Application
+Gateway v2 appends the connecting client's address and source port
+(`IP:port`) to `X-Forwarded-For`, so
+`kubectl_manifest.appgw_rewrite_xff` (an AGIC `AzureApplicationGatewayRewrite`,
+created whenever `create_ingress = true`) sets the header to
+`{var_add_x_forwarded_for_proxy}`, and `local.appgw_ingress_default_annotations`
+references it through `rewrite-rule-set-custom-resource`. Use
+`{var_add_x_forwarded_for_proxy}`, not `{var_client_ip}`, which would drop
+upstream proxy entries and break `n8n_proxy_hops > 1`. AGIC attaches no
+rewrite rule set when an Ingress carries both `rewrite-rule-set` and
+`rewrite-rule-set-custom-resource`, so the module omits its annotation when
+a caller sets `rewrite-rule-set`, and both keys count as module controls for
+`check.ingress_annotations_override_module_controls`. The three caller-owned
+AGIC examples carry the same custom resource and annotation.
 
 **DNS and certificate integration.** Root `dns.tf` accepts at most one
 caller-owned public or private Azure DNS zone ID with a matching explicit,
@@ -300,16 +331,22 @@ expression spanning several heredoc lines and instead reports
 "Missing expression" once the input ends mid-expression. Any script
 building a `jsonencode({...})` fixture through `terraform console` must
 keep that whole expression on a single line. Separately, `terraform
-console` (and `terraform plan`) does not require live provider
-credentials merely because the configuration declares a data source:
-an unconfigured provider's data-source read (e.g. `data.azurerm_resource_group.n8n`
-in `iam.tf`) is deferred and reported as `(known after apply)` rather than
-erroring the whole plan, as long as the console expression being
-evaluated doesn't itself depend on that unresolved value. This is what
-lets a chart-check script pull real `var.*`/`local.*` values from the
-root module via `terraform console` without any Azure auth, provided the
-expression only touches plan-time-known inputs (variables and literals,
-not managed-resource attributes like a Flexible Server FQDN). Section 4
+console` against an empty state (the chart-check script passes a throwaway
+`-state`) neither configures providers nor reads data sources: every
+resource and data-source reference, even the `length()` of one whose
+`count` is 0, evaluates to `(known after apply)`, so it needs no Azure
+credentials. This is what lets a chart-check script pull real
+`var.*`/`local.*` values from the root module via `terraform console`,
+provided the expression only touches plan-time-known inputs (variables and
+literals, not managed-resource attributes like a Flexible Server FQDN or
+data-source attributes like `data.azurerm_postgresql_flexible_server.current`,
+which exists only when `create_database` and
+`pg_storage_drift_guard_enabled` are both true). `terraform plan` does not
+share this property: it fails at the root without a provider block
+(azurerm "requires explicit configuration"), and it reads a data source
+during planning unless the read depends directly on a managed resource,
+uses an argument only known at apply, or has a custom condition that
+depends on a managed resource changing in the same plan. Section 4
 added the three nullable `n8n_queue_worker_*` Bull timing inputs, composed
 into one `local.n8n_queue_worker_settings` map merged into the chart's
 `redis.worker` block only when non-empty. The pinned chart's own
@@ -561,10 +598,14 @@ pairing is a `validation` block on `n8n_image_tag` (2.39.0 floor while
 `n8n_worker_pools` is non-empty), next to the existing 2.19 and 2.29 floors
 on the same variable. It was first drafted as an advisory `check` on the
 AWS sibling's premise that `n8n_image_tag` is usually `null` (the chart's
-floating `stable` tag); in this module the variable defaults to a pinned
-version and its regex validation rejects `null`, so the floor is fully
-decidable at plan time and there was no reason to let it through as a
-warning. An old image does not fail loudly: it silently accepts and ignores
+floating `stable` tag). At the time this module pinned a version by default
+and rejected `null`; since `n8n_image_tag` defaults to `null` (see "Null
+`n8n_image_tag`" below) the floor stays a hard stop anyway: an explicit tag
+is compared directly, and a null tag passes only when
+`local.n8n_chart_default_image_current` proves the chart's default meets
+it, so the preview chart (floating `stable`) and any mirror fail the plan
+until the tag is pinned. AWS and GCP skip the floor for a null tag; do not
+copy that. An old image does not fail loudly: it silently accepts and ignores
 `N8N_WORKER_POOLS_ENABLED` and `N8N_WORKER_POOL_NAME`, so pool workers come
 up healthy while consuming the default queue and every pool queue stays
 empty (wrong capacity, not a no-op). `tests/scripts/verify-worker-pools.sh`
@@ -603,19 +644,154 @@ The AWS sibling's `db_postgresdb_pool_size_fits_known_max_connections`
 `db.t3.small` value and 7-slot reserve subtraction are RDS-specific and do
 not apply here: the Azure table already excludes the 15 reserved slots.
 
+## Null `n8n_image_tag` (issue #57)
+
+`n8n_image_tag` defaults to `null`, as in the AWS and GCP siblings, so the
+chart's `appVersion` runs. `n8n.tf` then omits the `image.tag` and
+`taskRunners.image.tag` keys entirely; never send `tag: null`, because Helm
+deletes a null key and the worker-pools preview chart (which reads
+`.Values.image.tag` directly) would render `n8n:` with an empty tag. There
+is no appVersion table: `local.n8n_chart_default_image_current`
+(`locals.tf`) is the AWS sibling's `n8n_image_known_current` predicate
+(upstream repository, numbered chart `>= 1.12`) plus a prerelease
+exclusion, because every floor this module checks (2.19, 2.29, 2.30, 2.39)
+sits at or below chart 1.12.0's `appVersion` 2.39.6.
+`tests/scripts/check-n8n-chart.sh` proves that premise for the pinned chart
+(concrete `appVersion >= 2.39`, rendered `n8n:<appVersion>` and
+`runners:<appVersion>`) without hard-pinning the version. Two durable
+Terraform lessons came out of it. First, a variable `validation` cannot read
+a local derived from the same variable (`Error: Cycle: var.n8n_image_tag
+(validation) -> local...`), so `n8n_image_tag`'s validations keep parsing
+`var.n8n_image_tag` inline and read only tag-independent locals such as
+`local.n8n_chart_default_image_current`; derived locals like
+`local.n8n_image_known_current` are for checks and rendering only. Second,
+in `terraform test` an unexpected `check` failure fails the run, so a run
+that plans an unverifiable chart (older, prerelease, mirror) with the null
+default must either pin `n8n_image_tag` or list
+`check.n8n_image_version_is_known` in `expect_failures`. When a variable's
+own validation fails, checks that read that variable are not evaluated, so
+such a run lists only the variable (see
+`worker_pools_reject_a_null_image_tag_on_the_preview_chart`).
+
+## Helm provider 3.x (`feat/helm3`, issue #57)
+
+The `hashicorp/helm` requirement is `~> 3.0` (Plugin Framework). Provider
+`kubernetes`/`exec`/`experiments` are attributes (`= { ... }`), `registry`
+blocks are a `registries` list, `helm_release` `set`/`set_list`/
+`set_sensitive` are lists of objects, `postrender` is an object, and
+`metadata` is a single object (`metadata.revision`, never `metadata[0]`).
+`tests/defaults.tftest.hcl` (`helm_release_revision_output_reads_the_metadata_object`)
+and the split-ingress `set` assertion guard those shapes. The first 3.x plan
+against 2.x state is an expected one-time in-place update of every
+`helm_release`, verified against a real helm 2.17.0 apply on a local
+kube-apiserver: the provider's `recomputeMetadata` sees the upgraded state's
+`set`/`set_list`/`set_sensitive = []` against null config and marks
+`metadata` unknown, and 2.x stored `set` sorted by name. The apply is a Helm
+upgrade with unchanged manifests (revision +1, no object changes) and the
+next plan is clean. Upstream issue hashicorp/terraform-provider-helm#1695
+("Provider produced invalid plan ... keyring/description") does not hit this
+module or its examples, which set neither argument. Reproduced against real
+helm 2.17.0 state on a local kube-apiserver: 2.17.0 never stores `keyring`
+(its DiffSuppressFunc drops the value while `verify = false`, even when the
+config sets it), and 3.3.0's `suppressKeyring` plans the null state value
+against a non-null config while `verify` is false, so an explicit `keyring`
+with `verify = false` (the default) fails the first 3.x plan. With
+`verify = true` the modifier leaves the configured value in the plan
+(`helm/resource_helm_release.go` lines 229 to 235 at v3.3.0; read from
+source, not reproduced live), so callers must keep a keyring that chart
+verification needs. `suppressDescription` copies state into the plan when the config is
+`""`, so `description = ""` fails when the 2.x state holds null (the argument
+was added after create; 2.x's `new == ""` suppression never wrote it). A
+non-empty `description` planned clean in both cases, and removing the
+arguments fixed every failure, which is what the README's migration section
+tells callers. Do not set either argument on a `helm_release` (`keyring`
+only with `verify = true`) until upstream PR #1714 or #1739 is released.
+
+## azurerm 5.x (`feat/azurerm5`, issue #57)
+
+The root and every example require `hashicorp/azurerm` `>= 5.5.0, < 6.0.0`;
+the two TLS helpers accept `>= 4.0, < 6.0.0` because their only azurerm
+resource, `azurerm_key_vault_certificate`, did not change.
+`docs/upgrading-azurerm-5.md` is the caller-facing guide. Lessons for the
+next major bump:
+
+- `terraform validate` finds only the removed and newly required
+  arguments. Diff `terraform providers schema -json` between the two
+  versions for every resource type in use: its `required`, `optional`,
+  `computed`, `deprecated`, and `write_only` flags show removed, newly
+  required, and no-longer-computed attributes. Then read the provider
+  source for `ForceNew`, defaults, `CustomizeDiff`, and state upgraders,
+  which the schema JSON does not show. The 5.0 upgrade guide is
+  not authoritative either: it documents a `true` default for the WAF
+  `file_upload_enforcement` that 5.9.0 does not implement.
+- An argument that is new, ForceNew, and without a state upgrader
+  (`private_dns_zone_id` on private DNS links and records,
+  `storage_type` on PostgreSQL Flexible Server) plans a replacement against
+  4.x state unless a refresh fills it in first. A `-refresh=false` plan
+  always shows it. When the provider stores the value only if the API
+  returns one (`storage_type`), add it to `ignore_changes`: for SDKv2
+  resources Terraform core reapplies `ignore_changes` to the provider's
+  planned value and drops `RequiresReplace` paths that no longer differ
+  (`node_resource_abstract_instance.go`, `LegacyTypeSystem` branch and
+  `getRequiredReplaces`), so it neutralizes the replacement even though the
+  provider fills in a schema default.
+- Where 5.x rebuilds an ID-valued argument from the resource's own ID on
+  read, send the exact string it will rebuild, and check where 4.x took
+  each segment from. 4.x built private DNS record IDs from the provider's
+  `Account.SubscriptionId`, not from the zone ID, so `dns.tf` takes the
+  subscription segment of `azurerm_user_assigned_identity.n8n_workload.id`
+  (built from the same field and kept verbatim in state) and uses it when
+  the zone ID's subscription matches it ignoring case, plus the lowercased
+  zone name the 4.x record used. The `private_dns_record_zone_id_*` runs
+  pin both. Do not feed a ForceNew argument from a data source: a caller's
+  module-level `depends_on` with any pending change defers every data
+  source in the module to apply, so the value turns unknown and the
+  resource is replaced (the `iam.tf` AGIC Reader scope is the first case).
+  A managed resource's ID already in state stays known at plan time.
+- `terraform init -upgrade` upgrades every provider, not just the one being
+  bumped. To move only azurerm, delete its block from each
+  `.terraform.lock.hcl`, run `terraform init`, then
+  `terraform providers lock` for the three platforms.
+- 5.x registers no resource providers by default, so the examples list
+  `resource_providers_to_register`. Keep that list in step with any new
+  Azure service the module starts using.
+- The tflint azurerm ruleset stays at `0.27.0`: its latest release
+  (`0.32.0`) predates azurerm 5.0 and adds a `prevent_destroy` rule that
+  fires on every data-bearing resource.
+
 ## Chart 1.13.0 bump (`feat/chart-1.13.0`), historical
 
 This section records the 1.11.0 to 1.13.0 bump. The current default is
-`1.14.0` (`feat/chart-1.14.0`: see `docs/upgrading-n8n.md`; the chart change
-there is inert for this module, and `N8N_AVAILABLE_BINARY_DATA_MODES` is now
-rejected through `local.n8n_deprecated_env_names`), matching the AWS sibling
-after `terraform-aws-n8n` #160. The removed `n8n_available_binary_data_modes`
+`1.16.0` (`feat/chart-1.16.0`, issue #57: see `docs/upgrading-n8n.md`),
+which renders no main PDB while main runs one replica (n8n-hosting #228).
+The module still sends `pdb.minAvailable = 0` for single-main, for older
+charts; `check-n8n-chart.sh` expects no single-main PDB from chart `1.16.0`
+(a bash major.minor compare on the pinned version, rendering the whole
+chart because `helm template --show-only` errors on an empty template), and
+`smoke-test.sh` accepts a missing single-main PDB, read with
+`--ignore-not-found` so a failed lookup still fails. Before that, `1.15.0`
+(`feat/chart-1.15.0`) renders `database.ssl.enabled` as `DB_POSTGRESDB_SSL_ENABLED` itself
+(n8n-hosting #175), a name the module had always set through
+`config.extraEnv` to work around the older `DB_POSTGRESDB_SSL` key, so
+`local.n8n_chart_renders_postgres_ssl_enabled` (`locals.tf`: upstream
+repository, numbered release, numeric major.minor `>= 1.15` on the shared
+`local.n8n_chart_version_core`) drops the module's entry there; mirrors,
+prereleases (including the `1.11.0`-based worker-pools preview), and older
+charts keep it. `check-n8n-chart.sh` reads that gate through `terraform
+console` (wrapped in `tostring`, because the script's `jq -e` exits 1 on a
+bare `false`) and requires exactly one entry per n8n container from the
+source the gate selects. Before that, `1.14.0` (`feat/chart-1.14.0`; the
+chart change there is inert for this module, and
+`N8N_AVAILABLE_BINARY_DATA_MODES` is now rejected through
+`local.n8n_deprecated_env_names`) matched the AWS sibling after
+`terraform-aws-n8n` #160. The removed `n8n_available_binary_data_modes`
 stays declared for one release as a tombstone (null-only validation plus a
 `tflint-ignore`); delete it with its two `rejects_removed_*` runs in the
 release after. Like the AWS sibling, `WEBHOOK_URL` is sent only to
 `n8n_image_tag` versions below 2.30.0 (`local.n8n_needs_legacy_webhook_url_env`),
-the first release that reads `N8N_WEBHOOK_URL`; since this module always
-pins a concrete tag, it needs none of AWS's null-tag fallbacks. At the time, `n8n_chart_version` defaulted to
+the first release that reads `N8N_WEBHOOK_URL`. At the time this module
+always pinned a concrete tag and needed none of AWS's null-tag fallbacks;
+it now has them (see "Null `n8n_image_tag`" above). At the time, `n8n_chart_version` defaulted to
 `1.13.0`, matching the AWS sibling after `terraform-aws-n8n` #145. Run
 `tests/scripts/chart-values-diff.sh
 <candidate>` before any future bump, but also diff `templates/` directly:
@@ -639,7 +815,7 @@ task-runner sidecar, its env, and the launcher ConfigMap mount on main only
 in standalone mode; this module always runs queue mode, so only workers
 carry the sidecar, `scaling.tf`'s capacity model drops the sidecar request
 from the main ceiling only for the verified upstream charts `1.12.0`,
-`1.13.0`, and `1.14.0` served from the upstream repository
+`1.13.0`, `1.14.0`, `1.15.0`, and `1.16.0` served from the upstream repository
 (`local.n8n_chart_has_worker_only_runners`, the same repository- and
 version-gated shape as `terraform-aws-n8n`, keyed on
 `local.n8n_chart_is_upstream` since `n8n_chart_repository` made the
@@ -678,6 +854,24 @@ binds looser than `and`, so `[...] | length == 0 and (.spec...)` evaluates
 the right-hand side against the filtered array, not the document;
 parenthesize each side.
 
+## Azure Customer Usage Attribution (`add-azure-partner-attribution`)
+
+Azure's counterpart of the AWS sibling's `aws-apn-id` tag is CUA, which is
+not tag-based. Microsoft's documented Terraform route is the azurerm
+provider's `partner_id` (or `ARM_PARTNER_ID`), which only the caller's
+provider configuration can set, so the module has no attribution input. An
+earlier draft created an empty `pid-<guid>` ARM deployment; it was dropped
+because attribution follows the deployment that creates the resources, so a
+standalone empty deployment would not attribute AKS, PostgreSQL or Redis.
+Every example declares `partner_id` (default n8n's Microsoft-issued GUID, `null` opts out) and passes it to its
+`provider "azurerm"` block; the example variable-parity check requires all
+nine to match. Do not port AWS #200's node launch-template tagging: AKS
+applies cluster `tags` to the node resource group's resources and node-pool
+`tags` to each pool's VMSS, separate scopes, and `aks.tf` sets all three
+(cluster, `default_node_pool`, `n8n_user`). The cluster's `tags` do not reach
+the default pool's VMSS: the PR #88 live run found it untagged, so
+`default_node_pool` now sets its own `tags` (not yet confirmed live).
+
 ## Chart 2.0 adoption (`feat/chart-2.0`)
 
 This module targets n8n Helm chart `2.0`
@@ -694,10 +888,11 @@ replaces it, and `queueMode.workerExtraEnv`, with per-component flat
 `NAME: value` maps: `env.shared`, `env.worker`, `env.webhookProcessor`
 (`env.main` and `env.taskRunner` exist on the chart but this module does
 not use them). `n8n.tf` builds these maps from the module's existing
-inputs instead of `config.extraEnv` lists. Every n8n pod's environment
-moves from `valueFrom` entries into ConfigMaps loaded with `envFrom`, so
-every pod restarts once on this upgrade regardless of whether any value
-actually changes.
+inputs instead of `config.extraEnv` lists. The map-backed variables move
+into per-component ConfigMaps loaded with `envFrom`; Secret-backed
+references (encryption, PostgreSQL, Redis) are unaffected. Every n8n pod
+restarts once on this upgrade regardless of whether any map value actually
+changes.
 
 **`n8n_worker_concurrency` is a removed tombstone**, validated null-only
 like `n8n_available_binary_data_modes` before it. The chart no longer
@@ -712,9 +907,9 @@ itself to build n8n's fallback public URLs; chart 2.0 never sets either
 (decision 0012), and `n8n.tf` now sets `editor.url` and `webhook.url`
 explicitly from `n8n_domain` and `n8n_webhook_url` instead, so a caller may
 render either name through `n8n_extra_env` if some other integration still
-needs it. `N8N_PORT` stays unreserved: the chart sets it from
-`service.port` on every n8n process, workers included, and the module
-never touches it.
+needs it. `N8N_PORT` stays reserved: the chart sets it from
+`service.port` on every n8n process, workers included, and a duplicate
+entry in a user env map fails chart 2.0's render (decision 0012).
 
 **The caller-managed encryption Secret needs only one key.** The chart's
 `secretRefs.existingSecret` (`n8n_encryption_key_secret_ref`) used to
@@ -842,8 +1037,12 @@ single `terraform apply` brings up the full stack:
   and every additional domain, when the caller passes a zone ID and the
   matching record toggle.
 
-An **n8n Enterprise license key** is required (`var.n8n_license_key`) — the
-module does not provision a community-edition deployment.
+An **n8n Enterprise license credential** is required (the module does not
+provision a community-edition deployment): supply exactly one of
+`var.n8n_license_key`, `var.n8n_license_key_secret_ref` (a caller-managed
+Secret holding the key), or, for air-gapped and egress-restricted clusters,
+`var.n8n_license_cert_secret_ref` (a caller-managed Secret holding an
+offline license certificate rendered as `N8N_LICENSE_CERT`).
 
 The module **expects a pre-existing VNet** and five pre-sized subnets. The
 `examples/small`, `examples/medium`, and `examples/large` roots create those
@@ -877,7 +1076,7 @@ concern, and one deliberate nested call to the directly composable
 
 | File / dir                        | Purpose                                                     |
 | --------------------------------- | ----------------------------------------------------------- |
-| `versions.tf`                     | `required_providers` (`azurerm`, `kubernetes`, `helm`, `random`, `time`, `kubectl`), `required_version = ">= 1.12"` (the first release that short-circuits the logical OR and AND operators, which the null-guard validations in `variables.tf` need; CI tests this floor). **No `provider {}` blocks.** |
+| `versions.tf`                     | `required_providers` (`azurerm`, `kubernetes`, `helm`, `random`, `time`, `kubectl`), `required_version = ">= 1.13"` (1.12 is the first release that short-circuits the logical OR and AND operators, which the null-guard validations in `variables.tf` need; 1.13 stops `terraform test` leaking a provider process per run block; CI tests this floor). **No `provider {}` blocks.** |
 | `variables.tf` / `locals.tf` / `outputs.tf` | Root input, naming/tag, and output contract. |
 | `aks.tf`, `iam.tf`                | AKS cluster + node pool, workload/AGIC UAMIs, AKS API warm-up gate, workload-identity federated credential. No dormant identities: a kubelet UAMI (private-ACR pulls, CMK disks) is added only when a story binds it. |
 | `database.tf`                     | Managed PostgreSQL Flexible Server or external-endpoint contract; `local.postgres_connection`. |
@@ -892,7 +1091,7 @@ concern, and one deliberate nested call to the directly composable
 | `examples/split-ingress/` | Single-decision topology example — module ingress fully disabled in favor of two caller-owned Application Gateways. |
 | `tests/scripts/smoke-test.sh`     | Post-`apply` smoke test for live deployments.               |
 | `tests/scripts/preflight-region-check.sh` | Pre-`apply` region/subscription capability check (AKS SKU zones, subscription vCPU quota headroom, PostgreSQL Flexible Server versions/SKU, optional Managed Redis capacity probe); reads region, sizing, and SKUs from the caller's own `terraform plan`. |
-| `docs/`                           | Long-form supplementary docs (upgrading n8n and the chart, troubleshooting, post-deploy, cleanup, TLS rotation, Redis, data storage, observability, Azure Key Vault external secrets, topology maintenance). `docs/qualification-runs/` holds one filled-in copy of `docs/manual-azure-qualification.md` per live run; never edit the template's Result rows in place. |
+| `docs/`                           | Long-form supplementary docs (upgrading n8n and the chart, upgrading to azurerm 5.x, troubleshooting, post-deploy, cleanup, TLS rotation, Redis, data storage, observability, Azure Key Vault external secrets, topology maintenance). `docs/qualification-runs/` holds one filled-in copy of `docs/manual-azure-qualification.md` per live run; never edit the template's Result rows in place. |
 | `README.md`                       | Human entry point — architecture, prerequisites, usage, and the auto-generated Reference block. |
 | `CONTRIBUTORS`                    | Contributors to this module, in order of first contribution, with maintainer/contributor role. |
 | `LICENSE`                         | MIT. Required for registry publication.                     |
@@ -912,7 +1111,7 @@ These are the things the AWS module does **not** need but this module
 **does** — they exist because Azure managed services have specific failure
 modes the prototype encountered. **Preserve them when restructuring.**
 
-Only **two** genuine deltas remain. Everything else either matches the AWS
+Only **three** genuine deltas remain. Everything else either matches the AWS
 sibling's pattern with a different parameter or has been retired — see
 "Historical retirements" below.
 
@@ -933,6 +1132,20 @@ sibling's pattern with a different parameter or has been retired — see
    which would force a two-pass apply. The module installs the CR via
    `gavinbunney/kubectl_manifest`, which defers schema resolution to apply
    time and lets a single-pass apply succeed against a fresh cluster.
+3. **`X-Forwarded-For` port rewrite on Application Gateway**
+   (`kubectl_manifest.appgw_rewrite_xff` in `ingress.tf`) — Application
+   Gateway v2 appends the connecting client's address and source port to
+   `X-Forwarded-For`, which breaks n8n's per-IP rate limiter. An AGIC
+   `AzureApplicationGatewayRewrite` sets the header to
+   `{var_add_x_forwarded_for_proxy}`, which keeps incoming entries and
+   appends that client without its port. It does not remove ports that an
+   upstream proxy already wrote into earlier entries. It is a custom
+   resource rather than a Terraform `rewrite_rule_set` because
+   `azurerm_application_gateway.n8n` lists `rewrite_rule_set` in
+   `lifecycle.ignore_changes` (AGIC owns that configuration), and it uses
+   `kubectl_manifest` for the same reason as delta 2.
+   An AWS Application Load Balancer omits the port by default, so this
+   delta has no sibling.
 
 Azure Managed Redis (this module's Redis backend) replacing legacy Azure
 Cache for Redis is a resource-type change, not a structural delta vs AWS —
@@ -1019,16 +1232,23 @@ Concretely, in this repo:
   root, which pins `terraform-linters/tflint-ruleset-azurerm`.
 - **`checkov`**, installed at the pinned `CHECKOV_VERSION` (`.github/workflows/terraform-tests.yml`)
   rather than via `bridgecrewio/checkov-action`'s own floating `@v12` tag,
-  and run through `tests/scripts/check-checkov.sh`. Two passes: the
-  configuration as written (reported, not gating; a pre-existing,
-  uncurated backlog exists across every sizing example, tracked for a
-  dedicated curation pass), and the same scan with
+  and run through `tests/scripts/check-checkov.sh`. Findings hard-fail the
+  build, as in `terraform-aws-n8n`: every one is either fixed or annotated at
+  its resource with an inline `checkov:skip=<ID>:<reason>`, and
+  `.checkov.yaml` suppresses no check repo-wide (a repo-wide skip would
+  also silence the same ID on code written later). The script runs two
+  passes: the configuration as written, and the same scan with
   `tests/checkov/opt-in.tfvars` applied so count-0 resources (e.g. the
-  disabled-by-default Redis exporter) are actually evaluated, which is
-  the one thing this job hard-fails on: a rename or a broken toggle that
-  stops a listed opt-in resource from being reached. **When you add new
-  resources, do not regress curated findings; prefer fixing them over
-  adding suppressions.**
+  disabled-by-default Redis exporter) are actually evaluated; the second
+  pass also fails if it does not reach a listed opt-in resource. The
+  script unsets every exported `TF_VAR_*` first: on checkov 3.3.20 any one
+  of them makes checkov ignore `--var-file`, so pass 2 reports the same
+  counts as pass 1 and the coverage failure points at the wrong cause (a
+  real pass 2 has more passed checks than pass 1). Reasons
+  must be true and specific; prefix a skip that records a real gap with
+  `Known gap:` so it stays greppable. **When you add new resources, do not
+  regress curated findings; prefer fixing them over adding suppressions,
+  and when a suppression is right, say why at the resource.**
 
 ### 2. Unit + integration tests via `terraform test`
 
@@ -1106,6 +1326,7 @@ conventions](https://developer.hashicorp.com/terraform/language/modules/develop/
 - `docs/troubleshooting.md`, `docs/post-deployment.md`, `docs/destroy-cleanup.md`,
   `docs/tls-rotation.md`, `docs/redis.md`, `docs/data-storage.md`,
   `docs/observability.md`, `docs/azure-key-vault-external-secrets.md`,
+  `docs/tls-proxy.md`,
   `docs/versioning.md`, and `docs/deletion-safety.md` cover operator-facing
   concerns that don't belong inline in `README.md`.
 - Inline comments in `.tf` files use the `# ── Section ──` banner style.
@@ -1202,7 +1423,7 @@ for dir in . modules/controllers modules/tls-self-signed modules/tls-letsencrypt
   examples/small examples/medium examples/large \
   examples/split-ingress examples/customer-managed-cluster \
   examples/customer-managed-redis examples/customer-managed-storage \
-  examples/customer-managed-everything; do
+  examples/customer-managed-everything examples/worker-pools; do
   terraform -chdir="$dir" providers lock \
     -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64
 done

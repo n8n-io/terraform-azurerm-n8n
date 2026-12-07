@@ -84,10 +84,9 @@ resource "azurerm_private_dns_zone" "postgres" {
 resource "azurerm_private_dns_zone_virtual_network_link" "postgres" {
   count = var.create_database && var.create_postgres_private_dns_zone ? 1 : 0
 
-  name                  = "${var.friendly_name_prefix}-postgres-dns-link"
-  resource_group_name   = var.resource_group_name
-  private_dns_zone_name = azurerm_private_dns_zone.postgres[0].name
-  virtual_network_id    = var.vnet_id
+  name                = "${var.friendly_name_prefix}-postgres-dns-link"
+  private_dns_zone_id = azurerm_private_dns_zone.postgres[0].id
+  virtual_network_id  = var.vnet_id
 
   tags = merge(local.common_tags, { Name = "${var.friendly_name_prefix}-postgres-dns-link" })
 }
@@ -168,6 +167,8 @@ locals {
 # zone; no caller-tunable knob would re-enable the public endpoint without
 # subverting the trust model.
 resource "azurerm_postgresql_flexible_server" "n8n" {
+  # checkov:skip=CKV_AZURE_136:geo_redundant_backup_enabled is caller-tunable via var.pg_geo_redundant_backup_enabled (default false, see variables.tf): disabled by default because it adds a cost premium and cannot be changed after server creation without a snapshot/restore into a new server.
+  # checkov:skip=CKV2_AZURE_57:False positive: this server is VNet-integrated (delegated_subnet_id = var.postgres_subnet_id, private_dns_zone_id set, public_network_access_enabled = false), which is the private-connectivity alternative to a private endpoint for PostgreSQL Flexible Server; delegated-subnet VNet integration and private endpoints are mutually exclusive deployment modes for this resource.
   count = var.create_database ? 1 : 0
 
   name                = local.postgres_server_name
@@ -251,10 +252,20 @@ resource "azurerm_postgresql_flexible_server" "n8n" {
   # care about pinning a specific zone should manage it out-of-band; the
   # module's contract is "the caller (or Azure) picks the zone once,
   # Terraform doesn't fight it afterward".
+  #
+  # `storage_type` arrived in azurerm 5.4.0 as a ForceNew argument defaulting
+  # to Premium_LRS, with no state migration, and the provider stores it only
+  # when the API response carries one. A normal refresh fills it in from Azure
+  # (a live azurerm 4.81.0 server read back as Premium_LRS and planned no
+  # replacement), but a `-refresh=false` plan, or an API response without a
+  # storage type, leaves it empty and plans a replacement that destroys the
+  # database; ignoring it is the safeguard for those cases. The module never
+  # sets it and only supports Premium_LRS, so new servers still get the default.
   lifecycle {
     ignore_changes = [
       zone,
       high_availability[0].standby_availability_zone,
+      storage_type,
     ]
 
     # Azure rejects a zone named `<server name>.postgres.database.azure.com`
@@ -525,17 +536,6 @@ locals {
   # an empty list.
   n8n_pool_max_replicas_sum = sum(concat([0], [for p in var.n8n_worker_pools : p.max_replicas]))
 
-  # While n8n_worker_keda_pause is true, KEDA holds the worker Deployment at
-  # n8n_worker_keda_paused_replica_count, which may exceed
-  # n8n_worker_keda_max_replicas. A null count freezes workers at their
-  # current count, which the model assumes is within the maximum. That is an
-  # assumption, not a guarantee: workers held at a larger explicit count
-  # stay there if the count is cleared while the pause is still on.
-  n8n_worker_modeled_max_replicas = max(
-    var.n8n_worker_keda_max_replicas,
-    var.n8n_worker_keda_pause ? coalesce(var.n8n_worker_keda_paused_replica_count, 0) : 0,
-  )
-
   # n8n_webhook_hpa_max_replicas is counted even when n8n_webhook_hpa_enabled
   # = false. That input lets a caller bring their own webhook autoscaler,
   # whose ceiling the module cannot see, so the module's own maximum is the
@@ -562,8 +562,12 @@ check "postgres_pool_size_fits_known_max_connections" {
       local.n8n_pool_max_replicas_sum > 0 ? " + worker pools ${local.n8n_pool_max_replicas_sum}" : "",
       ") requests up to ${local.n8n_pg_peak_connections} connections, more than the ",
       "${coalesce(local.pg_max_user_connections_known, 0)} user connections Microsoft publishes as the default for ",
-      "pg_sku_name = \"${var.pg_sku_name}\". Lower postgres_pool_size or the autoscaler maxima, or choose a larger ",
-      "pg_sku_name for a new server. On an existing server a SKU change does not raise the limit: Azure keeps the ",
+      "pg_sku_name = \"${var.pg_sku_name}\". Lower postgres_pool_size or the autoscaler maxima",
+      local.n8n_worker_paused_count_drives_worker_term ? join("", [
+        ", or n8n_worker_keda_paused_replica_count (the paused count, ${local.n8n_worker_modeled_max_replicas}, is above ",
+        "n8n_worker_keda_max_replicas, ${var.n8n_worker_keda_max_replicas}, and only counts while it stays above it)",
+      ]) : "",
+      ", or choose a larger pg_sku_name for a new server. On an existing server a SKU change does not raise the limit: Azure keeps the ",
       "max_connections it computed at provisioning until you change that server parameter and restart. Confirm ",
       "the live budget with SHOW max_connections, minus reserved_connections and superuser_reserved_connections, ",
       "and count other clients (see docs/sandbox.md). This diagnostic is advisory and does not fail the plan.",

@@ -40,6 +40,7 @@ resource "time_sleep" "n8n_tls_cert_kv_rbac" {
 
 resource "azurerm_application_gateway" "n8n" {
   # checkov:skip=CKV_AZURE_218:Policy tracks the same Azure TLS 1.2-or-later 2022 predefined policy the root module defaults to.
+  # checkov:skip=CKV_AZURE_120:Known gap: this caller-owned gateway hardcodes Standard_v2 with no exposed toggle to opt into WAF_v2, unlike split-ingress's create_webhook_waf_policy variable or the root module's own appgw_sku_name (default "WAF_v2"). This public internet-facing gateway currently runs without a WAF.
   name                = "${var.friendly_name_prefix}-appgw"
   resource_group_name = azurerm_resource_group.n8n.name
   location            = azurerm_resource_group.n8n.location
@@ -114,6 +115,10 @@ resource "azurerm_application_gateway" "n8n" {
 
   tags = merge(local.common_tags, { Name = "${var.friendly_name_prefix}-appgw" })
 
+  timeouts {
+    delete = "20m"
+  }
+
   lifecycle {
     ignore_changes = [
       backend_address_pool,
@@ -137,6 +142,7 @@ resource "azurerm_application_gateway" "n8n" {
 }
 
 resource "azurerm_network_security_group" "appgw" {
+  # checkov:skip=CKV_AZURE_160:AllowFrontend intentionally opens 80/443 from Internet: this is the public entry point for n8n traffic in this example (frontend_port is in the gateway's lifecycle.ignore_changes list above so AGIC can add an HTTP listener/redirect dynamically), the same posture the root module's own appgw NSG defaults to when appgw_frontend_mode is "public".
   name                = "${var.friendly_name_prefix}-appgw-nsg"
   resource_group_name = azurerm_resource_group.n8n.name
   location            = azurerm_resource_group.n8n.location
@@ -256,30 +262,28 @@ resource "helm_release" "agic" {
   version    = "1.7.5"
   namespace  = kubernetes_namespace.agic.metadata[0].name
 
-  set {
-    name  = "appgw.applicationGatewayID"
-    value = azurerm_application_gateway.n8n.id
-  }
-
-  set {
-    name  = "armAuth.type"
-    value = "workloadIdentity"
-  }
-
-  set {
-    name  = "armAuth.identityClientID"
-    value = azurerm_user_assigned_identity.agic.client_id
-  }
-
-  set {
-    name  = "kubernetes.watchNamespace"
-    value = module.n8n.n8n_namespace
-  }
-
-  set {
-    name  = "rbac.enabled"
-    value = "true"
-  }
+  set = [
+    {
+      name  = "appgw.applicationGatewayID"
+      value = azurerm_application_gateway.n8n.id
+    },
+    {
+      name  = "armAuth.type"
+      value = "workloadIdentity"
+    },
+    {
+      name  = "armAuth.identityClientID"
+      value = azurerm_user_assigned_identity.agic.client_id
+    },
+    {
+      name  = "kubernetes.watchNamespace"
+      value = module.n8n.n8n_namespace
+    },
+    {
+      name  = "rbac.enabled"
+      value = "true"
+    },
+  ]
 
   depends_on = [
     azurerm_role_assignment.agic_appgw_contributor,
@@ -288,6 +292,41 @@ resource "helm_release" "agic" {
     azurerm_role_assignment.agic_tls_identity_operator,
     azurerm_federated_identity_credential.agic,
   ]
+}
+
+# ── Client IP without the source port ─────────────────────────────────────────
+# Application Gateway v2 writes X-Forwarded-For as IP:port, so n8n would see
+# req.ip as "203.0.113.7:51234", its rate limiter would log
+# ERR_ERL_INVALID_IP_ADDRESS, and the per-IP limit would key on source ports.
+# {var_add_x_forwarded_for_proxy} keeps upstream entries and appends the client
+# IP without its port, so n8n_proxy_hops keeps its meaning. The root module does
+# the same for its own Ingress (see ingress.tf there). kubectl_manifest defers
+# CRD schema resolution to apply time; the AzureApplicationGatewayRewrite CRD
+# ships with the AGIC Helm chart.
+resource "kubectl_manifest" "appgw_rewrite_xff" {
+  yaml_body = yamlencode({
+    apiVersion = "appgw.ingress.azure.io/v1beta1"
+    kind       = "AzureApplicationGatewayRewrite"
+    metadata = {
+      name      = "n8n-strip-xff-port"
+      namespace = module.n8n.n8n_namespace
+    }
+    spec = {
+      rewriteRules = [{
+        name         = "strip-xff-port"
+        ruleSequence = 100
+        actions = {
+          requestHeaderConfigurations = [{
+            actionType  = "set"
+            headerName  = "X-Forwarded-For"
+            headerValue = "{var_add_x_forwarded_for_proxy}"
+          }]
+        }
+      }]
+    }
+  })
+
+  depends_on = [helm_release.agic]
 }
 
 resource "kubernetes_ingress_v1" "n8n" {
@@ -311,7 +350,8 @@ resource "kubernetes_ingress_v1" "n8n" {
       # processes, so each browser stays on one main pod for its editor and
       # push connection. See
       # https://docs.n8n.io/deploy/host-n8n/configure-n8n/scaling/enable-queue-mode#configuring-multi-main-setup
-      "appgw.ingress.kubernetes.io/cookie-based-affinity" = "true"
+      "appgw.ingress.kubernetes.io/cookie-based-affinity"            = "true"
+      "appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource" = "n8n-strip-xff-port"
     }
   }
 
@@ -383,5 +423,8 @@ resource "kubernetes_ingress_v1" "n8n" {
     delete = "10m"
   }
 
-  depends_on = [helm_release.agic]
+  depends_on = [
+    helm_release.agic,
+    kubectl_manifest.appgw_rewrite_xff,
+  ]
 }

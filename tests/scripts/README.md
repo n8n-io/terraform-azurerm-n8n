@@ -1,7 +1,8 @@
 # Pre-apply, post-deployment, and chart-rendering scripts
 
-Six scripts. `check-n8n-chart.sh` is offline and runs in CI on every
-pull request. `smoke-test.sh`'s topology-detection self-test
+Seven scripts. `check-n8n-chart.sh` is offline and runs in CI on every
+pull request. `check-version-drift.sh` needs network but no credentials,
+and runs weekly. `smoke-test.sh`'s topology-detection self-test
 (`SMOKE_TEST_SELF_TEST=1`) and `preflight-region-check.sh`'s input and
 quota self-test (`PREFLIGHT_SELF_TEST=1`) also run offline in CI; the rest
 of `smoke-test.sh`, all of `verify-custom-image.sh`, `verify-worker-pools.sh`,
@@ -16,6 +17,7 @@ provide.
 | [`check-redis-exporter.py`](#redis-exporter-outage-check) | Changes to exporter probes, timeouts, or the pinned image. Runs against a local hanging TCP peer in CI. |
 | [`smoke-test.sh`](#smoke-test) | Always, after any deploy. Checks the deployment is healthy end to end. Its offline self-test runs in CI on every pull request. |
 | [`verify-custom-image.sh`](#custom-image-verification) | The deployment sets `n8n_image_repository` and `n8n_custom_extensions_path` to bake community packages into the image. |
+| [`check-version-drift.sh`](#version-drift-report) | Weekly (automated), or before planning pin bumps. Reports every pin it can check against public sources. Its offline helper test runs in CI on every pull request. |
 | [`verify-worker-pools.sh`](#worker-pools-verification) | The deployment declares `n8n_worker_pools` (alpha). Confirms the chart actually rendered the pool Deployments/ScaledObjects, since a chart that predates `queueMode.workerGroups` accepts and silently drops the values. |
 
 ## Region preflight
@@ -161,6 +163,13 @@ N8N_CHART_PATH=/path/to/n8n-hosting/charts/n8n tests/scripts/check-n8n-chart.sh
 
 ### What it covers
 
+- The pinned chart's `appVersion` is a plain `major.minor.patch` version at
+  or above `2.39.0` (the premise of `local.n8n_chart_default_image_current`),
+  and with `n8n_image_tag` null (the default fixture) the module sends no
+  image tag while every n8n container runs
+  `docker.n8n.io/n8nio/n8n:<appVersion>` and the worker's runner sidecar runs
+  `n8nio/runners:<appVersion>`. No exact version is pinned, so a chart bump
+  needs no script edit.
 - Deployment families (`deployment-main`, `deployment-worker`,
   `deployment-webhook-processor`) at their configured replica floors.
 - The main `HorizontalPodAutoscaler` bounds/threshold and the main
@@ -270,7 +279,7 @@ the Deployment spec's `.value` field.
 |---|---|
 | `kubectl` cluster connectivity | `az aks get-credentials` populates a kubeconfig and `kubectl get nodes` succeeds against the AKS API server |
 | Namespace exists | The configured namespace is present |
-| Topology detection | Reads the rendered `n8n-main` HPA/Deployment/PDB to determine single-main (HPA 1/1, `Recreate`, PDB minAvailable 0) vs. multi-main (HPA floor > 1, rolling update, PDB minAvailable 1) — never inferred from the current main pod count |
+| Topology detection | Reads the rendered `n8n-main` HPA/Deployment/PDB to determine single-main (HPA 1/1, `Recreate`, no main PDB on chart `1.16.0` and later or PDB minAvailable 0 on older charts) vs. multi-main (HPA floor > 1, rolling update, PDB minAvailable 1) — never inferred from the current main pod count |
 | Main / worker / webhook-processor pod health | Each deployment is at its detected-topology floor (`MAIN_MIN` = 1 for single-main or the rendered HPA floor for multi-main, `WORKER_MIN=1`, `WEBHOOK_MIN=2` — match the `kubernetes_horizontal_pod_autoscaler_v2.webhook_processor` `min_replicas = 2`) |
 | Application version | `n8n --version` (and the pod's image tag) agree across main, worker, and webhook-processor pods — catches a half-finished rollout before any functional check runs |
 | Leader election | Multi-main expects `N8N_MULTI_MAIN_SETUP_ENABLED=true` on main pods plus leadership activity in main logs; single-main expects the flag unset/false and skips the log check (single-main runs no Redis leader election) |
@@ -652,3 +661,45 @@ WORKER_POOLS="heavy secteam itop" NAMESPACE=n8n ./tests/scripts/verify-worker-po
 
 Priority: explicit env > `.env` file > Terraform outputs > built-in
 defaults, matching the other scripts in this directory.
+
+## Version drift report
+
+`check-version-drift.sh` compares the pins in
+[`docs/versioning.md`](../../docs/versioning.md#checking-currency) with their
+upstream sources (registry.terraform.io, GitHub releases, the n8n chart's OCI
+registry, the kedacore chart repository, endoflife.date) and prints a
+`DRIFT:`, `OK:`, or `INFO:` line for each pin it could check and an `ERROR:`
+line for each failed lookup, then a summary. One `ERROR:` line can stand for
+several pins: a failed kedacore lookup covers both KEDA defaults. It needs
+`curl`, `jq`, and `helm`; no Azure credentials. Exit 0 means every lookup
+succeeded (drift is not a failure); exit 2 means at least one `ERROR:` line.
+Set `GH_TOKEN` to avoid the GitHub API's anonymous rate limit.
+
+```bash
+tests/scripts/check-version-drift.sh
+```
+
+Its provider-constraint evaluator, release-tag selection, and endoflife.date
+parsing live in `lib/constraints.sh` so they can be tested without network:
+
+```bash
+tests/scripts/test-version-drift-constraints.sh
+```
+
+That test runs in CI on every pull request. `.github/workflows/version-drift.yml`
+runs the report itself every Monday and syncs it to the tracking issue
+labelled `version-drift`, also when a lookup failed (the run fails after the
+sync). `test-version-drift-workflow.sh` runs that workflow's own shell steps
+offline, against a stub report and a fake `gh`:
+
+```bash
+tests/scripts/test-version-drift-workflow.sh
+```
+
+`drift-issue-sync.sh` decides what that sync does (create, update the body,
+comment, close, reopen, or leave the issue alone when the report is
+incomplete), so the decision can be tested without GitHub:
+
+```bash
+DRIFT_SYNC_SELF_TEST=1 tests/scripts/drift-issue-sync.sh
+```

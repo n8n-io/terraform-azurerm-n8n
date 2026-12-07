@@ -90,15 +90,47 @@ variable "aks_availability_zones" {
   }
 }
 
+# no validation: a plain bool. nullable = false makes an explicit null fall back
+# to the default (true).
+variable "aks_node_pools_follow_cluster_version" {
+  description = "Passed through to the root module's aks_node_pools_follow_cluster_version. True (the default) makes a Kubernetes version change upgrade the control plane and then both node pools in the same apply, a surge upgrade that drains every node. Set false to upgrade only the control plane from Terraform and upgrade the pools out of band with `az aks nodepool upgrade`; switching to false plans no change. See docs/troubleshooting.md in the repository root."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
 variable "n8n_license_key" {
-  description = "n8n Enterprise license activation key."
+  description = "n8n Enterprise license activation key. Leave null only when n8n_license_cert_secret_ref supplies an offline license certificate instead; the root module requires exactly one license credential."
   type        = string
+  default     = null
   sensitive   = true
 
   validation {
-    condition     = trimspace(var.n8n_license_key) != "" && var.n8n_license_key != "REPLACE_ME_WITH_YOUR_N8N_LICENSE_KEY"
+    condition     = var.n8n_license_key == null || (trimspace(coalesce(var.n8n_license_key, "x")) != "" && var.n8n_license_key != "REPLACE_ME_WITH_YOUR_N8N_LICENSE_KEY")
     error_message = "n8n_license_key must contain a real n8n Enterprise license key, not the example placeholder."
   }
+}
+
+# no validation: the root module validates the Secret name and key format and
+# the one-license-credential rule.
+variable "n8n_license_cert_secret_ref" {
+  description = "Optional caller-managed Kubernetes Secret (name and key) in the n8n namespace holding a base64-encoded offline license certificate, passed through to the root module's n8n_license_cert_secret_ref. Set n8n_license_key = null when using it. Null (the default) keeps the license-key path. See the root README, \"Offline license activation\"."
+  type = object({
+    name = string
+    key  = string
+  })
+  default = null
+}
+
+# no validation: the root module rejects reserved and duplicate names.
+variable "n8n_extra_env" {
+  description = "Additional non-secret environment variables for every n8n application container, passed through to the root module's n8n_extra_env. Empty (the default) adds none. For example, pin N8N_INSTANCE_ID here so an offline license certificate matches the deployment's instance ID."
+  type = list(object({
+    name  = string
+    value = string
+  }))
+  default  = []
+  nullable = false
 }
 
 variable "n8n_main_hpa_min_replicas" {
@@ -110,6 +142,18 @@ variable "n8n_main_hpa_min_replicas" {
   validation {
     condition     = var.n8n_main_hpa_min_replicas >= 1 && var.n8n_main_hpa_min_replicas == floor(var.n8n_main_hpa_min_replicas)
     error_message = "n8n_main_hpa_min_replicas must be a whole number of at least 1."
+  }
+}
+
+variable "n8n_image_tag" {
+  description = "n8n application image tag, passed straight through to the root module's n8n_image_tag. Null (the default) sends no tag, so the chart's own default runs: its appVersion (2.43.5 at the module's default chart 1.16.0), which moves only when the module's n8n_chart_version moves, so upgrading the module can also upgrade n8n across its database migrations. Pin a concrete version (for example \"2.42.4\") in production to upgrade n8n deliberately; see [docs/upgrading-n8n.md](../../docs/upgrading-n8n.md)."
+  type        = string
+  default     = null
+
+  validation {
+    # Keep in sync with the module root's n8n_image_tag format validation.
+    condition     = var.n8n_image_tag == null || can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[a-zA-Z0-9._-]+)?$", var.n8n_image_tag))
+    error_message = "n8n_image_tag must be null or start with a semantic application version such as 2.42.4 or 2.42.4-custom."
   }
 }
 
@@ -136,9 +180,27 @@ variable "blob_delete_retention_days" {
   }
 }
 
+variable "partner_id" {
+  description = "Azure Customer Usage Attribution (CUA) tracking ID for the azurerm provider's partner_id, which Microsoft documents as the Terraform route. Defaults to n8n's Microsoft-issued tracking GUID; set to null to opt out, which sends no partner_id and falls back to the ARM_PARTNER_ID environment variable. Accepts `<guid>`, `pid-<guid>`, or `pid-<guid>-partnercenter`."
+  type        = string
+  default     = "f1198e81-0323-4ce9-9753-ed1a8c596b19"
+
+  validation {
+    condition     = var.partner_id == null ? true : can(regex("(?i)^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|pid-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(-partnercenter)?)$", var.partner_id))
+    error_message = "partner_id must be null, a GUID, `pid-<guid>`, or `pid-<guid>-partnercenter`."
+  }
+}
+
 # no validation: Azure validates tag limits at apply time.
 variable "common_tags" {
   description = "Additional Azure tags applied to example and module resources."
   type        = map(string)
   default     = {}
+}
+
+# no validation: the root module validates n8n_extra_ca_pem (certificates only, reserved names).
+variable "n8n_extra_ca_pem" {
+  description = "PEM-encoded CA certificate(s) n8n should trust for outbound TLS (TLS-inspecting proxy or private CA). Certificates only. Passed to the module; see https://github.com/n8n-io/terraform-azurerm-n8n/blob/main/docs/tls-proxy.md. Changing it rolls the n8n pods."
+  type        = string
+  default     = null
 }

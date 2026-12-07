@@ -97,6 +97,11 @@ run "customer_managed_cluster_plan" {
   }
 
   assert {
+    condition     = azurerm_kubernetes_cluster.existing.node_provisioning_profile[0].mode == "Manual"
+    error_message = "The stand-in cluster must send node_provisioning_profile mode Manual, required since azurerm 5.0."
+  }
+
+  assert {
     condition     = azurerm_kubernetes_cluster.existing.default_node_pool[0].upgrade_settings[0].max_surge == "10%"
     error_message = "The caller-owned AKS stand-in must declare Azure's default upgrade surge to remain idempotent after creation."
   }
@@ -104,6 +109,15 @@ run "customer_managed_cluster_plan" {
   assert {
     condition     = azurerm_application_gateway.n8n.frontend_ip_configuration[0].name == "n8n-frontend-ip"
     error_message = "This example's own standalone Application Gateway must declare its public frontend, since create_ingress = false leaves the module with no gateway of its own."
+  }
+
+  assert {
+    condition = (
+      azurerm_application_gateway.n8n.timeouts.create == null &&
+      azurerm_application_gateway.n8n.timeouts.update == null &&
+      azurerm_application_gateway.n8n.timeouts.delete == "20m"
+    )
+    error_message = "The example's gateway must bound delete to 20m and leave create/update at the provider's default, matching the module's own gateway."
   }
 
   assert {
@@ -177,6 +191,26 @@ run "customer_managed_cluster_plan" {
   # PostgreSQL, Redis, and Blob remain module-managed in this example — the
   # module call in main.tf sets no create_database, create_redis, or
   # create_blob_storage override, so all three keep their true defaults.
+
+  assert {
+    condition     = kubernetes_ingress_v1.n8n.metadata[0].annotations["appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource"] == yamldecode(kubectl_manifest.appgw_rewrite_xff.yaml_body).metadata.name
+    error_message = "Ingress n8n must reference the AzureApplicationGatewayRewrite that strips the port from X-Forwarded-For."
+  }
+
+  assert {
+    condition = (
+      yamldecode(kubectl_manifest.appgw_rewrite_xff.yaml_body).kind == "AzureApplicationGatewayRewrite" &&
+      yamldecode(kubectl_manifest.appgw_rewrite_xff.yaml_body).spec.rewriteRules[0].actions.requestHeaderConfigurations[0].actionType == "set" &&
+      yamldecode(kubectl_manifest.appgw_rewrite_xff.yaml_body).spec.rewriteRules[0].actions.requestHeaderConfigurations[0].headerName == "X-Forwarded-For" &&
+      yamldecode(kubectl_manifest.appgw_rewrite_xff.yaml_body).spec.rewriteRules[0].actions.requestHeaderConfigurations[0].headerValue == "{var_add_x_forwarded_for_proxy}"
+    )
+    error_message = "The rewrite must set X-Forwarded-For to {var_add_x_forwarded_for_proxy} so upstream proxy entries survive and the port is dropped."
+  }
+
+  assert {
+    condition     = var.partner_id == "f1198e81-0323-4ce9-9753-ed1a8c596b19"
+    error_message = "partner_id must default to n8n's Microsoft-issued Customer Usage Attribution GUID."
+  }
 }
 
 run "customer_managed_cluster_single_main_override" {
@@ -295,5 +329,117 @@ run "customer_managed_cluster_retention_overrides" {
   assert {
     condition     = output.blob_delete_retention_days == 30
     error_message = "An explicit blob_delete_retention_days override must pass through to the root module unchanged."
+  }
+}
+
+run "rejects_malformed_partner_id" {
+  command = plan
+
+  variables {
+    partner_id = "not-a-guid"
+  }
+
+  expect_failures = [var.partner_id]
+}
+
+# Explicit null on a nullable variable with a non-null default is not
+# replaced by the default, so the validation itself must accept null.
+run "accepts_partner_id_opt_out" {
+  command = plan
+
+  variables {
+    partner_id = null
+  }
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8ncmc-tls-test.vault.azure.net/secrets/n8ncmc-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_application_gateway.n8n
+    override_during = plan
+    values = {
+      id = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8ncmc-n8n-rg/providers/Microsoft.Network/applicationGateways/n8ncmc-appgw"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_tls_cert
+    override_during = plan
+    values = {
+      id = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8ncmc-n8n-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ncmc-appgw-tls"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_kubernetes_cluster.existing
+    override_during = plan
+    values = {
+      id              = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8ncmc-n8n-rg/providers/Microsoft.ContainerService/managedClusters/n8ncmc-shared-aks"
+      oidc_issuer_url = "https://oidc.prod-aks.azure.com/00000000-0000-0000-0000-000000000000/"
+      kube_config = [{
+        host                   = "https://n8ncmc-shared-aks.hcp.eastus.azmk8s.io:443"
+        client_certificate     = "ZmFrZS1jZXJ0"
+        client_key             = "ZmFrZS1rZXk="
+        cluster_ca_certificate = "ZmFrZS1jYQ=="
+        password               = "fake-password"
+        username               = "fake-username"
+      }]
+    }
+  }
+}
+
+# Uppercase input with the pid- prefix and -partnercenter suffix covers the
+# case-insensitive regex and both optional forms in one plan.
+run "accepts_partner_id_pid_partnercenter_form" {
+  command = plan
+
+  variables {
+    partner_id = "PID-F1198E81-0323-4CE9-9753-ED1A8C596B19-partnercenter"
+  }
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8ncmc-tls-test.vault.azure.net/secrets/n8ncmc-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_application_gateway.n8n
+    override_during = plan
+    values = {
+      id = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8ncmc-n8n-rg/providers/Microsoft.Network/applicationGateways/n8ncmc-appgw"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_tls_cert
+    override_during = plan
+    values = {
+      id = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8ncmc-n8n-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ncmc-appgw-tls"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_kubernetes_cluster.existing
+    override_during = plan
+    values = {
+      id              = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8ncmc-n8n-rg/providers/Microsoft.ContainerService/managedClusters/n8ncmc-shared-aks"
+      oidc_issuer_url = "https://oidc.prod-aks.azure.com/00000000-0000-0000-0000-000000000000/"
+      kube_config = [{
+        host                   = "https://n8ncmc-shared-aks.hcp.eastus.azmk8s.io:443"
+        client_certificate     = "ZmFrZS1jZXJ0"
+        client_key             = "ZmFrZS1rZXk="
+        cluster_ca_certificate = "ZmFrZS1jYQ=="
+        password               = "fake-password"
+        username               = "fake-username"
+      }]
+    }
   }
 }

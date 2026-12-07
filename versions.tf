@@ -19,8 +19,10 @@
 #   time       — the AKS API warm-up gate, the Key Vault RBAC-propagation
 #                gate, and the post-install Helm settle gate.
 #   kubectl    — the CRD-aware `kubectl_manifest.keda_trigger_authentication`
-#                resource (`hashicorp/kubernetes_manifest` cannot resolve a
-#                CRD Helm installs in the same apply — see AGENTS.md).
+#                and `kubectl_manifest.appgw_rewrite_xff` resources
+#                (`hashicorp/kubernetes_manifest` cannot resolve a CRD that
+#                Helm or the AGIC add-on installs in the same apply — see
+#                AGENTS.md).
 #
 # Sections 2–6 of the align-azure-with-aws-capabilities change move each
 # provider's resources from the two submodules into root concern files
@@ -47,6 +49,14 @@
 # leaves such an input null (for example `pg_maintenance_window`, which
 # defaults to null). CI tests this floor alongside its newer runtime.
 #
+# Raised once more to `>= 1.13`: on 1.12.x and older, `terraform test` keeps
+# about one provider plugin process alive per run block until the command
+# exits (issue #63), so the root suite's memory grows with every run and
+# will eventually exhaust a CI runner. 1.13.0 does not leak in the
+# measurements behind issue #63 and terraform-aws-n8n#183 (the upstream
+# 1.13.0 changelog does not list the fix). This matches terraform-aws-n8n's
+# floor.
+#
 # No `provider {}` blocks — provider configuration (subscription, auth,
 # kube/helm wiring against the AKS cluster this module creates) is the
 # caller's job. See `examples/small/providers.tf` (added in section 13)
@@ -54,19 +64,18 @@
 # `examples/small/providers.tf`.
 
 terraform {
-  required_version = ">= 1.12"
+  required_version = ">= 1.13"
 
   required_providers {
     azurerm = {
       source = "hashicorp/azurerm"
-      # azurerm_postgresql_flexible_server.administrator_password_wo /
-      # administrator_password_wo_version (postgres_password_write_only,
-      # issue #26) shipped in 4.21.0. The floor is 4.39.0 because before
-      # that release a pg_admin_username change sent only
-      # administrator_password, so with write-only enabled it sent an empty
-      # password (hashicorp/terraform-provider-azurerm#29475).
-      # Kept within the same 4.x major as before.
-      version = ">= 4.39.0, < 5.0.0"
+      # 5.x only: the private DNS VNet links and A record address their zone
+      # by `private_dns_zone_id`, and AKS needs `node_provisioning_profile`,
+      # neither of which 4.x accepts. The floor is 5.5.0, the first release
+      # with `azurerm_storage_account.public_network_access`; it also
+      # carries the 5.1.0 storage container state migration from 4.x.
+      # docs/upgrading-azurerm-5.md covers moving an existing deployment.
+      version = ">= 5.5.0, < 6.0.0"
     }
     kubernetes = {
       source  = "hashicorp/kubernetes"
@@ -74,7 +83,7 @@ terraform {
     }
     helm = {
       source  = "hashicorp/helm"
-      version = "~> 2.12"
+      version = "~> 3.0"
     }
     random = {
       source  = "hashicorp/random"

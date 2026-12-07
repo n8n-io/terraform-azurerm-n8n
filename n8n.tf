@@ -136,9 +136,11 @@ resource "kubernetes_secret" "n8n_redis" {
 }
 
 # Gated to zero when n8n_license_key_secret_ref selects a caller-managed
-# Secret instead.
+# Secret instead, or when n8n_license_cert_secret_ref selects the offline
+# N8N_LICENSE_CERT path (rendered through config.extraEnv instead — see
+# local.n8n_license_cert_env).
 resource "kubernetes_secret" "n8n_license" {
-  count = local.n8n_license_key_uses_secret_ref ? 0 : 1
+  count = (local.n8n_license_key_uses_secret_ref || local.n8n_license_uses_cert) ? 0 : 1
 
   metadata {
     name      = "n8n-license-secret"
@@ -186,11 +188,37 @@ resource "kubernetes_secret" "n8n_task_runners" {
   depends_on = [kubernetes_namespace.n8n]
 }
 
+# Caller-supplied extra CA (n8n_extra_ca_pem). Public certificates only.
+resource "kubernetes_secret_v1" "n8n_ca_bundle" {
+  count = local.n8n_extra_ca_enabled ? 1 : 0
+
+  metadata {
+    name      = local.n8n_extra_ca_secret_name
+    namespace = local.n8n_namespace
+  }
+
+  data = {
+    "ca.crt" = trimspace(var.n8n_extra_ca_pem)
+  }
+
+  # Deliberately no create_before_destroy, unlike terraform-aws-n8n.
+  # Terraform propagates create_before_destroy to every dependency and stores
+  # it in state, and this Secret depends (through kubernetes_namespace.n8n and
+  # time_sleep.aks_api_warmup) on the AKS cluster and node pools. A forced
+  # replacement of any of those fixed-name resources would then try to create
+  # the new one first and fail on the name, for every caller, even with
+  # n8n_extra_ca_pem unset. The cost of leaving it off: setting the input back
+  # to null deletes this Secret before the Helm update removes the mount, so
+  # old pods can log FailedMount until they are replaced (docs/tls-proxy.md).
+
+  depends_on = [kubernetes_namespace.n8n]
+}
+
 # ── Helm release ──────────────────────────────────────────────────────────────
-# The chart is pinned to 1.14.0 (see var.n8n_chart_version for the delta
-# since 1.11.0). The application and task-runner images are pinned to one n8n
-# version so storage and runner protocol changes cannot drift between pod
-# families. Explicit multiMain.setup, wait, atomic, cleanup, and timeout
+# The chart is pinned to 1.16.0 (see var.n8n_chart_version for the delta
+# since 1.11.0). The application and task-runner images share one n8n
+# version, n8n_image_tag when set, else the chart's appVersion, so storage and
+# runner protocol changes cannot drift between pod families. Explicit multiMain.setup, wait, atomic, cleanup, and timeout
 # settings preserve the migration-leader and rollback safeguards from the
 # former workload tier.
 resource "helm_release" "n8n" {
@@ -206,19 +234,27 @@ resource "helm_release" "n8n" {
 
   values = [yamlencode(merge({
     image = merge(
-      { tag = var.n8n_image_tag },
+      var.n8n_image_tag == null ? {} : { tag = var.n8n_image_tag },
       var.n8n_image_repository == null ? {} : { repository = var.n8n_image_repository },
     )
 
-    license = {
-      enabled = true
-      existingSecret = {
-        name = local.n8n_license_secret_name
-        key  = local.n8n_license_secret_key
-      }
-    }
+    # license.enabled stays true on the cert path too: the chart also gates
+    # N8N_MULTI_MAIN_SETUP_ENABLED on license.enabled (not on which credential
+    # backs it), so turning it off would silently break multi-main leader
+    # election. existingSecret is omitted on the cert path because the chart's
+    # license helper only ever maps it to N8N_LICENSE_ACTIVATION_KEY, never
+    # N8N_LICENSE_CERT (local.n8n_license_cert_env renders that entry instead).
+    license = merge(
+      { enabled = true },
+      local.n8n_license_uses_cert ? {} : {
+        existingSecret = {
+          name = local.n8n_license_secret_name
+          key  = local.n8n_license_secret_key
+        }
+      },
+    )
 
-    # spec.replicas ownership differs per Deployment on chart 1.14.0:
+    # spec.replicas ownership differs per Deployment on chart 1.16.0:
     # - main: the chart renders it unconditionally (multiMain.replicas or
     #   replicaCount, selected by multiMain.enabled), so it is set to the HPA
     #   floor and a Helm upgrade at the floor never scales main down first.
@@ -485,6 +521,9 @@ resource "helm_release" "n8n" {
             } : {},
           ),
         ) : {},
+        # Offline license activation (issue #24). Empty unless
+        # n8n_license_cert_secret_ref is set; see local.n8n_license_cert_env.
+        local.n8n_license_cert_env,
         var.n8n_metrics_enabled ? {
           N8N_METRICS = "true"
         } : {},
@@ -539,6 +578,10 @@ resource "helm_release" "n8n" {
         # over the _FILE variant wherever it appears, which is why
         # n8n_extra_env rejects both names while this entry is active.
         { for e in local.n8n_credentials_overwrite_env : e.name => e.value },
+        # Trust bundle for a TLS-intercepting proxy or private CA. The
+        # volume and mount come from locals.tf; the name is rejected in
+        # every extra_env input while n8n_extra_ca_pem is set.
+        { for e in local.n8n_extra_ca_env : e.name => e.value },
         # Worker pools (n8n alpha). The feature is inert unless this is set
         # on the mains, which resolve a project's pool and enqueue to it,
         # as well as the workers, which read N8N_WORKER_POOL_NAME. Webhook
@@ -632,7 +675,7 @@ resource "helm_release" "n8n" {
       # image block above, so the chart's default n8nio/runners repository
       # stays the default for every caller who has not mirrored it.
       image = merge(
-        { tag = coalesce(var.n8n_task_runner_image_tag, var.n8n_image_tag) },
+        var.n8n_task_runner_image_tag == null && var.n8n_image_tag == null ? {} : { tag = coalesce(var.n8n_task_runner_image_tag, var.n8n_image_tag) },
         var.n8n_task_runner_image_repository == null ? {} : { repository = var.n8n_task_runner_image_repository },
       )
       authToken = {
@@ -698,7 +741,14 @@ resource "helm_release" "n8n" {
         ]
       }
     }
-  }))]
+    },
+    # Forced-rollout annotations (local.n8n_pod_annotations). The chart merges
+    # podAnnotations into every pod template but does not document the key in
+    # values.yaml; verified against the pinned chart and the worker-pools
+    # preview. Merged only when non-empty so a default deployment renders
+    # byte-identical values and sees no Helm diff.
+    length(local.n8n_pod_annotations) > 0 ? { podAnnotations = local.n8n_pod_annotations } : {},
+  ))]
 
   lifecycle {
     # A hard stop rather than a check: a chart that predates
@@ -723,6 +773,7 @@ resource "helm_release" "n8n" {
     azurerm_federated_identity_credential.n8n_workload,
     kubernetes_service_account_v1.n8n,
     kubernetes_secret.n8n_task_runners,
+    kubernetes_secret_v1.n8n_ca_bundle,
     # n8n only exits on an Azure connection failure while Azure is a write
     # mode; for azure_blob_retain_read_access it logs nothing and starts
     # without the Azure reader. Create the grant before the release rolls
@@ -779,10 +830,13 @@ check "log_streaming_destinations_require_managed_by_env" {
 # set, the sidecar no longer pulls n8nio/runners, so this message would name the
 # wrong image; custom_task_runner_repository_needs_an_explicit_tag covers that
 # case instead, and the two never fire together. Same split as
-# terraform-aws-n8n.
+# terraform-aws-n8n. With n8n_image_tag null the runner inherits the chart's
+# appVersion, which n8nio/runners publishes, and
+# custom_image_repository_needs_an_explicit_tag reports the missing tag
+# instead, so this one stays quiet.
 check "custom_image_tag_needs_a_task_runner_tag" {
   assert {
-    condition = var.n8n_image_repository != null ? (
+    condition = var.n8n_image_repository != null && var.n8n_image_tag != null ? (
       var.n8n_task_runners_enabled ? (
         var.n8n_task_runner_image_repository == null ? var.n8n_task_runner_image_tag != null : true
       ) : true
@@ -791,24 +845,48 @@ check "custom_image_tag_needs_a_task_runner_tag" {
   }
 }
 
-# A runner mirror with no explicit tag inherits n8n_image_tag. That is fine
-# when the mirror publishes that tag, so this is a warning, not a validation:
-# a hard rule would reject a valid mirror that carries the inherited tag.
+# A runner mirror with no explicit tag inherits n8n_image_tag, or the chart's
+# appVersion when that is also null. That is fine when the mirror publishes
+# that tag, so this is a warning, not a validation: a hard rule would reject a
+# valid mirror that carries the inherited tag.
 check "custom_task_runner_repository_needs_an_explicit_tag" {
   assert {
     condition = var.n8n_task_runner_image_repository != null ? (
       var.n8n_task_runners_enabled ? var.n8n_task_runner_image_tag != null : true
     ) : true
-    error_message = "n8n_task_runner_image_repository is set but n8n_task_runner_image_tag is null, so the runner sidecar's tag falls back to n8n_image_tag (${var.n8n_image_tag}). If that tag does not exist in ${coalesce(var.n8n_task_runner_image_repository, "the runner repository")}, every pod carrying a runner sidecar fails with ImagePullBackOff and the Helm release rolls back. Set n8n_task_runner_image_tag to a tag that exists in this repository. Ignore this warning only if the repository publishes the inherited tag."
+    error_message = "n8n_task_runner_image_repository is set but n8n_task_runner_image_tag is null, so the runner sidecar's tag falls back to n8n_image_tag (${coalesce(var.n8n_image_tag, "null, so the chart's appVersion")}). If that tag does not exist in ${coalesce(var.n8n_task_runner_image_repository, "the runner repository")}, every pod carrying a runner sidecar fails with ImagePullBackOff and the Helm release rolls back. Set n8n_task_runner_image_tag to a tag that exists in this repository. Ignore this warning only if the repository publishes the inherited tag."
+  }
+}
+
+# A mirrored application image with no tag gets the chart's own default tag
+# appended, which moves with n8n_chart_version and may not exist in the
+# mirror. Ported from terraform-aws-n8n.
+check "custom_image_repository_needs_an_explicit_tag" {
+  assert {
+    condition     = var.n8n_image_repository == null || var.n8n_image_tag != null
+    error_message = "n8n_image_repository is set but n8n_image_tag is null, so the chart appends its own default tag (its appVersion on upstream charts from 1.12.0, such as 2.43.5 for chart 1.16.0). That tag moves with n8n_chart_version, and the repository must already carry it, or every n8n pod fails with ImagePullBackOff and the Helm release rolls back. Pin n8n_image_tag to a tag the repository publishes."
+  }
+}
+
+# With n8n_image_tag null, the 2.19.0 and 2.29.0 floors in variables.tf and
+# the WEBHOOK_URL cut-over (locals.tf) trust the chart's appVersion only on a
+# verified chart (local.n8n_chart_default_image_current). Anywhere else the
+# running version is unknown at plan time, so warn whether or not a
+# floor-gated feature is on: Azure Blob mode is the default, and a floating
+# stable tag also means unreviewed database migrations on every pod restart.
+check "n8n_image_version_is_known" {
+  assert {
+    condition     = !local.n8n_image_version_unknown
+    error_message = "n8n_image_tag is null and n8n_chart_version \"${var.n8n_chart_version}\" from ${var.n8n_chart_repository} is not an upstream numbered chart at 1.12.0 or later, so the pods run whatever tag that chart defaults to (charts before 1.12.0 and the worker-pools preview use the floating stable tag). The plan cannot check the n8n 2.29.0 floor (Azure Blob modes) or the 2.19.0 floor (n8n_log_streaming_managed_by_env), and WEBHOOK_URL is rendered next to N8N_WEBHOOK_URL in case the image predates 2.30.0. Pin n8n_image_tag to the version that chart runs."
   }
 }
 
 check "task_runner_image_tag_matches_application_version" {
   assert {
     condition = var.n8n_task_runner_image_tag == null ? true : (
-      var.n8n_task_runner_image_tag == join(".", regex("^([0-9]+)\\.([0-9]+)\\.([0-9]+)", var.n8n_image_tag))
+      var.n8n_image_tag == null ? false : var.n8n_task_runner_image_tag == join(".", regex("^([0-9]+)\\.([0-9]+)\\.([0-9]+)", var.n8n_image_tag))
     )
-    error_message = "n8n_task_runner_image_tag does not match the semantic n8n version at the start of n8n_image_tag. Runner and application protocols are versioned together; use the underlying application version without a custom image suffix."
+    error_message = "n8n_task_runner_image_tag does not match the semantic n8n version at the start of n8n_image_tag. Runner and application protocols are versioned together; use the underlying application version without a custom image suffix. With n8n_image_tag null the application follows the chart's appVersion, which this check cannot compare, while the runner stays pinned across chart bumps; pin n8n_image_tag too, or clear the runner tag."
   }
 }
 
@@ -898,4 +976,54 @@ resource "time_sleep" "n8n_helm_settle" {
   create_duration = "${var.n8n_helm_post_install_settle_seconds}s"
 
   depends_on = [helm_release.n8n]
+}
+
+# ── Pod disruption budgets ────────────────────────────────────────────────────
+# The chart (checked on 1.16.0) renders a budget for the main pods only, so the
+# webhook processors and the default worker get theirs here, selecting the
+# labels the chart puts on those Deployments' pods. maxUnavailable = 1, not
+# minAvailable: minAvailable = 1 on a one-replica Deployment (the default
+# worker floor) would block every voluntary eviction and stall AKS node-image
+# upgrades and autoscaler scale-downs. Referencing helm_release.n8n.name orders
+# each budget after the release on create and before it on destroy.
+resource "kubernetes_pod_disruption_budget_v1" "n8n_webhook" {
+  count = var.n8n_webhook_pdb_enabled ? 1 : 0
+
+  metadata {
+    name      = "n8n-webhook-processor"
+    namespace = local.n8n_namespace
+  }
+
+  spec {
+    max_unavailable = "1"
+
+    selector {
+      match_labels = {
+        "app.kubernetes.io/name"      = "n8n"
+        "app.kubernetes.io/component" = "webhook-processor"
+        "app.kubernetes.io/instance"  = helm_release.n8n.name
+      }
+    }
+  }
+}
+
+resource "kubernetes_pod_disruption_budget_v1" "n8n_worker" {
+  count = var.n8n_worker_pdb_enabled ? 1 : 0
+
+  metadata {
+    name      = "n8n-worker"
+    namespace = local.n8n_namespace
+  }
+
+  spec {
+    max_unavailable = "1"
+
+    selector {
+      match_labels = {
+        "app.kubernetes.io/name"      = "n8n"
+        "app.kubernetes.io/component" = "worker"
+        "app.kubernetes.io/instance"  = helm_release.n8n.name
+      }
+    }
+  }
 }

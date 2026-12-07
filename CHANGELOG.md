@@ -57,6 +57,141 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
     liveness probe — see `docs/upgrading-n8n.md` and `AGENTS.md`'s
     "Chart 2.0 adoption" section.
 
+
+## [0.2.0] - 2026-11-12
+
+This release adds opt-in AKS network, identity, and Key Vault controls,
+caller-supplied private DNS zones, a write-only PostgreSQL password path,
+PostgreSQL certificate verification, offline license activation, a
+private-mirror path for the n8n chart and images, a custom CA bundle for
+outbound TLS, and PodDisruptionBudgets for webhook processors and workers.
+It also moves every provider and chart pin to its current major or minor
+version. 0.2.0 is a minor release because several changes break existing
+callers.
+
+**Breaking changes.** Read each linked entry before upgrading from 0.1.0:
+
+- Terraform `>= 1.13` (was `>= 1.9`).
+- `hashicorp/azurerm` `>= 5.5.0, < 6.0.0` in the root and every example
+  (was `~> 4.0`). The TLS helper modules accept `>= 4.0, < 6.0.0`. Follow
+  [`docs/upgrading-azurerm-5.md`](./docs/upgrading-azurerm-5.md). The
+  intermediate `>= 4.39.0` and `>= 4.75.0` floors in the entries below were
+  never released.
+- `hashicorp/helm` `~> 3.0` (was `~> 2.12`), with new provider and
+  `helm_release` syntax in your own configuration.
+- `vancluever/acme` `~> 3.0` for `modules/tls-letsencrypt` (was `~> 2.16`).
+  Apply once with acme `3.1.0` before moving to a later 3.x release, or the
+  certificate is replaced.
+- `n8n_image_tag` defaults to `null` (was `"2.35.0"`), so the chart's
+  `appVersion` runs. Pin `n8n_image_tag = "2.35.0"` before upgrading to
+  keep your current n8n version.
+- `n8n_available_binary_data_modes` is removed in favor of
+  `azure_blob_retain_read_access`. It is kept for this release only, so
+  that a configuration that still sets it fails with a migration message.
+- `modules/tls-self-signed` replaces `validity_period_hours` with
+  `validity_in_months`.
+- `appgw_frontend_mode = "internal"` requires `appgw_private_ip_address`.
+
+**Default changes that touch running infrastructure.** Unless you pin the
+old value, the first apply after upgrading changes:
+
+- The n8n chart from `1.13.0` to `1.16.0`, and with the new `n8n_image_tag`
+  default, n8n itself to the chart's `appVersion` (`2.43.5`). This crosses
+  n8n's forward-only database migrations.
+- The KEDA chart from `2.15.0` to `2.21.0`, which fixes the critical
+  CVE-2026-77524 (see Security).
+- AKS from Kubernetes `1.35` to `1.36`, for a module-managed cluster
+  (`create_aks = true`) that does not pin `aks_kubernetes_version`.
+  Verification-required (see [`docs/versioning.md`](./docs/versioning.md)).
+  With the new `aks_node_pools_follow_cluster_version` default (`true`),
+  both node pools follow the control plane, so the upgrade drains and
+  replaces every node, and a cluster whose pools lag behind its control
+  plane plans that node upgrade even without a version change. With
+  `aks_node_pools_follow_cluster_version = false` only the control plane
+  moves. With `create_aks = false` the module does not upgrade your
+  cluster.
+- The managed Redis eviction policy from `VolatileLRU` to `NoEviction`.
+- New PodDisruptionBudgets for the webhook-processor and worker
+  Deployments, which conflict with any budget you already own for them.
+- The Blob role assignment, which is removed when no Azure storage mode
+  is in use and `azure_blob_retain_read_access` is `false`. Set it to
+  `true` to keep read access to objects already stored in Azure.
+
+Back up Terraform state before the first `terraform init -upgrade`: the
+azurerm 5.x and helm 3.x state upgrades are one-way. To keep the
+Kubernetes and node upgrades in their own change window on a
+module-managed cluster, pin `aks_kubernetes_version` to the value it is
+configured with now (`"1.35"` if you used the 0.1.0 default) for the
+first apply, and set
+`aks_node_pools_follow_cluster_version = false` if your node pools lag
+behind the control plane. Remove both in a separate apply.
+
+The entries below were written as each change merged. Where a later entry
+supersedes an earlier one, the later entry and this summary apply.
+
+### Added
+
+- Every example sets the azurerm provider's `partner_id` from a new
+  `partner_id` variable for Azure Customer Usage Attribution, the Azure
+  counterpart of `terraform-aws-n8n`'s partner tag. It defaults to n8n's
+  Microsoft-issued tracking GUID; set `partner_id = null` to opt out (the
+  provider then falls back to `ARM_PARTNER_ID`, and with neither set to
+  HashiCorp's own Terraform partner ID unless `disable_terraform_partner_id`
+  is true). A non-null default overrides `ARM_PARTNER_ID`. Microsoft does
+  not share attribution data with partners; see the README section for the
+  customer notice. The module itself has no attribution input because it
+  configures no providers. Confirmed live: every Azure Resource Manager
+  request of an `examples/small` apply carried `pid-<guid>` in the provider
+  user agent. No node launch-template tagging is needed: AKS applies cluster
+  `tags` to the node resource group's resources and a node pool's own `tags`
+  to its VM scale set. The live run confirmed this for the node resource
+  group and the `n8nuser` pool only; it found the system pool untagged,
+  which the fix below addresses (system pool not yet confirmed live). See `openspec/changes/add-azure-partner-attribution/`.
+
+- `n8n_extra_ca_pem` (default `null`): trust a private or TLS-intercepting
+  proxy CA for n8n's outbound TLS. The PEM is stored in a module-managed
+  Secret, mounted read-only at `/etc/n8n-certs/ca-bundle.crt` on the main,
+  worker, and webhook-processor pods, and `NODE_EXTRA_CA_CERTS` points at it.
+  Certificates only (a private key is rejected at plan time).
+  `NODE_EXTRA_CA_CERTS` is rejected in the extra-env inputs only while this
+  is set. Changing the PEM rolls every n8n pod through a `checksum/extra-ca`
+  pod annotation. Unlike `terraform-aws-n8n`, the Secret has no
+  `create_before_destroy`, because Terraform would propagate it to the
+  namespace, AKS cluster, and node pools; setting the input back to `null`
+  can briefly log `FailedMount` on old pods (see `docs/tls-proxy.md`). The
+  task-runner sidecars are not covered. Ported from
+  `terraform-google-n8n` #48; `n8n_proxy_hops` already existed here.
+- `docs/tls-proxy.md`: outbound, inbound, and combined proxy setups.
+- Examples pass `n8n_extra_ca_pem` and `n8n_extra_env` through (ported from
+  `terraform-google-n8n` #49).
+- README Prerequisites now state that the applying identity needs permission
+  to create role assignments (`Owner`, `User Access Administrator`, or
+  `Role Based Access Control Administrator`); `Contributor` alone fails with
+  `AuthorizationFailed ... roleAssignments/write`. Found during live
+  validation; the requirement predates `n8n_extra_ca_pem`.
+- `n8n_webhook_pdb_enabled` and `n8n_worker_pdb_enabled` (both default `true`)
+  create PodDisruptionBudgets with `maxUnavailable = 1` for the
+  webhook-processor and default worker Deployments. The n8n chart (checked on
+  1.16.0) renders a budget for the main pods only, so a voluntary node drain
+  (AKS node-image or Kubernetes upgrade, cluster-autoscaler scale-down) could
+  stop every webhook processor at once. Port of `terraform-aws-n8n` #205.
+  `maxUnavailable` rather than `minAvailable`, so a one-replica worker never
+  blocks a drain; that also means the worker budget protects nothing until
+  KEDA runs two or more workers. `n8n_worker_pools` pods carry
+  `component: worker-group` and are not covered. Existing deployments gain
+  both budgets on the next apply (two new resources, no Helm diff). Set either
+  to `false` to manage your own.
+
+  **Upgrade note:** before upgrading, run `kubectl get pdb -n <namespace> -o yaml`
+  (namespace `n8n` unless you changed `n8n_namespace`). If a budget you already
+  own selects the webhook-processor or worker pods, Kubernetes rejects every
+  eviction of those pods once a second budget selects them, so node drains,
+  cluster-autoscaler scale-downs, and AKS upgrades stall or fail. If a budget
+  you own is named `n8n-webhook-processor` or `n8n-worker`, the apply fails
+  with "already exists". In either case set the matching
+  `n8n_webhook_pdb_enabled` or `n8n_worker_pdb_enabled` to `false`, or delete
+  your own budget before applying.
+
 - Seven opt-in AKS network and identity inputs, all defaulting to the
   module's current behavior so an existing caller sees no plan diff
   ([#28](https://github.com/n8n-io/terraform-azurerm-n8n/issues/28)):
@@ -413,8 +548,218 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   is documented in the new [`docs/sandbox.md`](./docs/sandbox.md),
   alongside a cheaper single-main sandbox profile built from existing
   inputs ([#30](https://github.com/n8n-io/terraform-azurerm-n8n/issues/30)).
+- `n8n_license_cert_secret_ref` supports offline license activation
+  (`N8N_LICENSE_CERT`) for air-gapped or egress-restricted clusters that
+  cannot reach n8n's license server. It is mutually exclusive with
+  `n8n_license_key` and `n8n_license_key_secret_ref` — exactly one of the
+  three must be set. The certificate renders through the shared
+  `config.extraEnv` list as a `secretKeyRef`, not through the chart's
+  `license.existingSecret` block, which only ever maps to
+  `N8N_LICENSE_ACTIVATION_KEY`. `license.enabled` stays `true` on this path
+  because the chart also gates `N8N_MULTI_MAIN_SETUP_ENABLED` on
+  `license.enabled`, not on which credential backs it. The Secret name must
+  be a valid Kubernetes Secret name and the key a valid Secret key; both are
+  checked at plan time. The certificate must match n8n's instance ID; pin it
+  with `N8N_INSTANCE_ID` through `n8n_extra_env` rather than changing the
+  encryption key. `examples/small` passes `n8n_license_cert_secret_ref` and
+  `n8n_extra_env` through, and its `n8n_license_key` is now nullable (default
+  `null`) so the example can select the certificate path. See ["Offline license
+  activation"](./README.md#offline-license-activation)
+  ([#24](https://github.com/n8n-io/terraform-azurerm-n8n/issues/24)).
 
 ### Changed
+
+- **AKS node pools now follow `aks_kubernetes_version`**
+  ([#85](https://github.com/n8n-io/terraform-azurerm-n8n/issues/85)).
+  Minor-required (see [`docs/versioning.md`](./docs/versioning.md)). The
+  new `aks_node_pools_follow_cluster_version` input (default `true`) sets
+  `orchestrator_version` on both node pools (`system` and `n8nuser`) to
+  `aks_kubernetes_version`, passed through verbatim. Before, neither pool
+  set it, so a version change upgraded only the control plane and the
+  nodes stayed on their old version until someone ran
+  `az aks nodepool upgrade`. **Upgrade note:** a version change now
+  upgrades the control plane first and then each pool in place, in the
+  same apply (the provider upgrades the default pool after the control
+  plane, and the `n8n_user` pool references the cluster, so Terraform
+  upgrades it last). AKS surge-upgrades each pool: it adds
+  `aks_node_upgrade_max_surge` extra nodes per pool at a time (an integer is
+  used as is; a percentage is rounded up against the pool's node count, so
+  the default `10%` is one node for pools of 1 to 10 nodes, and the pools
+  upgrade one after the other, so keep vCPU quota headroom for that many
+  extra nodes of the larger pool's VM size),
+  then cordons, drains, and replaces every node, so n8n pods restart. With
+  `n8n_main_hpa_min_replicas = 1` the editor is briefly unavailable. A
+  minor alias such as `1.36` resolves to the latest GA patch at upgrade
+  time; a later patch release neither upgrades the nodes nor changes the
+  plan. A cluster whose pools already run the cluster's version plans no change
+  when the version does not change (a pool created without
+  `orchestrator_version` already stores the cluster's `kubernetes_version`).
+  A pool upgraded out of band to a specific patch (for example `1.36.4`)
+  plans a one-time in-place `orchestrator_version` change to the alias
+  (`1.36`), which AKS does not treat as an upgrade, so no node is drained.
+  **A cluster whose control plane was upgraded earlier with the pools left
+  behind, as every earlier version of this module left them, plans the two
+  pool upgrades on the first apply with this change, even though
+  `aks_kubernetes_version` did not change, and that upgrade drains every
+  node.** Compare the cluster and pool versions first (`az aks show` and
+  `az aks nodepool list`), or set the input to `false` before applying.
+  Observed live on 2026-10-14 (`examples/small`, `swedencentral`, 1.35 to
+  1.36): the plan was the two in-place updates above, the apply took
+  21m52s (control plane, then the system pool, then `n8nuser`), each pool
+  grew by one surge node, `/readyz` and HTTPS `/healthz` never failed in
+  169 samples, one main pod stayed ready, the single worker was
+  unavailable for about 100 seconds, every node ended on `v1.36.4`, and
+  the next plans were clean. Set `aks_node_pools_follow_cluster_version = false` to keep the
+  control-plane-only behavior and upgrade the pools out of band; switching
+  to `false` plans no change. With `create_aks = false` the input has no
+  effect, and `false` triggers the non-failing
+  `check.aks_tuning_requires_module_managed_aks` warning. `examples/small`
+  passes the input through, so its `false` path can be tested live. See
+  [`docs/troubleshooting.md`](./docs/troubleshooting.md#changing-aks_kubernetes_version-upgrades-the-control-plane-and-both-node-pools).
+- **Breaking: the `hashicorp/helm` provider requirement is now `~> 3.0`**
+  (was `~> 2.12`; 3.3.0 is locked) in the root module,
+  `modules/controllers`, and every example, so the weekly drift report
+  ([#57](https://github.com/n8n-io/terraform-azurerm-n8n/issues/57)) is
+  current. Minor-required (see [`docs/versioning.md`](./docs/versioning.md)).
+  The 3.x provider moved to the Terraform Plugin Framework, which turns
+  blocks into attributes. **Upgrade note:** before `terraform init
+  -upgrade`, widen any `helm` constraint you declare to `~> 3.0` and change
+  your `provider "helm"` configuration from `kubernetes { ... }` to
+  `kubernetes = { ... }` (and a nested `exec { ... }` to `exec = { ... }`;
+  `registry { ... }` blocks become `registries = [{ ... }]`). Your own
+  `helm_release` resources need `set = [{ name = ..., value = ... }]`
+  instead of `set { ... }` blocks (likewise `set_list` and
+  `set_sensitive`), `postrender = { ... }` instead of a block, and
+  `metadata.<field>` instead of `metadata[0].<field>`. The module's own
+  `n8n_helm_release_revision` output now reads `metadata.revision`; its
+  value does not change. Every example's `providers.tf` uses the new
+  syntax, and `examples/split-ingress`, `examples/customer-managed-cluster`,
+  and `examples/customer-managed-everything` convert their AGIC `set`
+  blocks. No state step is needed: the 3.x provider upgrades each
+  `helm_release` from the 2.x schema on the first plan (`UpgradeState
+  Triggered` warning). That first plan shows every `helm_release` updated
+  in place (never replaced): `metadata` and `id` become
+  `(known after apply)`, `postrender`, `set_list`, `set_sensitive`, and
+  `set_wo_revision` go to null, `upgrade_install` goes from null to
+  `false`, and `set` goes from `[]` to null (or, for a release with `set`
+  entries, they are reordered from 2.x's sorted order to configuration
+  order). The apply runs one Helm upgrade per release with unchanged
+  values, which raises each revision by one and should not roll any pod.
+  The following plan is clean. The state upgrade is one-way: the 2.x
+  provider cannot read 3.x state, and only restoring a backup taken before
+  the first 3.x apply goes back. Back up state first, and decide before
+  that apply: callers who must stay on helm provider 2.x should pin this
+  module to `0.1.x` before upgrading (`version = "~> 0.1.0"` with the
+  registry source, or `?ref=0.1.0` with the Git source). Exception for
+  callers' own `helm_release` resources (the module and examples set
+  neither): helm provider 3.3.0 bug
+  [hashicorp/terraform-provider-helm#1695](https://github.com/hashicorp/terraform-provider-helm/issues/1695)
+  fails the first plan with "Provider produced invalid plan" for a
+  `keyring` argument while `verify` is false (the default), and for
+  `description = ""` when the 2.x state holds no description. Remove those
+  arguments before the first 3.x plan and leave them out until an upstream
+  fix (#1714 or #1739) is released. A non-empty `description`, and a
+  `keyring` with `verify = true`, are not affected; keep a keyring that
+  chart signature verification needs. See
+  [README.md, Moving the helm provider from 2.x to 3.x](./README.md#moving-the-helm-provider-from-2x-to-3x).
+
+- **Breaking: `modules/tls-letsencrypt` requires the `vancluever/acme`
+  provider `~> 3.0`** (was `~> 2.16`; latest is `3.2.1`)
+  ([#57](https://github.com/n8n-io/terraform-azurerm-n8n/issues/57)). A
+  calling root that pins acme `2.x` must widen its constraint; with an
+  existing 2.x certificate, follow the upgrade note below before widening
+  it to `~> 3.0`. The `provider "acme"` block and every module
+  input are unchanged. Of the 3.0 breaking changes, only the `key_type`
+  rename (`2048` to `RSA2048`) touches this module; it never set
+  `disable_complete_propagation` (now `disable_authoritative_propagation`),
+  and it uses the `azuredns` DNS-01 provider, not the `azure` one lego v5
+  removed. The module now sets `key_type = "RSA2048"`, the provider's own
+  default, so the issued key stays RSA 2048 if that default changes again.
+  **Upgrade note:** acme `3.1.1` and later cannot migrate an
+  `acme_certificate` stored by 2.x. Upgrading straight to them makes the
+  next plan replace the certificate (`key_type = "2048" -> "RSA2048"`),
+  which revokes it, orders a new one against Let's Encrypt's rate limits,
+  and imports a new Key Vault version, which the Application Gateway
+  listener follows on the next apply.
+  Pin acme `3.1.0` in the calling root (`3.0.0` and `3.0.1` also carry the
+  migration; one apply with any one of them is enough), then widen the pin; see
+  [`modules/tls-letsencrypt/README.md`](./modules/tls-letsencrypt/README.md#upgrading-from-acme-provider-2x).
+  New deployments are not affected.
+- **Breaking (minor-required): the `azurerm` provider requirement is now
+  `>= 5.5.0, < 6.0.0`** (was `>= 4.39.0, < 5.0.0` in the root and
+  `>= 4.75.0, < 5.0.0` in the examples; locks resolve `5.9.0`;
+  [#57](https://github.com/n8n-io/terraform-azurerm-n8n/issues/57)). No
+  configuration works on both majors, so move the module and the provider
+  together. 5.5.0 is the first release with
+  `azurerm_storage_account.public_network_access`. The module now addresses
+  its private DNS VNet links and the private DNS A record by
+  `private_dns_zone_id` (the A record's zone ID is rebuilt the way 4.x
+  stored it: the provider's subscription ID when the zone ID's subscription
+  matches it ignoring case, and the zone name lowercased; a zone ID that
+  names a different subscription now targets that subscription, where 4.x
+  always wrote into the provider's subscription, so records 4.x created for
+  such a zone ID are replaced), sets AKS
+  `node_provisioning_profile { mode = "Manual" }` (required in 5.0), uses
+  `public_network_access = "Disabled"` on the storage account, ignores PostgreSQL `storage_type`
+  (new in 5.4.0, ForceNew with no state migration: a refreshed plan fills it
+  in from Azure, but a `-refresh=false` plan would otherwise plan a
+  replacement that destroys the database), and pins
+  the WAF policy's `file_upload_enforcement = false`, the value 4.x always
+  sent. The examples make the same changes to the resources they own, use
+  the subnet `service_endpoint` block, and list
+  `resource_providers_to_register` because 5.x registers no resource
+  providers by default. `modules/tls-letsencrypt` and
+  `modules/tls-self-signed` accept `>= 4.0, < 6.0.0`. **Upgrade steps:**
+  back up state (`terraform state pull`), since 4.x cannot read state 5.x
+  writes; allow `>= 5.5.0, < 6.0.0` in your root and run `terraform init
+  -upgrade`; register the resource providers listed in the examples (or set
+  `resource_provider_registrations = "legacy"`) on a fresh subscription;
+  fix your own azurerm resources against the provider's 5.0 upgrade guide;
+  then run `terraform plan` with a normal refresh. Never use
+  `-refresh=false` for this plan: without a refresh, every private DNS link
+  (and any private DNS A record) shows as replaced, because the new
+  `private_dns_zone_id` is only filled in from Azure on refresh. The
+  refreshed plan shows no such replacement. The expected plan is no
+  changes, or one in-place AKS update; do not apply anything that replaces
+  a resource. See
+  [docs/upgrading-azurerm-5.md](./docs/upgrading-azurerm-5.md) for the
+  expected plan per resource and a live checklist.
+
+- **Breaking: `n8n_image_tag` now defaults to `null`** (was `"2.35.0"`),
+  matching terraform-aws-n8n and terraform-google-n8n
+  ([#57](https://github.com/n8n-io/terraform-azurerm-n8n/issues/57)). With
+  a null tag the module sends no `image.tag` (and no
+  `taskRunners.image.tag`), so the chart's own default runs: its
+  `appVersion` on upstream charts from `1.12.0` (`2.41.4` at chart
+  `1.14.0`, `2.42.4` at `1.15.0`). A later `n8n_chart_version` bump
+  therefore also upgrades n8n for unpinned callers. **Upgrade note:** a
+  caller that relied on the old default moves from n8n `2.35.0` to the
+  chart's appVersion on the next apply. That crosses n8n's forward-only
+  database migrations, and `atomic = true` rolls back Kubernetes objects,
+  not migrations. To keep the current version, set
+  `n8n_image_tag = "2.35.0"` before upgrading the module, then follow
+  [docs/upgrading-n8n.md](./docs/upgrading-n8n.md#moving-to-the-chart-default-image-tag).
+  A caller that already pins `n8n_image_tag` renders byte-identical values.
+  The 2.19 and 2.29 floors and the `WEBHOOK_URL` cutover treat a null tag
+  on an upstream numbered chart at `1.12.0` or later as current
+  (`local.n8n_chart_default_image_current`, the AWS sibling's predicate
+  plus a prerelease exclusion). On any other chart (older, prerelease
+  including the worker-pools preview, or a custom `n8n_chart_repository`),
+  the new `check.n8n_image_version_is_known` warns, `WEBHOOK_URL` is still
+  rendered, and `n8n_worker_pools` fails the plan until the tag is pinned.
+  New warning: `check.custom_image_repository_needs_an_explicit_tag`, for
+  `n8n_image_repository` with a null tag (ported from terraform-aws-n8n).
+  `check.custom_image_tag_needs_a_task_runner_tag` now fires only with an
+  explicit tag. `check.task_runner_image_tag_matches_application_version`
+  now warns when the runner tag is pinned but the application tag is null.
+  New root output `n8n_image_tag` reports the tag sent (null when the
+  chart's default runs). `examples/small`, `examples/medium`, and
+  `examples/large` gain an `n8n_image_tag` passthrough (default null) so
+  production callers can pin the version there.
+  `tests/scripts/check-n8n-chart.sh` now asserts the pinned chart's
+  `appVersion` is a concrete version at or above `2.39.0` and that the
+  default fixture renders `docker.n8n.io/n8nio/n8n:<appVersion>` and
+  `n8nio/runners:<appVersion>`.
 
 - **Breaking: `n8n_available_binary_data_modes` removed, replaced by
   `azure_blob_retain_read_access`** (bool, default `false`). The list only
@@ -449,8 +794,8 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   removed `N8N_AVAILABLE_BINARY_DATA_MODES` env entry. See
   `docs/upgrading-n8n.md`.
   - Chart `appVersion` moves from n8n `2.40.5` to `2.41.4` (n8n-hosting
-    #213). Inert here: this module always pins `n8n_image_tag` (default
-    stays `2.35.0`).
+    #213). This moves n8n only for callers with `n8n_image_tag = null`,
+    the default since the `n8n_image_tag` entry above.
   - No changes to the replica, KEDA, or task-runner templates;
     `deployment-main.yaml` is unchanged, so `1.14.0` joins
     `local.n8n_chart_has_worker_only_runners`.
@@ -467,6 +812,142 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
     module sets neither of, and the module renders `N8N_WEBHOOK_URL` itself
     through `config.extraEnv`.
   - #209: chart values validation now reports every failure in one render.
+- **Default `keda_chart_version` bumped to `2.21.0`** (was `2.15.0`) in the
+  root module and `modules/controllers`, matching `terraform-aws-n8n` #159
+  (`terraform-google-n8n` #37 makes the same bump and is still open).
+  Minor-required (see [`docs/versioning.md`](./docs/versioning.md)).
+  `2.21.0` is the first patched release for KEDA's critical CVE-2026-77524
+  (see Security below). KEDA 2.15 is tested only on
+  Kubernetes 1.28 to 1.30, outside the module's `aks_kubernetes_version`
+  default at the time (`1.35`); 2.21 is tested on 1.34 to 1.36, which also
+  covers the new `1.36` default, but not `1.37`. **Upgrade note:**
+  with `install_keda = true` (the default), a caller that does not pin
+  `keda_chart_version` gets one in-place change on the next apply,
+  `module.controllers.helm_release.keda[0]`, which
+  upgrades the KEDA controller and its CRDs in place (the chart renders the
+  CRDs from `templates/`; every KEDA CRD still serves and stores only
+  `keda.sh/v1alpha1`; the upgrade from 2.15 adds
+  `clustercloudeventsources.eventing.keda.sh`, shipped since 2.16).
+  KEDA's pods roll once; nothing in the n8n namespace is replaced. Since
+  2.20 the CRDs carry schema validation (`minimum`, `minLength`,
+  `minItems`, `enum`, `minReplicaCount <= maxReplicaCount`), which the
+  module's `TriggerAuthentication` and the n8n chart's worker
+  `ScaledObject` satisfy. The breaking changes between 2.16 and 2.21 touch
+  scalers and authentication modes the module does not use; the Redis
+  scaler still reads `address`, `listName`, `listLength`, and `enableTLS`
+  unchanged. In 2.21 a `ScaledObject`'s `Ready` condition no longer
+  reflects HPA health, which moved to a new `HPAActive` condition. KEDA is
+  cluster-wide, so the upgrade also affects every other `ScaledObject` and
+  `ScaledJob` in the cluster, which matters most with `create_aks = false`.
+  With `install_keda = false` the module installs no KEDA and ignores
+  `keda_chart_version`: nothing changes on apply, and whoever owns that
+  KEDA install upgrades it. When the module installs KEDA, compare the pin
+  with the Kubernetes version of the cluster it runs on
+  (`aks_kubernetes_version` only when `create_aks = true`, otherwise the
+  caller-managed cluster's own version). Below 1.34, pin `"2.20.2"`
+  (1.33), `"2.19.0"` (1.32), or `"2.18.3"` (1.31) as a temporary hold,
+  noting that none of them carries the CVE-2026-77524 fix.
+  `modules/controllers` gains a `keda_chart_version` output (the installed
+  chart version, or `null` when `install_keda = false`). See
+  `docs/upgrading-n8n.md`, "Moving from KEDA chart 2.15.0 to 2.21.0"
+  ([#57](https://github.com/n8n-io/terraform-azurerm-n8n/issues/57)).
+- **Default `aks_kubernetes_version` bumped to `1.36`** (was `1.35`)
+  ([#57](https://github.com/n8n-io/terraform-azurerm-n8n/issues/57)).
+  Verification-required (see [`docs/versioning.md`](./docs/versioning.md)).
+  AKS made `1.36` GA in June 2026 and supports it until
+  June 2027 (long-term support to June 2028). The `2.21.0` KEDA default is
+  tested on Kubernetes 1.34 to 1.36, the pinned n8n and KEDA charts accept
+  it, and Kubernetes 1.36 removes no API version they render. **Upgrade
+  note:** a module-managed cluster (`create_aks = true`) that does not pin
+  `aks_kubernetes_version` upgrades from `1.35` to `1.36` on the next apply.
+  With the new `aks_node_pools_follow_cluster_version` default (`true`, see
+  the entry above) the plan shows two in-place updates (`2 to change`):
+  `kubernetes_version` and `default_node_pool[0].orchestrator_version` on
+  `azurerm_kubernetes_cluster.n8n`, and `orchestrator_version` on
+  `azurerm_kubernetes_cluster_node_pool.n8n_user`. The apply upgrades the
+  control plane, then the system pool, then the user pool: a surge upgrade
+  that drains every node and restarts n8n pods (observed live, see the
+  entry above). The API server can be briefly unavailable during the
+  control plane step, so apply it on its own: to take the rest of this
+  release first, pin `aks_kubernetes_version = "1.35"`, then remove the pin
+  in a separate apply. With `aks_node_pools_follow_cluster_version = false`
+  only the control plane moves: observed live on 2026-10-14
+  (`examples/small`, `swedencentral`, `azurerm` 4.81.0; see
+  `docs/qualification-runs/2026-10-14-aks-1.36-swedencentral.md`), the plan
+  was one in-place change, `kubernetes_version` `1.35` to `1.36`, the apply
+  took 177 s, both pools and every node stayed on `1.35.8`, and the next
+  plan was clean
+  ([#85](https://github.com/n8n-io/terraform-azurerm-n8n/issues/85)). The
+  module sets no `automatic_upgrade_channel` (none) and no maintenance
+  windows, and leaves `node_os_upgrade_channel` at its `NodeImage` default,
+  so the cluster is not opted into routine Kubernetes auto-upgrades. The
+  exception is a version that is out of support: from June 1, 2027, AKS
+  upgrades a cluster still on an unsupported version after its 60-day
+  platform support grace period, regardless of channel and outside
+  maintenance windows. A cluster that pins `aks_kubernetes_version` sees no
+  change. With `create_aks = false`
+  the input has no effect, but an explicit `"1.35"` now triggers the
+  non-failing `check.aks_tuning_requires_module_managed_aks` warning;
+  remove it. See
+  [`docs/troubleshooting.md`](./docs/troubleshooting.md#changing-aks_kubernetes_version-upgrades-the-control-plane-and-both-node-pools).
+- **Default `n8n_chart_version` bumped to `1.16.0`** (was `1.15.0`)
+  ([#57](https://github.com/n8n-io/terraform-azurerm-n8n/issues/57)).
+  Minor-required: the module sends the same Helm values as on `1.15.0`,
+  but every n8n pod rolls once on the upgrade. With
+  `n8n_image_tag = null` (the default) the upgrade also moves n8n to the
+  chart's new `appVersion`, `2.43.5` (was `2.42.4`), across its database
+  migrations; pin `n8n_image_tag` to upgrade n8n separately. See
+  `docs/upgrading-n8n.md`, "Moving from chart 1.15.0 to 1.16.0", for the
+  post-upgrade checks.
+  - #228: the chart renders no main PodDisruptionBudget while main runs one
+    replica, so single-main (`n8n_main_hpa_min_replicas = 1`) loses its
+    `minAvailable: 0` budget, which already permitted every eviction.
+    Multi-main keeps `minAvailable: 1`. `tests/scripts/smoke-test.sh` now
+    accepts no PDB or `minAvailable: 0` for single-main (it failed on a
+    missing PDB before), tells a missing PDB apart from a failed lookup,
+    and still requires `minAvailable: 1` for multi-main;
+    `tests/scripts/check-n8n-chart.sh` expects no single-main PDB from
+    chart `1.16.0`.
+  - #223: the worker task-runner sidecar gains a liveness probe on the
+    launcher's `/healthz`, port 5680. The module sets nothing that moves
+    that port; `check-n8n-chart.sh` asserts the probe.
+  - #229: more than one main now requires `multiMain.enabled` and a
+    license at render time. Every configuration the module accepts
+    already passes.
+  - The task-runner sidecar moved into a shared template with the same
+    placement and resources, so `1.16.0` joins
+    `local.n8n_chart_has_worker_only_runners`.
+  - #243 `editor.url`, #167 `hostAliases`, #240 image digests and PVC
+    annotations, #236 per-role security contexts, #183
+    `N8N_ENCRYPTION_KEY_FILE`, and `taskRunners.probes` are new and not
+    exposed. The module keeps rendering its own `N8N_EDITOR_BASE_URL`.
+- **Default `n8n_chart_version` bumped to `1.15.0`** (was `1.14.0`), the
+  same pin as `terraform-aws-n8n` #190 and `terraform-google-n8n` #39
+  ([#57](https://github.com/n8n-io/terraform-azurerm-n8n/issues/57)).
+  Minor-required: every n8n pod rolls once on the upgrade. See
+  `docs/upgrading-n8n.md` for the post-upgrade checks.
+  - #175: the chart now renders `database.ssl.enabled` as
+    `DB_POSTGRESDB_SSL_ENABLED`, the name n8n reads, instead of
+    `DB_POSTGRESDB_SSL`. The module set `DB_POSTGRESDB_SSL_ENABLED` itself
+    through `config.extraEnv` to work around the old name, so on `1.15.0`
+    every n8n container would have carried it twice. The module now omits
+    its own entry when the chart is the upstream repository at a numbered
+    `1.15.0` or newer (`local.n8n_chart_renders_postgres_ssl_enabled`),
+    and, while TLS is on, keeps it for older charts, prereleases (including
+    the worker-pools preview), and a custom `n8n_chart_repository`. The rendered value
+    stays `"true"` whenever TLS is on, and
+    `tests/scripts/check-n8n-chart.sh` now fails if any n8n container
+    carries the name other than exactly once, from the source that gate
+    selects. The in-place Helm upgrade from `1.14.0` swaps the module's
+    literal for the chart's `configMapKeyRef`: observed once on a live
+    `examples/small` upgrade (upstream repository, TLS on, multi-main)
+    with no rollback and exactly one entry per container. Run the
+    post-upgrade checks in `docs/upgrading-n8n.md` on your own deployment.
+  - No `deployment-*.yaml` template changed, so `1.15.0` joins
+    `local.n8n_chart_has_worker_only_runners`.
+  - #219 `extraObjects` and #222 `database.ssl.existingSecret` are new and
+    not exposed. Chart `appVersion` moves to `2.42.4`, which callers with
+    `n8n_image_tag = null` run.
 - **Breaking:** `modules/tls-self-signed` replaces `validity_period_hours`
   with `validity_in_months` (whole number, 1 to 120, default 12), matching
   the Key Vault certificate policy's own unit. The old input was converted
@@ -480,42 +961,197 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   versioned Secret URI, which the App Gateway listener picks up on the
   following `terraform apply`
   ([#14](https://github.com/n8n-io/terraform-azurerm-n8n/issues/14)).
-- **Breaking:** `required_version` is now `>= 1.11` (was `>= 1.9`) and the
-  `azurerm` provider requirement is now `>= 4.39.0, < 5.0.0` (was `~> 4.0`)
-  for the root module and every example. Both are needed to parse and use
-  `postgres_password_write_only`'s `ephemeral` variable and write-only
-  `administrator_password_wo` argument (see "Added" above), and apply
-  module-wide regardless of whether you set that variable, because
-  Terraform parses `ephemeral` and write-only syntax from this module's HCL
-  unconditionally. The argument shipped in azurerm 4.21.0; the floor is
-  4.39.0 because earlier releases sent an empty administrator password
-  when `pg_admin_username` changed with write-only enabled
+- **Breaking:** `required_version` is now `>= 1.13` (0.1.0 declared
+  `>= 1.9`) and the `azurerm` provider requirement is now
+  `>= 4.39.0, < 5.0.0` (was `~> 4.0`) for the root module and every
+  example. Three Terraform releases set the new floor:
+  - **1.11:** `postgres_password_write_only`'s `ephemeral` variable and
+    write-only `administrator_password_wo` argument (see "Added" above)
+    need Terraform 1.10's ephemeral values and 1.11's write-only
+    arguments. Terraform parses that syntax from this module's HCL
+    unconditionally, so the floor applies whether or not you set the
+    variable ([#26](https://github.com/n8n-io/terraform-azurerm-n8n/issues/26)).
+  - **1.12:** the `var.x == null || var.x.attr` validations in
+    `variables.tf` rely on `||` short-circuiting, which Terraform added in
+    1.12. On 1.11 and earlier both sides are evaluated, so the plan fails
+    with "Attempt to get attribute from null value" as soon as such an
+    input is null. `pg_maintenance_window` defaults to `null`, so this hits
+    almost every plan of the root module on those versions. 0.1.0 already
+    had that validation, so its own `>= 1.9` was too low.
+  - **1.13:** on Terraform 1.12.x and older, `terraform test` keeps about
+    one provider plugin process alive per run block until the command
+    exits, so memory grows with every run of the root suite (594 runs
+    today; the same leak got `terraform-aws-n8n`'s suite OOM-killed on a
+    16 GB runner). The leak is specific to `terraform test`, not to `plan`
+    or `apply`, but the floor makes `init` reject 1.12 as well. 1.13.0 does
+    not leak in those measurements; the upstream 1.13.0 changelog does not
+    list the fix
+    ([#63](https://github.com/n8n-io/terraform-azurerm-n8n/issues/63)).
+
+  The `azurerm` floor is 4.39.0 because `administrator_password_wo`
+  shipped in 4.21.0, but earlier releases sent an empty administrator
+  password when `pg_admin_username` changed with write-only enabled
   ([hashicorp/terraform-provider-azurerm#29475](https://github.com/hashicorp/terraform-provider-azurerm/issues/29475)).
   `modules/controllers` and the two TLS helper modules keep their existing
-  constraints. Upgrade the Terraform CLI and let
-  the `azurerm` provider resolve within the new range before applying
-  ([#26](https://github.com/n8n-io/terraform-azurerm-n8n/issues/26)).
-- **Breaking:** `required_version` is now `>= 1.12` (was `>= 1.11`) for
-  the root module and every example. The `var.x == null || var.x.attr`
-  validations in `variables.tf` rely on `||` short-circuiting, which
-  Terraform added in 1.12. On 1.11 and earlier both sides are evaluated,
-  so the plan fails with "Attempt to get attribute from null value" as
-  soon as such an input is null. `pg_maintenance_window` defaults to
-  `null`, so this hits almost every plan of the root module on those
-  versions. `modules/controllers` and the two TLS helper modules have no
-  such guards and keep their existing constraints. Module inputs do not
-  change: upgrade the Terraform CLI used locally and in automation, and
-  adjust any caller `required_version` or runtime pin that excludes 1.12
-  (for example `~> 1.11.0`). CI now also runs every `terraform test`
-  suite on 1.12.0, so the floor stays tested.
+  constraints. CI runs every `terraform test` suite on Terraform `1.13.0`
+  as well as on `TF_VERSION`, so the floor stays tested. Module inputs do
+  not change: upgrade the Terraform CLI to 1.13 or newer locally and in
+  automation, adjust any caller `required_version` or runtime pin that
+  excludes 1.13 (for example `~> 1.12.0`), and let the `azurerm` provider
+  resolve within the new range before applying.
 
+- **Breaking:** `appgw_frontend_mode = "internal"` now requires the new
+  `appgw_private_ip_address` and creates a static private frontend. The module
+  used to request a dynamic address, which Application Gateway v2 rejects
+  (`ApplicationGatewayFrontendIpPrivateIpAddressInvalidAllocationType`, seen
+  live), so the internal mode had never been qualified. A private-only gateway
+  also needs the `Microsoft.Network/EnableApplicationGatewayNetworkIsolation`
+  feature, a subnet delegated to `Microsoft.Network/applicationGateways`, and
+  private access to the certificate's Key Vault (a `Microsoft.KeyVault` service
+  endpoint on that subnet, or a private endpoint for the vault with its
+  `privatelink.vaultcore.azure.net` zone linked to the VNet); without either
+  Azure fails the create with a bare `InternalServerError`. The address is
+  required only while `create_ingress = true`: with caller-owned ingress the
+  frontend settings are inert, so internal mode without an address plans with
+  only the existing inert-tuning warning. Verified live: the
+  gateway created at the static address with no public IP, served HTTPS from
+  inside the VNet, and carried the `X-Forwarded-For` rewrite. Callers who
+  never used the internal mode are unaffected. To upgrade an internal-mode
+  configuration, set `appgw_private_ip_address` to a free address inside
+  `appgw_subnet_id` (not one of the five Azure reserves) and add the subnet
+  delegation and Key Vault access above before applying
+  ([docs/troubleshooting.md](./docs/troubleshooting.md)).
 - `aks_node_count_min`'s description now states that it sizes both the
   system and user AKS node pools (matching `aks_node_count_max`'s
   description), not just "the AKS default node pool"
   ([#21](https://github.com/n8n-io/terraform-azurerm-n8n/issues/21)).
+- `.github/workflows/version-drift.yml` (contributor tooling) keeps one
+  tracking issue, identified by the `version-drift` label plus its exact
+  title, so another issue carrying the label is never edited. It comments
+  only when the set of `DRIFT:` or `ERROR:` lines changes (it used to edit
+  the body silently every week), closes the issue when a report is clean,
+  and reopens it when the findings change while it is closed instead of
+  opening a duplicate. Closing the issue by hand while the findings stay the
+  same is respected: later reports only refresh the body. An incomplete
+  report writes nothing to GitHub (body, state, and labels stay as they
+  were) and fails the run. The decision lives in
+  `tests/scripts/drift-issue-sync.sh`, whose offline self-test runs in CI,
+  and `tests/scripts/test-version-drift-workflow.sh` covers the lookups
+  ([#57](https://github.com/n8n-io/terraform-azurerm-n8n/issues/57)).
+
+- **Checkov is now a hard gate, matching `terraform-aws-n8n`.** The `checkov`
+  CI job no longer uses `continue-on-error`, and `tests/scripts/check-checkov.sh`
+  fails on any finding. The 167 findings that were previously reported but not
+  gating are each annotated at their resource with
+  `checkov:skip=<ID>:<reason>`; real gaps are prefixed `Known gap:`.
+  `check-checkov.sh` also unsets every exported `TF_VAR_*`: on checkov 3.3.20
+  any one of them makes checkov ignore `--var-file`, so pass 2 never
+  evaluated the opt-in resources and its coverage check failed with a
+  misleading message (found in terraform-aws-n8n#199). `CKV_AZURE_115` on the
+  module's own AKS, which only appears when the root module is scanned
+  directly, is annotated as well. No module behavior or default changed.
 
 ### Fixed
 
+- The AKS system (default) node pool now carries `common_tags` and a
+  `Name = "<cluster>-system"` tag. AKS does not copy the cluster's `tags`
+  onto the default pool's VM scale set, so it had no tags at all, unlike
+  the `n8nuser` pool. Existing clusters see an in-place update of
+  `default_node_pool.tags`; tags are not a node pool rotation property in
+  the azurerm provider, so the pool should not be recreated. Not yet
+  confirmed live.
+
+- The two AGIC `Reader` role assignments no longer take their scope from
+  `data.azurerm_resource_group.n8n`. A caller's module-level `depends_on`
+  with any pending change deferred that read to apply time, the scope
+  became unknown at plan time, and because `scope` forces replacement both
+  assignments were planned for destroy and recreate with the resource group
+  unchanged, opening a short permission gap for AGIC. The scope is now the
+  `/subscriptions/<sub>/resourceGroups/<rg>` prefix of the AGIC identity's
+  resource ID, which is known from state. The data source is removed. On
+  azurerm 4.54.0 and later, both the removed lookup and the identity build
+  that ID from `resource_group_name` as written, so the scope string does
+  not change. Older azurerm releases returned the lookup's ID in the casing
+  Azure stores, so if `resource_group_name` differs from it only in letter
+  case, the first plan after upgrading on such a release can replace the
+  two assignments, leaving AGIC without `Reader` on the resource group
+  until the new assignments exist. Review the upgrade plan for those two
+  replacements. Do not change the casing of `resource_group_name` to avoid
+  them: that input forces replacement of every module resource that uses it
+  ([#59](https://github.com/n8n-io/terraform-azurerm-n8n/issues/59)).
+- The advisory capacity check `autoscaling_maxima_fit_aks_capacity` now
+  sizes the worker term from `n8n_worker_keda_paused_replica_count` while
+  `n8n_worker_keda_pause` holds workers above `n8n_worker_keda_max_replicas`,
+  the same figure the PostgreSQL connection-budget check already used
+  ([#64](https://github.com/n8n-io/terraform-azurerm-n8n/issues/64)). The
+  advice in both checks now names `n8n_worker_keda_paused_replica_count`,
+  and only when the paused count is what raises the worker term
+  ([#65](https://github.com/n8n-io/terraform-azurerm-n8n/issues/65)).
+- `postgres_ssl_ca_pem` now rejects values over 131050 bytes in UTF-8 after
+  trimming (CRLF line endings count two bytes per line break). The chart
+  passes it to every n8n container as the single environment variable
+  `DB_POSTGRESDB_SSL_CA`, and Linux refuses to start a process whose
+  environment string exceeds 131072 bytes, so in `verify-ca` and
+  `verify-full` an oversized bundle used to pass the plan and then fail
+  every pod with `argument list too long`. The limit applies in every
+  `ssl_mode`: in `disable`, `allow`, `prefer`, and `require` the module
+  ignores the CA, so an oversized bundle there used to plan and run with
+  only a warning, and now fails the plan. Remove it or trim it to the roots
+  you need
+  ([#62](https://github.com/n8n-io/terraform-azurerm-n8n/issues/62)).
+- `examples/split-ingress` now works on current Azure. Each gateway has its own
+  delegated subnet and NSG (a shared subnet could only carry one, so the
+  VNet-only admin rule and the internet-facing webhook rule applied to both
+  gateways), the admin gateway has a static private address, and both subnets
+  have the Key Vault service endpoint. The AGIC federated identity subjects
+  now match the chart's `<release>-sa-ingress-azure` service accounts, both
+  AGIC releases leave the cluster-scoped IngressClass alone, each AGIC
+  identity has `Managed Identity Operator` on its gateway's TLS identity, and
+  both Ingresses terminate TLS (the admin Ingress also sets `use-private-ip`).
+  It requires the `EnableApplicationGatewayNetworkIsolation` feature (see its
+  README). The example is a reference, not a state-compatible upgrade path:
+  an existing deployment of it replaces its gateway subnet, NSG and NSG
+  association (`appgw` becomes `appgw_webhook` plus `appgw_admin`) and moves
+  both Application Gateways to the new subnets, so plan the change as a
+  redeploy.
+- **Breaking (examples only):** every example's `azurerm` provider block sets
+  `persist_id_on_create_before_polling_for_completion = true`, and the examples
+  now require azurerm `>= 4.75.0` (was `>= 4.39.0`), so an existing example
+  configuration pinned below 4.75.0 must upgrade its provider. A gateway whose
+  create fails on Azure's side used to be orphaned outside Terraform state,
+  where it blocked the next create, the subnet delete, and the resource-group
+  delete. It is now kept as tainted and replaced or destroyed by the next run.
+  The root module configures no provider and keeps its `>= 4.39.0` floor;
+  callers can set the flag in their own `features` block (see the README).
+- Application Gateways in the module and the examples set
+  `timeouts { delete = "20m" }` as a precaution. The azurerm default is 90
+  minutes per operation, and in one live run `terraform destroy` kept polling
+  a gateway for over an hour after Azure had marked the delete failed. That
+  hang was not reproduced and its cause is not established, so the timeout
+  only bounds how long such a stall can last. Create and update keep the
+  provider default. The value applies to gateways created after the upgrade;
+  an existing gateway keeps the provider's 90-minute delete default until its
+  next real update, because an apply that changes only `timeouts` is a no-op
+  and does not store the new value in state.
+- n8n's per-IP rate limiter and request logs no longer see the client's
+  source port. Application Gateway v2 writes `X-Forwarded-For` as `IP:port`,
+  so with `N8N_PROXY_HOPS=1` Express reported `req.ip` as `ip:port`, n8n's
+  `express-rate-limit` logged `ERR_ERL_INVALID_IP_ADDRESS` once per main pod,
+  and the per-IP key most likely never grouped one client's requests. The
+  module now creates an AGIC `AzureApplicationGatewayRewrite` that sets
+  `X-Forwarded-For` to `{var_add_x_forwarded_for_proxy}` and references it
+  from the managed Ingress, which keeps entries an upstream proxy such as
+  Azure Front Door added so `n8n_proxy_hops = 2` still resolves the right
+  client. `examples/customer-managed-cluster`,
+  `examples/customer-managed-everything`, and `examples/split-ingress` carry
+  the same rewrite on their Helm-installed AGIC; any other caller-owned AGIC
+  Ingress (`create_ingress = false`) needs it too, see `docs/ingress-options.md`
+  ([#60](https://github.com/n8n-io/terraform-azurerm-n8n/issues/60)). AGIC
+  attaches one rewrite rule set per Ingress, so a `rewrite-rule-set` or
+  `rewrite-rule-set-custom-resource` entry in `ingress_annotations` replaces
+  the module's rewrite (the module drops its own reference when you set
+  `rewrite-rule-set`, since AGIC attaches neither when both are present) and
+  raises the `ingress_annotations_override_module_controls` warning.
 - `examples/customer-managed-cluster`, `examples/customer-managed-everything`,
   and `examples/split-ingress` now match the root module's Ingress defaults
   on their caller-owned AGIC Ingress: `request-timeout = "300"` and 30 s
@@ -528,14 +1164,15 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   ([#33](https://github.com/n8n-io/terraform-azurerm-n8n/issues/33)).
 
 - PostgreSQL `verify-ca` / `verify-full` on the external path connected
-  in plaintext. The pinned chart (`1.14.0`, and `1.13.0` before it) renders
-  `database.ssl.enabled` as `DB_POSTGRESDB_SSL`, which n8n does not read
-  (fixed upstream by
-  [n8n-io/n8n-hosting#175](https://github.com/n8n-io/n8n-hosting/pull/175),
-  not yet in a released chart). `require`, `allow`, and `prefer` were not affected: the chart
-  also sets `DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED=false` for them, which
-  makes n8n use TLS anyway. The module now sets `DB_POSTGRESDB_SSL_ENABLED`
-  directly whenever the effective mode is not `disable`. **Upgrade impact:**
+  in plaintext. Charts before `1.15.0` render `database.ssl.enabled` as
+  `DB_POSTGRESDB_SSL`, which n8n does not read (fixed upstream by
+  [n8n-io/n8n-hosting#175](https://github.com/n8n-io/n8n-hosting/pull/175)
+  in chart `1.15.0`, now the default; see the bump entry above).
+  `require`, `allow`, and `prefer` were not affected: the chart also sets
+  `DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED=false` for them, which makes n8n
+  use TLS anyway. On those charts the module now sets
+  `DB_POSTGRESDB_SSL_ENABLED` directly whenever the effective mode is not
+  `disable`. **Upgrade impact:**
   every deployment not on `disable` gets a Helm values diff and one pod
   rollout. Connection behavior is unchanged for `require`, `allow`, and
   `prefer`. External `verify-ca` / `verify-full` callers move from
@@ -551,8 +1188,8 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   rendered, so they advertised `http://<n8n_domain>:5678/` instead of the
   public HTTPS URL. The module now also renders the legacy `WEBHOOK_URL`,
   with the same value, when `n8n_image_tag` is older than `2.30.0`.
-  `2.30.0` and later images get only `N8N_WEBHOOK_URL`, so the default
-  `2.35.0` deployment renders no new variable. Same cut-over as
+  `2.30.0` and later images get only `N8N_WEBHOOK_URL`, and so does the
+  default `n8n_image_tag = null` on a current upstream chart. Same cut-over as
   `terraform-aws-n8n` #160.
 - `modules/tls-self-signed` now tags its Key Vault certificate with
   `ManagedBy = terraform`, `Project = n8n`, the caller's `common_tags`,
@@ -596,6 +1233,37 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   `redis_eviction_policy` has no effect when `create_redis = false`;
   configure eviction on your own Redis
   ([#18](https://github.com/n8n-io/terraform-azurerm-n8n/issues/18)).
+
+- `tests/scripts/check-version-drift.sh` (contributor tooling, no module
+  change) now evaluates each provider constraint against the latest
+  registry release instead of printing both side by side, so a constraint
+  that already admits the latest release reports `OK` and only a release
+  outside it reports `DRIFT`. It also covers the `modules/controllers` and
+  `modules/tls-*` constraints and the KEDA chart, reads AKS support dates
+  from endoflife.date instead of scraping every `1.2x`-`1.4x` string from
+  Microsoft's HTML page, prints `DRIFT:`/`OK:`/`ERROR:`/`INFO:` lines with a
+  summary, and exits 2 when a lookup fails instead of printing
+  `unavailable` and exiting 0. It no longer needs python3. The new offline
+  `tests/scripts/test-version-drift-constraints.sh` runs in CI.
+  `.github/workflows/version-drift.yml` records that exit code instead of
+  failing its report step on it, still syncs the report (with its `ERROR:`
+  lines) to the tracking issue, and fails the run afterwards. A report cut
+  short before its summary line is not synced; the new
+  offline `tests/scripts/test-version-drift-workflow.sh` runs the workflow's
+  own steps to check this
+  ([#57](https://github.com/n8n-io/terraform-azurerm-n8n/issues/57)).
+
+### Security
+
+- The new `keda_chart_version` default, `2.21.0` (see Changed above), is the
+  first patched release for KEDA's critical CVE-2026-77524
+  ([GHSA-637c-6jxx-4rwm](https://github.com/advisories/GHSA-637c-6jxx-4rwm)):
+  a namespace admin could escalate to cluster admin through a
+  `TriggerAuthentication`. Every earlier KEDA release, including the old
+  `2.15.0` default, is affected. Callers who pin an older
+  `keda_chart_version`, or who manage KEDA themselves with
+  `install_keda = false`, must move to `2.21.0` or later to get the fix
+  ([#57](https://github.com/n8n-io/terraform-azurerm-n8n/issues/57)).
 
 ## [0.1.0] - 2026-09-29
 
@@ -1121,5 +1789,6 @@ in your own subscription before relying on the one-apply lifecycle.
   `redis_exporter_enabled = true` roll the exporter pod once on the next
   apply; nothing changes for the default `false`.
 
-[Unreleased]: https://github.com/n8n-io/terraform-azurerm-n8n/compare/0.1.0...HEAD
+[Unreleased]: https://github.com/n8n-io/terraform-azurerm-n8n/compare/0.2.0...HEAD
+[0.2.0]: https://github.com/n8n-io/terraform-azurerm-n8n/compare/0.1.0...0.2.0
 [0.1.0]: https://github.com/n8n-io/terraform-azurerm-n8n/releases/tag/0.1.0

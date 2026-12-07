@@ -76,6 +76,11 @@ run "medium_tier_plan" {
 
   # A clean plan also proves the root capacity check accepts the 67,700m of
   # requested CPU against about 150,380m of modeled supply.
+
+  assert {
+    condition     = var.partner_id == "f1198e81-0323-4ce9-9753-ed1a8c596b19"
+    error_message = "partner_id must default to n8n's Microsoft-issued Customer Usage Attribution GUID."
+  }
 }
 
 run "medium_tier_single_main_override" {
@@ -143,5 +148,99 @@ run "medium_tier_blob_delete_retention_override" {
   assert {
     condition     = output.blob_delete_retention_days == 30
     error_message = "Setting blob_delete_retention_days must pass the override through to the module n8n call unchanged."
+  }
+}
+
+run "medium_tier_n8n_image_tag_defaults_to_the_chart_appversion" {
+  command = plan
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nmedium-tls-test.vault.azure.net/secrets/n8nmedium-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  assert {
+    condition     = module.n8n.n8n_image_tag == null
+    error_message = "Leaving n8n_image_tag unset must pass null through to the root module, so the chart's appVersion runs."
+  }
+}
+
+run "medium_tier_n8n_image_tag_override" {
+  command = plan
+
+  variables {
+    n8n_image_tag = "2.42.4"
+  }
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nmedium-tls-test.vault.azure.net/secrets/n8nmedium-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  assert {
+    condition     = module.n8n.n8n_image_tag == "2.42.4"
+    error_message = "Setting n8n_image_tag must pass the pinned tag through to the root module unchanged."
+  }
+}
+
+run "medium_tier_rejects_a_malformed_n8n_image_tag" {
+  command = plan
+
+  variables {
+    n8n_image_tag = "latest"
+  }
+
+  expect_failures = [var.n8n_image_tag]
+}
+
+run "rejects_malformed_partner_id" {
+  command = plan
+
+  variables {
+    partner_id = "not-a-guid"
+  }
+
+  expect_failures = [var.partner_id]
+}
+
+# Explicit null on a nullable variable with a non-null default is not
+# replaced by the default, so the validation itself must accept null.
+run "accepts_partner_id_opt_out" {
+  command = plan
+
+  variables {
+    partner_id = null
+  }
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nmedium-tls-test.vault.azure.net/secrets/n8nmedium-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+}
+
+# Uppercase input with the pid- prefix and -partnercenter suffix covers the
+# case-insensitive regex and both optional forms in one plan.
+run "accepts_partner_id_pid_partnercenter_form" {
+  command = plan
+
+  variables {
+    partner_id = "PID-F1198E81-0323-4CE9-9753-ED1A8C596B19-partnercenter"
+  }
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nmedium-tls-test.vault.azure.net/secrets/n8nmedium-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
   }
 }

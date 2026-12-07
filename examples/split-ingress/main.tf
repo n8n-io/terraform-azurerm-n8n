@@ -26,9 +26,8 @@ locals {
 
 # ── Azure foundations ────────────────────────────────────────────────────────
 # Same shape as examples/small, sized identically since this example does not
-# introduce its own sizing tier. The appgw subnet is unchanged from small's
-# /24: two Application Gateways with dynamic private frontend allocation both
-# fit comfortably within it.
+# introduce its own sizing tier, except that each Application Gateway gets its
+# own delegated /24 subnet (see below) instead of small's single appgw subnet.
 
 resource "azurerm_resource_group" "network" {
   name     = "${var.friendly_name_prefix}-network-rg"
@@ -51,25 +50,76 @@ resource "azurerm_virtual_network" "n8n" {
 }
 
 resource "azurerm_subnet" "aks" {
+  # checkov:skip=CKV2_AZURE_31:Known gap: no subnet-level NSG. The module only creates and associates an NSG for appgw_subnet_id (see ingress.tf azurerm_subnet_network_security_group_association.appgw); aks_network_policy defaults to null and this example leaves it unset, so no AKS network-policy engine restricts pod traffic on the node subnet either.
   name                 = "aks"
   resource_group_name  = azurerm_resource_group.network.name
   virtual_network_name = azurerm_virtual_network.n8n.name
   address_prefixes     = ["10.0.0.0/21"]
 }
 
-resource "azurerm_subnet" "appgw" {
-  name                 = "appgw"
+# One delegated subnet per gateway. Azure requires a subnet delegated to
+# Microsoft.Network/applicationGateways for any private-only (no public IP)
+# Application Gateway v2 and, once a subscription enables
+# EnableApplicationGatewayNetworkIsolation, for every v2 gateway in it. The
+# admin gateway is private-only, so this example needs that feature (generally
+# available, registered through the portal's Preview features) registered on
+# the subscription (see the README). Separate subnets also let
+# each gateway carry its own NSG: a shared subnet can only have one, so the
+# internet-facing webhook rule and the VNet-only admin rule would have applied
+# to both gateways. The Key Vault service endpoint is what lets the private-only
+# admin gateway fetch its TLS certificate: with no public IP it has no route to
+# the vault's public endpoint, and without the endpoint Azure fails the create
+# with a bare InternalServerError.
+resource "azurerm_subnet" "appgw_webhook" {
+  name                 = "appgw-webhook"
   resource_group_name  = azurerm_resource_group.network.name
   virtual_network_name = azurerm_virtual_network.n8n.name
   address_prefixes     = ["10.0.8.0/24"]
+
+  service_endpoint {
+    service = "Microsoft.KeyVault"
+  }
+
+  delegation {
+    name = "application-gateways"
+
+    service_delegation {
+      name    = "Microsoft.Network/applicationGateways"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+    }
+  }
+}
+
+resource "azurerm_subnet" "appgw_admin" {
+  name                 = "appgw-admin"
+  resource_group_name  = azurerm_resource_group.network.name
+  virtual_network_name = azurerm_virtual_network.n8n.name
+  address_prefixes     = ["10.0.12.0/24"]
+
+  service_endpoint {
+    service = "Microsoft.KeyVault"
+  }
+
+  delegation {
+    name = "application-gateways"
+
+    service_delegation {
+      name    = "Microsoft.Network/applicationGateways"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+    }
+  }
 }
 
 resource "azurerm_subnet" "postgres" {
+  # checkov:skip=CKV2_AZURE_31:Known gap: no subnet-level NSG. This subnet is delegated to Microsoft.DBforPostgreSQL/flexibleServers for VNet integration; the module's azurerm_postgresql_flexible_server sets public_network_access_enabled = false and uses this delegated subnet plus a private DNS zone for connectivity (see database.tf), but no NSG restricts traffic inside the subnet.
   name                 = "postgres"
   resource_group_name  = azurerm_resource_group.network.name
   virtual_network_name = azurerm_virtual_network.n8n.name
   address_prefixes     = ["10.0.9.0/24"]
-  service_endpoints    = ["Microsoft.Storage"]
+
+  service_endpoint {
+    service = "Microsoft.Storage"
+  }
 
   delegation {
     name = "postgres-flexible-server"
@@ -84,6 +134,7 @@ resource "azurerm_subnet" "postgres" {
 }
 
 resource "azurerm_subnet" "redis" {
+  # checkov:skip=CKV2_AZURE_31:Known gap: no subnet-level NSG. This subnet hosts only the Azure Managed Redis private endpoint NIC (private_endpoint_network_policies = "Disabled", passed to the module as redis_subnet_id), so traffic reaches Redis exclusively via the private endpoint, but the subnet itself has no NSG.
   name                              = "redis-private-endpoints"
   resource_group_name               = azurerm_resource_group.network.name
   virtual_network_name              = azurerm_virtual_network.n8n.name
@@ -92,6 +143,7 @@ resource "azurerm_subnet" "redis" {
 }
 
 resource "azurerm_subnet" "private_endpoints" {
+  # checkov:skip=CKV2_AZURE_31:Known gap: no subnet-level NSG. This subnet hosts only the storage account private endpoint NIC (private_endpoint_network_policies = "Disabled", passed to the module as private_endpoint_subnet_id), so traffic reaches the storage account exclusively via the private endpoint, but the subnet itself has no NSG.
   name                              = "storage-private-endpoints"
   resource_group_name               = azurerm_resource_group.network.name
   virtual_network_name              = azurerm_virtual_network.n8n.name
@@ -128,6 +180,11 @@ resource "random_string" "key_vault_suffix" {
 }
 
 resource "azurerm_key_vault" "tls" {
+  # checkov:skip=CKV_AZURE_42:Teardown-friendly example setting: purge_protection_enabled = false is deliberate so the soft-deleted lab TLS vault that `terraform destroy` leaves behind can be purged manually and its name reused.
+  # checkov:skip=CKV_AZURE_110:Same requirement as CKV_AZURE_42 above: purge protection is intentionally disabled for teardown-friendly lab usage.
+  # checkov:skip=CKV_AZURE_109:Known gap: this vault has no network_acls block, so it allows public access from all networks; it only stores self-signed TLS certs created by modules/tls-self-signed and consumed via app_gateway_tls_cert_secret_id, so a firewall restriction is unnecessary lab convenience, not production data.
+  # checkov:skip=CKV_AZURE_189:Known gap: same as CKV_AZURE_109, public_network_access_enabled defaults to true and no network_acls restrict it, consistent with the lab-only self-signed TLS certs this vault holds.
+  # checkov:skip=CKV2_AZURE_32:Known gap: a private endpoint only helps with restricted network access, which this vault does not implement (see CKV_AZURE_189 above).
   name                       = substr("${var.friendly_name_prefix}-tls-${random_string.key_vault_suffix.result}", 0, 24)
   resource_group_name        = azurerm_resource_group.network.name
   location                   = azurerm_resource_group.network.location
@@ -192,7 +249,7 @@ module "n8n" {
   aks_subnet_id              = azurerm_subnet.aks.id
   postgres_subnet_id         = azurerm_subnet.postgres.id
   redis_subnet_id            = azurerm_subnet.redis.id
-  appgw_subnet_id            = azurerm_subnet.appgw.id
+  appgw_subnet_id            = azurerm_subnet.appgw_webhook.id
   private_endpoint_subnet_id = azurerm_subnet.private_endpoints.id
 
   pg_backup_retention_days   = var.pg_backup_retention_days
@@ -207,14 +264,17 @@ module "n8n" {
 
   n8n_main_hpa_min_replicas = var.n8n_main_hpa_min_replicas
 
-  n8n_domain      = var.n8n_domain
-  n8n_webhook_url = "https://${local.webhook_domain}"
-  n8n_license_key = var.n8n_license_key
+  n8n_domain       = var.n8n_domain
+  n8n_webhook_url  = "https://${local.webhook_domain}"
+  n8n_license_key  = var.n8n_license_key
+  n8n_extra_ca_pem = var.n8n_extra_ca_pem
+  n8n_extra_env    = var.n8n_extra_env
 
   depends_on = [
     time_sleep.storage_rbac,
     azurerm_subnet.aks,
-    azurerm_subnet.appgw,
+    azurerm_subnet.appgw_webhook,
+    azurerm_subnet.appgw_admin,
     azurerm_subnet.postgres,
     azurerm_subnet.redis,
     azurerm_subnet.private_endpoints,

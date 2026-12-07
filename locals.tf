@@ -78,6 +78,18 @@ locals {
   aks_system_node_count_min_effective = coalesce(var.aks_system_node_count_min, var.aks_node_count_min)
   aks_system_node_count_max_effective = coalesce(var.aks_system_node_count_max, var.aks_node_count_max)
 
+  # ── AKS node pool Kubernetes version ──────────────────────────────────────
+  # orchestrator_version for both node pools (aks.tf). The cluster version is
+  # passed through verbatim, so a minor alias ("1.36") stays a minor alias:
+  # AKS resolves it to the latest GA patch at upgrade time and keeps the
+  # alias as the pool's orchestratorVersion, which is also what a pool
+  # created with no orchestrator_version stores (the cluster's
+  # kubernetes_version), so unchanged clusters plan no diff. null leaves the
+  # attribute unset; the provider marks it Optional+Computed, so the pools
+  # keep whatever version Azure reports and only the control plane follows
+  # aks_kubernetes_version.
+  aks_node_pool_orchestrator_version = var.aks_node_pools_follow_cluster_version ? var.aks_kubernetes_version : null
+
   # The aks_cluster UserAssigned identity (aks.tf) replaces SystemAssigned
   # for either of two reasons: a BYO private DNS zone (above), or KMS etcd
   # encryption, which AKS rejects on a SystemAssigned identity ("Azure Key
@@ -157,18 +169,22 @@ locals {
   # deprecated from that release. An older image reads only WEBHOOK_URL and
   # otherwise builds webhook URLs from N8N_PROTOCOL://N8N_HOST:N8N_PORT, which
   # here is the internal http://<n8n_domain>:5678/. So the legacy name is sent
-  # only to images older than 2.30.0. n8n_image_tag's own validation
-  # guarantees a leading major.minor.patch version, so the regex always
-  # matches. Same cut-over as terraform-aws-n8n's
-  # n8n_needs_legacy_webhook_url_env, without its null-tag and custom-image
-  # fallbacks: this module never leaves the tag to the chart.
-  n8n_image_version_parts = regex("^([0-9]+)\\.([0-9]+)\\.", var.n8n_image_tag)
-  n8n_needs_legacy_webhook_url_env = (
+  # only to images older than 2.30.0. Same cut-over as terraform-aws-n8n's
+  # n8n_needs_legacy_webhook_url_env. With n8n_image_tag null the module sends
+  # no image.tag and the chart's own default runs
+  # (local.n8n_chart_default_image_current). An unknown version still gets
+  # WEBHOOK_URL: harmless on 2.30.0+, required below it. try() keeps a
+  # malformed tag from erroring here, so n8n_image_tag's own validation
+  # reports it instead.
+  n8n_image_known_current   = var.n8n_image_tag == null && local.n8n_chart_default_image_current
+  n8n_image_version_unknown = var.n8n_image_tag == null && !local.n8n_chart_default_image_current
+  n8n_image_version_parts   = var.n8n_image_tag == null ? null : try(regex("^([0-9]+)\\.([0-9]+)\\.", var.n8n_image_tag), null)
+  n8n_needs_legacy_webhook_url_env = local.n8n_image_version_parts != null ? (
     tonumber(local.n8n_image_version_parts[0]) < 2 || (
       tonumber(local.n8n_image_version_parts[0]) == 2 &&
       tonumber(local.n8n_image_version_parts[1]) < 30
     )
-  )
+  ) : !local.n8n_image_known_current
   # N8N_WEBHOOK_URL itself is chart-set from webhook.url (n8n.tf, decision
   # 0012) and is never rendered as a user env map entry. Only the
   # deprecated WEBHOOK_URL alias, which the chart does not render, still
@@ -179,6 +195,7 @@ locals {
   ] : []
 
   appgw_frontend_ip_configuration_name = "appgw-frontend-ip"
+  appgw_rewrite_xff_name               = "n8n-strip-xff-port"
   appgw_ingress_default_annotations = merge(
     {
       "appgw.ingress.kubernetes.io/ssl-redirect"                = "true"
@@ -189,6 +206,14 @@ locals {
       "appgw.ingress.kubernetes.io/connection-draining-timeout" = "30"
       "appgw.ingress.kubernetes.io/cookie-based-affinity"       = "true"
     },
+    # AGIC attaches no rewrite rule set at all when an Ingress carries both
+    # rewrite-rule-set and rewrite-rule-set-custom-resource, so a caller's
+    # gateway-defined rule set replaces the X-Forwarded-For rewrite instead of
+    # leaving both unattached. check.ingress_annotations_override_module_controls
+    # (ingress.tf) warns on either annotation.
+    contains(keys(var.ingress_annotations), "appgw.ingress.kubernetes.io/rewrite-rule-set") ? {} : {
+      "appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource" = local.appgw_rewrite_xff_name
+    },
     var.appgw_frontend_mode == "internal" ? {
       "appgw.ingress.kubernetes.io/use-private-ip" = "true"
     } : {},
@@ -196,7 +221,11 @@ locals {
   appgw_ingress_annotations = merge(local.appgw_ingress_default_annotations, var.ingress_annotations)
   appgw_ingress_control_annotation_names = toset(concat(
     keys(local.appgw_ingress_default_annotations),
-    ["appgw.ingress.kubernetes.io/use-private-ip"],
+    [
+      "appgw.ingress.kubernetes.io/use-private-ip",
+      "appgw.ingress.kubernetes.io/rewrite-rule-set",
+      "appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource",
+    ],
   ))
 
   # The chart creates the workload-identity service account by default. It does
@@ -261,6 +290,15 @@ locals {
         }
       },
     ],
+    var.n8n_extra_ca_pem == null ? [] : [
+      {
+        name = "ca-bundle"
+        secret = {
+          secretName = local.n8n_extra_ca_secret_name
+          items      = [{ key = "ca.crt", path = "ca.crt" }]
+        }
+      },
+    ],
   )
 
   n8n_extra_volume_mounts = concat(
@@ -278,6 +316,14 @@ locals {
       {
         name      = "credentials-overwrite"
         mountPath = "/etc/n8n/credentials-overwrite"
+        readOnly  = true
+      },
+    ],
+    var.n8n_extra_ca_pem == null ? [] : [
+      {
+        name      = "ca-bundle"
+        mountPath = local.n8n_extra_ca_mount_path
+        subPath   = "ca.crt"
         readOnly  = true
       },
     ],
@@ -302,6 +348,33 @@ locals {
   # used to work around with its own env entry — the chart rendering the
   # wrong ConfigMap key, DB_POSTGRESDB_SSL, which n8n never read — is fixed
   # upstream, so no workaround entry is needed here any more.
+
+  # ── Extra CA bundle (n8n_extra_ca_pem) ──
+  # Public certificates only, so a plain Kubernetes Secret is fine. Azure
+  # Managed Redis chains to a public root, so there is no module CA to merge
+  # and the Secret holds the caller's PEM verbatim. NODE_EXTRA_CA_CERTS is
+  # deliberately absent from n8n_managed_env_names: the validation on the
+  # variable rejects it only while the input is set, so callers already
+  # delivering a CA through n8n_extra_env keep working.
+  n8n_extra_ca_enabled     = var.n8n_extra_ca_pem != null
+  n8n_extra_ca_secret_name = "n8n-ca-bundle-secret"
+  n8n_extra_ca_mount_path  = "/etc/n8n-certs/ca-bundle.crt"
+
+  n8n_extra_ca_env = local.n8n_extra_ca_enabled ? [
+    { name = "NODE_EXTRA_CA_CERTS", value = local.n8n_extra_ca_mount_path },
+  ] : []
+
+  # Forced-rollout pod annotations, merged into the chart's top-level
+  # podAnnotations (n8n.tf), which the chart applies to every pod template
+  # (main, worker, webhook processor, and worker pools). The bundle is mounted
+  # with subPath, which never receives Secret updates, and Node reads the file
+  # only at start, so a changed PEM reaches a pod only through a restart. The
+  # hash (never the PEM) rolls the pods. Matches terraform-aws-n8n's
+  # checksum/extra-ca annotation. Empty by default so an untouched deployment
+  # renders byte-identical Helm values.
+  n8n_pod_annotations = local.n8n_extra_ca_enabled ? {
+    "checksum/extra-ca" = sha256(trimspace(var.n8n_extra_ca_pem))
+  } : {}
 
   # The CA bundle reaches n8n through the chart's own database.ssl.ca value
   # (n8n.tf), which the chart renders into its ConfigMap as
@@ -410,8 +483,8 @@ locals {
   )
 
   # The chart's values.yaml default for redis.worker.timeout, in seconds.
-  # Verified for charts 1.11.0 (the worker-pools preview base), 1.13.0, and
-  # 1.14.0.
+  # Verified for charts 1.11.0 (the worker-pools preview base), 1.13.0,
+  # 1.14.0, 1.15.0, and 1.16.0.
   # Used only by check.graceful_shutdown_fits_grace_period (n8n.tf) when
   # n8n_graceful_shutdown_timeout is null. tests/scripts/check-n8n-chart.sh
   # renders the pinned chart and fails if its default drifts from this value,
@@ -432,6 +505,31 @@ locals {
   # literal. An exact string match: any other spelling of the upstream URL
   # (e.g. a trailing slash) is treated as a mirror, which is the safe side.
   n8n_chart_is_upstream = var.n8n_chart_repository == local.n8n_default_chart_repository
+
+  # major.minor is compared as numbers on n8n_chart_version_core, the version
+  # core with any prerelease suffix stripped, which
+  # local.n8n_worker_keda_pause_supported (scaling.tf) compares too.
+  n8n_chart_version_core = split(".", split("-", var.n8n_chart_version)[0])
+
+  # True when the chart's own image default is a concrete n8n version at or
+  # above every floor this module checks (2.19, 2.29, 2.30, 2.39): an upstream,
+  # numbered chart from 1.12.0 (appVersion 1.12.0: 2.39.6, 1.13.0: 2.40.5,
+  # 1.14.0: 2.41.4, 1.15.0: 2.42.4, 1.16.0: 2.43.5). Charts before 1.12.0 and
+  # the 1.11.0-based worker-pools preview default to the floating stable tag;
+  # a prerelease or a custom n8n_chart_repository cannot be verified. Same
+  # predicate as terraform-aws-n8n's n8n_image_known_current, plus the
+  # prerelease exclusion. Tag-independent on purpose: n8n_image_tag's own
+  # validations read it, and a validation reading a local derived from its own
+  # variable is a graph cycle.
+  n8n_chart_default_image_current = (
+    local.n8n_chart_is_upstream &&
+    !strcontains(var.n8n_chart_version, "-") && (
+      tonumber(local.n8n_chart_version_core[0]) > 1 || (
+        tonumber(local.n8n_chart_version_core[0]) == 1 &&
+        tonumber(local.n8n_chart_version_core[1]) >= 12
+      )
+    )
+  )
 
   # check.graceful_shutdown_fits_grace_period (n8n.tf) only has a verified
   # chart default to compare against on the upstream repository; a private
@@ -667,6 +765,7 @@ locals {
   # from these selections without reading any caller-managed Secret value
   # into Terraform.
   n8n_license_key_uses_secret_ref    = var.n8n_license_key_secret_ref != null
+  n8n_license_uses_cert              = var.n8n_license_cert_secret_ref != null
   n8n_encryption_key_uses_secret_ref = var.n8n_encryption_key_secret_ref != null
   postgres_password_uses_secret_ref  = var.postgres_password_secret_ref != null
   redis_password_uses_secret_ref     = var.redis_password_secret_ref != null
@@ -676,9 +775,28 @@ locals {
   # Secret's coordinates (name always known statically; the resource itself
   # is `count`-gated to zero on the caller-managed branch, so `try()` reads
   # around the absent instance) or the caller-supplied reference's coordinates
-  # verbatim. None of these ever read a caller-managed Secret's value.
+  # verbatim. None of these ever read a caller-managed Secret's value. Unused
+  # (both null) when n8n_license_uses_cert is true — the cert path never
+  # renders license.existingSecret.
   n8n_license_secret_name = local.n8n_license_key_uses_secret_ref ? var.n8n_license_key_secret_ref.name : try(kubernetes_secret.n8n_license[0].metadata[0].name, null)
   n8n_license_secret_key  = local.n8n_license_key_uses_secret_ref ? var.n8n_license_key_secret_ref.key : "license-key"
+
+  # Offline license activation (N8N_LICENSE_CERT, issue #24): rendered through
+  # env.shared (n8n.tf) rather than the chart's license.existingSecret block.
+  # The chart's license helper only ever maps license.existingSecret to
+  # N8N_LICENSE_ACTIVATION_KEY — it has no cert equivalent — but chart 2.0
+  # accepts a {secretKeyRef} reference as an env.shared value and renders it
+  # into each container's explicit env list (the same mechanism it uses for
+  # N8N_LICENSE_ACTIVATION_KEY), never the ConfigMap. Ported from
+  # terraform-aws-n8n #206 (merged from its main during that chart-2.0 PR).
+  n8n_license_cert_env = local.n8n_license_uses_cert ? {
+    N8N_LICENSE_CERT = {
+      secretKeyRef = {
+        name = var.n8n_license_cert_secret_ref.name
+        key  = var.n8n_license_cert_secret_ref.key
+      }
+    }
+  } : {}
 
   n8n_encryption_secret_name = local.n8n_encryption_key_uses_secret_ref ? var.n8n_encryption_key_secret_ref.name : try(kubernetes_secret.n8n_encryption_key[0].metadata[0].name, null)
 

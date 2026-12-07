@@ -73,6 +73,32 @@ else
   helm pull "oci://ghcr.io/n8n-io/n8n-helm-chart/n8n" --version "$chart_version" --untar --untardir "$tmp"
 fi
 
+# local.n8n_chart_default_image_current (locals.tf) treats a null n8n_image_tag
+# on an upstream numbered chart from 1.12.0 as meeting every n8n floor the
+# module checks (2.19, 2.29, 2.30, 2.39). Prove that premise for the pinned
+# chart: its appVersion must be a concrete version, not a floating tag such as
+# stable, and at least 2.39.0. No exact version is pinned here, so a chart
+# bump needs no edit to this script.
+app_version=$(awk '/^appVersion:/ { gsub(/["\047]/, "", $2); print $2 }' "$tmp/n8n/Chart.yaml")
+if [[ ! "$app_version" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+  echo "FAIL: chart ${chart_version} appVersion \"${app_version}\" is not a plain major.minor.patch version, so a null n8n_image_tag would run an unverifiable tag; revisit local.n8n_chart_default_image_current" >&2
+  exit 1
+fi
+if (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 39) )); then
+  echo "FAIL: chart ${chart_version} appVersion ${app_version} is below 2.39.0, the highest n8n floor local.n8n_chart_default_image_current vouches for" >&2
+  exit 1
+fi
+echo "PASS: chart ${chart_version} appVersion ${app_version} is a concrete version at or above 2.39.0"
+
+# Chart 1.16.0 skips the single-main PDB (n8n-hosting #228) and adds the
+# task-runner liveness probe (#223); the assertions for both branch on this.
+IFS=. read -r chart_major chart_minor _ <<< "${chart_version%%-*}"
+if (( chart_major > 1 || (chart_major == 1 && chart_minor >= 16) )); then
+  chart_at_least_1_16=true
+else
+  chart_at_least_1_16=false
+fi
+
 # Worker pools (early alpha) render only on a chart that carries
 # queueMode.workerGroups, which no numbered release does yet; the official
 # preview build is the only public chart that exercises worker-pools.tf's
@@ -201,6 +227,9 @@ export_values worker_pools_authenticated "$tmp/worker-pools-auth-values.json"
 echo "== Rendering paused worker autoscaling values fixture (pause with a zero hold count) =="
 export_values worker_pause "$tmp/worker-pause-values.json"
 
+echo "== Rendering offline license activation values fixture (N8N_LICENSE_CERT) =="
+export_values license_cert "$tmp/license-cert-values.json"
+
 for template in deployment-main deployment-worker deployment-webhook-processor hpa-main pdb scaledobject-worker; do
   render "$tmp/multi-main-values.json" multi-main "$template"
 done
@@ -254,6 +283,10 @@ render_configmaps "$tmp/worker-extra-env-values.json" worker-extra-env
 
 render "$tmp/worker-pause-values.json" worker-pause scaledobject-worker
 
+for template in deployment-main deployment-worker deployment-webhook-processor; do
+  render "$tmp/license-cert-values.json" license-cert "$template"
+done
+
 # Against the preview chart: Helm's schema validation runs on every one of
 # these calls, so a values shape the workerGroups schema rejects (for example
 # an empty authenticationRef.name) fails here, not at apply.
@@ -292,6 +325,24 @@ jq -e '(.spec | has("replicas")) | not' "$tmp/multi-main-deployment-worker.json"
 
 jq -e --argjson n "$webhook_min" '.spec.replicas == $n' "$tmp/multi-main-deployment-webhook-processor.json" >/dev/null \
   || { echo "FAIL: deployment-webhook-processor.spec.replicas != n8n_webhook_hpa_min_replicas" >&2; exit 1; }
+
+# The default fixture leaves n8n_image_tag null: the module must send no
+# image.tag or taskRunners.image.tag, and the chart must fall back to its
+# appVersion on every n8n container and on the worker's runner sidecar.
+image_values=$(console <<< "jsonencode({ image = yamldecode(file(\"$tmp/multi-main-values.json\")).image, runners = yamldecode(file(\"$tmp/multi-main-values.json\")).taskRunners.image })")
+jq -e '(.image | has("tag") | not) and (.runners | has("tag") | not)' <<< "$image_values" >/dev/null \
+  || { echo "FAIL: the default fixture (n8n_image_tag null) must not send image.tag or taskRunners.image.tag, got ${image_values}" >&2; exit 1; }
+for template in deployment-main deployment-worker deployment-webhook-processor; do
+  jq -e --arg image "docker.n8n.io/n8nio/n8n:${app_version}" '
+    [.spec.template.spec.containers[] | select(.name != "task-runner") | .image] | (length > 0 and all(. == $image))
+  ' "$tmp/multi-main-${template}.json" >/dev/null \
+    || { echo "FAIL: ${template} must run docker.n8n.io/n8nio/n8n:${app_version} (the chart appVersion) with n8n_image_tag null" >&2; exit 1; }
+done
+jq -e --arg image "n8nio/runners:${app_version}" '
+  [.spec.template.spec.containers[] | select(.name == "task-runner") | .image] == [$image]
+' "$tmp/multi-main-deployment-worker.json" >/dev/null \
+  || { echo "FAIL: the worker's task-runner sidecar must run n8nio/runners:${app_version} (the chart appVersion) with n8n_image_tag null" >&2; exit 1; }
+echo "PASS: with n8n_image_tag null the n8n and runner images follow the chart appVersion ${app_version}"
 
 jq -e --argjson mn "$main_min" --argjson mx "$main_max" --argjson cpu "$main_cpu" \
   '.spec.minReplicas == $mn and .spec.maxReplicas == $mx and (.spec.metrics[0].resource.target.averageUtilization == $cpu)' \
@@ -531,6 +582,22 @@ for template in deployment-main deployment-worker deployment-webhook-processor; 
     || { echo "FAIL: ${template} unexpectedly mounts a task-runner-config volume in the default fixture (n8n_task_runner_custom_config null)" >&2; exit 1; }
 done
 
+# Chart 1.16.0 (n8n-hosting #223) probes the launcher's /healthz on port 5680,
+# or on N8N_RUNNERS_LAUNCHER_HEALTH_CHECK_PORT from taskRunners.extraEnv, which
+# this module never sets. A caller-managed launcher file cannot move that port
+# (the launcher reads it from the environment only), so both fixtures must
+# carry the same probe.
+if [[ "$chart_at_least_1_16" == true ]]; then
+  for fixture in multi-main task-runner-config; do
+    jq -e '
+      [.spec.template.spec.containers[] | select(.name == "task-runner") | .livenessProbe.httpGet]
+      == [{"path": "/healthz", "port": 5680}]
+    ' "$tmp/${fixture}-deployment-worker.json" >/dev/null \
+      || { echo "FAIL: ${fixture} worker task-runner sidecar must carry the chart's launcher liveness probe on /healthz:5680" >&2; exit 1; }
+  done
+  echo "PASS: the worker task-runner sidecar carries the chart's launcher liveness probe on /healthz:5680"
+fi
+
 echo "PASS: caller-managed task-runner launcher configuration mounts on the worker sidecar only, with an exact file path and subPath, and is omitted by default"
 
 echo "== Verify pod DNS configuration manifests (dnsConfig) =="
@@ -661,12 +728,54 @@ done
 (( scanned > 0 )) || { echo "FAIL: the deprecated-env scan found no rendered manifests to check" >&2; exit 1; }
 echo "PASS: N8N_AVAILABLE_BINARY_DATA_MODES absent from all ${scanned} rendered manifests"
 
-# No duplicate-managed-environment-entry self-test here: decision 0012
-# replaced every chart-rendered env list with Terraform/Helm maps (env.*,
-# chartEnvOverrides.*, the chart's own chartEnv), which cannot carry a
-# literal duplicate key by construction, and chart 2.0 itself fails the
-# render if the module's map sets a key the chart already computes
-# (decision 0020). The failure mode the old self-test defended against no
-# longer exists in a rendered manifest to scan for.
+echo "== Self-test: duplicate managed environment-entry detector =="
+# This does not scan module output; it proves the jq expression the checks
+# above rely on actually flags a duplicate name, rather than being a
+# vacuously true no-op.
+# The second fixture is the shape a chart-rendered DB_POSTGRESDB_SSL_ENABLED
+# plus a module-set one would take: the same name from two different sources.
+duplicate_detector='[.spec.template.spec.containers[] | [.env[]?.name] | group_by(.) | map(select(length > 1)) | length] | add // 0'
+for duplicate_fixture in \
+  '{"spec":{"template":{"spec":{"containers":[{"env":[{"name":"N8N_WEBHOOK_URL","value":"a"},{"name":"N8N_WEBHOOK_URL","value":"b"}]}]}}}}' \
+  '{"spec":{"template":{"spec":{"containers":[{"name":"n8n","env":[{"name":"DB_POSTGRESDB_SSL_ENABLED","valueFrom":{"configMapKeyRef":{"name":"n8n","key":"DB_POSTGRESDB_SSL_ENABLED"}}},{"name":"DB_POSTGRESDB_SSL_ENABLED","value":"true"}]}]}}}}'; do
+  dup_count=$(echo "$duplicate_fixture" | jq "$duplicate_detector")
+  if [[ "$dup_count" -eq 0 ]]; then
+    echo "FAIL: the duplicate-entry detector did not flag an intentionally duplicated fixture" >&2
+    exit 1
+  fi
+done
+
+# Every container (sidecars included) of the default and TLS CA fixtures on
+# the pinned chart, and of the preview chart's main and pool Deployments.
+for manifest in \
+  "$tmp"/multi-main-deployment-{main,worker,webhook-processor}.json \
+  "$tmp"/ssl-ca-deployment-{main,worker,webhook-processor}.json \
+  "$tmp"/worker-pools-deployment-{main,worker-group}.json; do
+  dup_count=$(jq "$duplicate_detector" "$manifest")
+  if [[ "$dup_count" -ne 0 ]]; then
+    echo "FAIL: $(basename "$manifest") renders duplicate environment entry names" >&2
+    exit 1
+  fi
+done
+echo "PASS: duplicate-entry detector is effective, and no module-rendered container has a duplicate name"
+
+echo "== Verify offline license activation (N8N_LICENSE_CERT) =="
+
+for template in deployment-main deployment-worker deployment-webhook-processor; do
+  jq -e '
+    [.spec.template.spec.containers[0].env[] | select(.name == "N8N_LICENSE_CERT")] as $entries
+    | ($entries | length) == 1
+    and ($entries[0].valueFrom.secretKeyRef.name == "test-license-cert")
+    and ($entries[0].valueFrom.secretKeyRef.key == "cert")
+    and ($entries[0] | has("value") | not)
+  ' "$tmp/license-cert-${template}.json" >/dev/null \
+    || { echo "FAIL: ${template} must render exactly one N8N_LICENSE_CERT entry sourced from a secretKeyRef, with no literal value" >&2; exit 1; }
+
+  jq -e '
+    [.spec.template.spec.containers[0].env[] | select(.name == "N8N_LICENSE_ACTIVATION_KEY")] | length == 0
+  ' "$tmp/license-cert-${template}.json" >/dev/null \
+    || { echo "FAIL: ${template} must not render N8N_LICENSE_ACTIVATION_KEY on the offline-certificate path" >&2; exit 1; }
+done
+
 echo
 echo "PASS: check-n8n-chart.sh (chart ${chart_version})"

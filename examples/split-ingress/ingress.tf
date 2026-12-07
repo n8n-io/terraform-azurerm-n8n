@@ -19,6 +19,14 @@ locals {
   # spec.ingressClassName.
   webhook_ingress_class = "azure/application-gateway-webhook"
   admin_ingress_class   = "azure/application-gateway-admin"
+
+  # Helm release and namespace name of each standalone AGIC install. The
+  # ingress-azure chart names its service account "<release>-sa-ingress-azure"
+  # (unless the release name contains "ingress-azure"), so the federated
+  # identity subjects below derive from these names; renaming a release
+  # without updating its subject breaks workload identity (AADSTS700213).
+  agic_webhook_name = "agic-webhook"
+  agic_admin_name   = "agic-admin"
 }
 
 # ── Webhook Application Gateway (public) ─────────────────────────────────────
@@ -63,9 +71,14 @@ resource "azurerm_web_application_firewall_policy" "webhook" {
   location            = azurerm_resource_group.n8n.location
 
   policy_settings {
-    enabled                     = true
-    mode                        = "Detection"
-    request_body_check          = true
+    enabled            = true
+    mode               = "Detection"
+    request_body_check = true
+    # Pinned to what every azurerm 4.x create sent when the argument was
+    # unset. The azurerm 5.0 upgrade guide documents a `true` default that
+    # 5.x does not implement yet; pinning keeps a later provider release from
+    # starting to enforce the upload limit below on existing gateways.
+    file_upload_enforcement     = false
     file_upload_limit_in_mb     = 100
     max_request_body_size_in_kb = 128
   }
@@ -82,6 +95,7 @@ resource "azurerm_web_application_firewall_policy" "webhook" {
 
 resource "azurerm_application_gateway" "webhook" {
   # checkov:skip=CKV_AZURE_218:Policy tracks the same Azure TLS 1.2-or-later 2022 predefined policy the root module defaults to.
+  # checkov:skip=CKV_AZURE_120:var.create_webhook_waf_policy defaults to true, making sku.name/tier "WAF_v2" with azurerm_web_application_firewall_policy.webhook attached via firewall_policy_id below. Checkov cannot evaluate the ternary driving sku.name, unlike the root module's own azurerm_application_gateway.n8n (ingress.tf), which reads var.appgw_sku_name directly (default "WAF_v2") and is not flagged. Set create_webhook_waf_policy = false only if you accept the public webhook gateway running without a WAF.
   name                = "${var.friendly_name_prefix}-webhook-appgw"
   resource_group_name = azurerm_resource_group.n8n.name
   location            = azurerm_resource_group.n8n.location
@@ -100,7 +114,7 @@ resource "azurerm_application_gateway" "webhook" {
 
   gateway_ip_configuration {
     name      = "appgw-ip-config"
-    subnet_id = azurerm_subnet.appgw.id
+    subnet_id = azurerm_subnet.appgw_webhook.id
   }
 
   frontend_port {
@@ -156,6 +170,10 @@ resource "azurerm_application_gateway" "webhook" {
 
   tags = merge(local.common_tags, { Name = "${var.friendly_name_prefix}-webhook-appgw" })
 
+  timeouts {
+    delete = "20m"
+  }
+
   # AGIC reconciles listeners, routing rules, and backend settings against
   # the live Ingress once its Helm release is up; these mirror the module's
   # own ignore_changes so a plan does not fight the controller.
@@ -182,9 +200,10 @@ resource "azurerm_application_gateway" "webhook" {
 }
 
 # ── Admin Application Gateway (private) ──────────────────────────────────────
-# No public IP: the frontend_ip_configuration below binds a dynamic private
-# address inside the appgw subnet instead, so this gateway is reachable only
-# from inside the VNet or whatever is peered/VPN-attached to it.
+# No public IP: the frontend_ip_configuration below binds a static private
+# address inside the appgw-admin subnet instead (Application Gateway v2 rejects a
+# dynamic one), so this gateway is reachable only from inside the VNet or
+# whatever is peered/VPN-attached to it.
 
 resource "azurerm_user_assigned_identity" "admin_tls_cert" {
   name                = "${var.friendly_name_prefix}-admin-tls"
@@ -208,6 +227,7 @@ resource "time_sleep" "admin_tls_cert_kv_rbac" {
 }
 
 resource "azurerm_application_gateway" "admin" {
+  # checkov:skip=CKV_AZURE_120:This gateway's frontend never receives internet traffic: no public IP, and the frontend_ip_configuration below binds a private address in the appgw_admin subnet (VirtualNetwork-only, or further restricted to admin_allowed_cidr_blocks by the appgw_admin NSG). A WAF screens untrusted internet requests; this gateway is private by design, which is the isolation this example exists to demonstrate.
   name                = "${var.friendly_name_prefix}-admin-appgw"
   resource_group_name = azurerm_resource_group.n8n.name
   location            = azurerm_resource_group.n8n.location
@@ -228,7 +248,7 @@ resource "azurerm_application_gateway" "admin" {
 
   gateway_ip_configuration {
     name      = "appgw-ip-config"
-    subnet_id = azurerm_subnet.appgw.id
+    subnet_id = azurerm_subnet.appgw_admin.id
   }
 
   frontend_port {
@@ -238,8 +258,9 @@ resource "azurerm_application_gateway" "admin" {
 
   frontend_ip_configuration {
     name                          = "admin-frontend-ip"
-    subnet_id                     = azurerm_subnet.appgw.id
-    private_ip_address_allocation = "Dynamic"
+    subnet_id                     = azurerm_subnet.appgw_admin.id
+    private_ip_address_allocation = "Static"
+    private_ip_address            = cidrhost(azurerm_subnet.appgw_admin.address_prefixes[0], 10)
   }
 
   backend_address_pool {
@@ -283,6 +304,10 @@ resource "azurerm_application_gateway" "admin" {
 
   tags = merge(local.common_tags, { Name = "${var.friendly_name_prefix}-admin-appgw" })
 
+  timeouts {
+    delete = "20m"
+  }
+
   lifecycle {
     ignore_changes = [
       backend_address_pool,
@@ -305,15 +330,16 @@ resource "azurerm_application_gateway" "admin" {
   depends_on = [time_sleep.admin_tls_cert_kv_rbac]
 }
 
-# ── Application Gateway subnet NSG ───────────────────────────────────────────
-# Shared by both gateways since they share the appgw subnet. The admin
-# gateway is already private; admin_allowed_cidr_blocks narrows it further
-# for defense in depth. The webhook gateway accepts any source, since
-# webhook senders are arbitrary internet hosts by design.
+# ── Application Gateway subnet NSGs ──────────────────────────────────────────
+# One NSG per gateway subnet. The webhook gateway accepts any source, since
+# webhook senders are arbitrary internet hosts by design. The admin gateway is
+# private and accepts only VNet sources (or admin_allowed_cidr_blocks for
+# defense in depth); with one NSG per subnet that restriction really does
+# apply to the admin gateway alone.
 
-# checkov:skip=CKV_AZURE_160:AllowWebhookFrontend intentionally opens 80/443 from Internet: the webhook Application Gateway exists to accept unauthenticated internet webhook traffic. The admin frontend on the same NSG stays VirtualNetwork-only (or admin_allowed_cidr_blocks-restricted) by design, which is the isolation this example exists to demonstrate.
-resource "azurerm_network_security_group" "appgw" {
-  name                = "${var.friendly_name_prefix}-appgw-nsg"
+resource "azurerm_network_security_group" "appgw_webhook" {
+  # checkov:skip=CKV_AZURE_160:AllowWebhookFrontend intentionally opens 80/443 from Internet: the webhook Application Gateway exists to accept unauthenticated internet webhook traffic. The admin gateway sits in its own subnet with its own VNet-only NSG, which is the isolation this example exists to demonstrate.
+  name                = "${var.friendly_name_prefix}-appgw-webhook-nsg"
   resource_group_name = azurerm_resource_group.n8n.name
   location            = azurerm_resource_group.n8n.location
 
@@ -354,6 +380,50 @@ resource "azurerm_network_security_group" "appgw" {
   }
 
   security_rule {
+    name                       = "DenyOtherInbound"
+    priority                   = 4096
+    direction                  = "Inbound"
+    access                     = "Deny"
+    protocol                   = "*"
+    source_port_range          = "*"
+    destination_port_range     = "*"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+
+  tags = merge(local.common_tags, { Name = "${var.friendly_name_prefix}-appgw-webhook-nsg" })
+}
+
+resource "azurerm_network_security_group" "appgw_admin" {
+  name                = "${var.friendly_name_prefix}-appgw-admin-nsg"
+  resource_group_name = azurerm_resource_group.n8n.name
+  location            = azurerm_resource_group.n8n.location
+
+  security_rule {
+    name                       = "AllowGatewayManager"
+    priority                   = 100
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "65200-65535"
+    source_address_prefix      = "GatewayManager"
+    destination_address_prefix = "*"
+  }
+
+  security_rule {
+    name                       = "AllowAzureLoadBalancer"
+    priority                   = 110
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "*"
+    source_port_range          = "*"
+    destination_port_range     = "*"
+    source_address_prefix      = "AzureLoadBalancer"
+    destination_address_prefix = "*"
+  }
+
+  security_rule {
     name                       = "AllowAdminFrontend"
     priority                   = 130
     direction                  = "Inbound"
@@ -378,17 +448,23 @@ resource "azurerm_network_security_group" "appgw" {
     destination_address_prefix = "*"
   }
 
-  tags = merge(local.common_tags, { Name = "${var.friendly_name_prefix}-appgw-nsg" })
+  tags = merge(local.common_tags, { Name = "${var.friendly_name_prefix}-appgw-admin-nsg" })
 }
 
-resource "azurerm_subnet_network_security_group_association" "appgw" {
-  subnet_id                 = azurerm_subnet.appgw.id
-  network_security_group_id = azurerm_network_security_group.appgw.id
+resource "azurerm_subnet_network_security_group_association" "appgw_webhook" {
+  subnet_id                 = azurerm_subnet.appgw_webhook.id
+  network_security_group_id = azurerm_network_security_group.appgw_webhook.id
+}
+
+resource "azurerm_subnet_network_security_group_association" "appgw_admin" {
+  subnet_id                 = azurerm_subnet.appgw_admin.id
+  network_security_group_id = azurerm_network_security_group.appgw_admin.id
 }
 
 # ── Standalone AGIC identities and permissions ───────────────────────────────
 # Each AGIC install gets its own workload-identity UAMI, federated to its own
-# namespace + the chart's fixed "ingress-azure" service account name, and
+# namespace + the chart's release-derived "<release>-sa-ingress-azure" service
+# account name (local.agic_webhook_name / local.agic_admin_name), and
 # Contributor on only its own Application Gateway (never both — crossing
 # these would let the webhook controller reconfigure the admin gateway).
 
@@ -416,8 +492,17 @@ resource "azurerm_role_assignment" "agic_webhook_rg_reader" {
   principal_id         = azurerm_user_assigned_identity.agic_webhook.principal_id
 }
 
+# AGIC assigns the gateway's TLS identity when it updates the gateway; without
+# this role every update fails with LinkedAuthorizationFailed on
+# Microsoft.ManagedIdentity/userAssignedIdentities/assign/action.
+resource "azurerm_role_assignment" "agic_webhook_tls_identity_operator" {
+  scope                = azurerm_user_assigned_identity.webhook_tls_cert.id
+  role_definition_name = "Managed Identity Operator"
+  principal_id         = azurerm_user_assigned_identity.agic_webhook.principal_id
+}
+
 resource "azurerm_role_assignment" "agic_webhook_subnet_network_contributor" {
-  scope                = azurerm_subnet.appgw.id
+  scope                = azurerm_subnet.appgw_webhook.id
   role_definition_name = "Network Contributor"
   principal_id         = azurerm_user_assigned_identity.agic_webhook.principal_id
 }
@@ -427,7 +512,7 @@ resource "azurerm_federated_identity_credential" "agic_webhook" {
   user_assigned_identity_id = azurerm_user_assigned_identity.agic_webhook.id
   audience                  = ["api://AzureADTokenExchange"]
   issuer                    = module.n8n.aks_oidc_issuer_url
-  subject                   = "system:serviceaccount:agic-webhook:ingress-azure"
+  subject                   = "system:serviceaccount:${local.agic_webhook_name}:${local.agic_webhook_name}-sa-ingress-azure"
 }
 
 resource "azurerm_user_assigned_identity" "agic_admin" {
@@ -450,8 +535,17 @@ resource "azurerm_role_assignment" "agic_admin_rg_reader" {
   principal_id         = azurerm_user_assigned_identity.agic_admin.principal_id
 }
 
+# AGIC assigns the gateway's TLS identity when it updates the gateway; without
+# this role every update fails with LinkedAuthorizationFailed on
+# Microsoft.ManagedIdentity/userAssignedIdentities/assign/action.
+resource "azurerm_role_assignment" "agic_admin_tls_identity_operator" {
+  scope                = azurerm_user_assigned_identity.admin_tls_cert.id
+  role_definition_name = "Managed Identity Operator"
+  principal_id         = azurerm_user_assigned_identity.agic_admin.principal_id
+}
+
 resource "azurerm_role_assignment" "agic_admin_subnet_network_contributor" {
-  scope                = azurerm_subnet.appgw.id
+  scope                = azurerm_subnet.appgw_admin.id
   role_definition_name = "Network Contributor"
   principal_id         = azurerm_user_assigned_identity.agic_admin.principal_id
 }
@@ -461,117 +555,129 @@ resource "azurerm_federated_identity_credential" "agic_admin" {
   user_assigned_identity_id = azurerm_user_assigned_identity.agic_admin.id
   audience                  = ["api://AzureADTokenExchange"]
   issuer                    = module.n8n.aks_oidc_issuer_url
-  subject                   = "system:serviceaccount:agic-admin:ingress-azure"
+  subject                   = "system:serviceaccount:${local.agic_admin_name}:${local.agic_admin_name}-sa-ingress-azure"
 }
 
 # ── Standalone AGIC Helm releases ─────────────────────────────────────────────
-# Each release lives in its own namespace so both can use the chart's fixed
-# "ingress-azure" service account name without colliding, but both watch the
-# shared n8n namespace for Ingress objects carrying their own
-# kubernetes.io/ingress.class value.
+# Each release lives in its own namespace, and the chart derives each service
+# account name from its release ("<release>-sa-ingress-azure"), so the two
+# installs never collide. Both watch the shared n8n namespace for Ingress
+# objects carrying their own kubernetes.io/ingress.class value.
 
 resource "kubernetes_namespace" "agic_webhook" {
   metadata {
-    name = "agic-webhook"
+    name = local.agic_webhook_name
   }
 
   depends_on = [module.n8n]
 }
 
 resource "helm_release" "agic_webhook" {
-  name       = "agic-webhook"
+  name       = local.agic_webhook_name
   repository = "oci://mcr.microsoft.com/azure-application-gateway/charts"
   chart      = "ingress-azure"
   version    = "1.7.5"
   namespace  = kubernetes_namespace.agic_webhook.metadata[0].name
 
-  set {
-    name  = "appgw.applicationGatewayID"
-    value = azurerm_application_gateway.webhook.id
-  }
-
-  set {
-    name  = "armAuth.type"
-    value = "workloadIdentity"
-  }
-
-  set {
-    name  = "armAuth.identityClientID"
-    value = azurerm_user_assigned_identity.agic_webhook.client_id
-  }
-
-  set {
-    name  = "kubernetes.watchNamespace"
-    value = module.n8n.n8n_namespace
-  }
-
-  set {
-    name  = "kubernetes.ingressClass"
-    value = local.webhook_ingress_class
-  }
-
-  set {
-    name  = "rbac.enabled"
-    value = "true"
-  }
+  set = [
+    {
+      name  = "appgw.applicationGatewayID"
+      value = azurerm_application_gateway.webhook.id
+    },
+    {
+      name  = "armAuth.type"
+      value = "workloadIdentity"
+    },
+    {
+      name  = "armAuth.identityClientID"
+      value = azurerm_user_assigned_identity.agic_webhook.client_id
+    },
+    {
+      name  = "kubernetes.watchNamespace"
+      value = module.n8n.n8n_namespace
+    },
+    {
+      name  = "kubernetes.ingressClass"
+      value = local.webhook_ingress_class
+    },
+    # Both releases would otherwise try to own the cluster-scoped IngressClass
+    # "azure-application-gateway" (Helm rejects the second with an ownership
+    # error). The Ingresses below select their controller through the
+    # kubernetes.io/ingress.class annotation, so no IngressClass resource is needed.
+    {
+      name  = "kubernetes.ingressClassResource.enabled"
+      value = "false"
+    },
+    {
+      name  = "rbac.enabled"
+      value = "true"
+    },
+  ]
 
   depends_on = [
     azurerm_role_assignment.agic_webhook_appgw_contributor,
     azurerm_role_assignment.agic_webhook_rg_reader,
     azurerm_role_assignment.agic_webhook_subnet_network_contributor,
+    azurerm_role_assignment.agic_webhook_tls_identity_operator,
     azurerm_federated_identity_credential.agic_webhook,
   ]
 }
 
 resource "kubernetes_namespace" "agic_admin" {
   metadata {
-    name = "agic-admin"
+    name = local.agic_admin_name
   }
 
   depends_on = [module.n8n]
 }
 
 resource "helm_release" "agic_admin" {
-  name       = "agic-admin"
+  name       = local.agic_admin_name
   repository = "oci://mcr.microsoft.com/azure-application-gateway/charts"
   chart      = "ingress-azure"
   version    = "1.7.5"
   namespace  = kubernetes_namespace.agic_admin.metadata[0].name
 
-  set {
-    name  = "appgw.applicationGatewayID"
-    value = azurerm_application_gateway.admin.id
-  }
-
-  set {
-    name  = "armAuth.type"
-    value = "workloadIdentity"
-  }
-
-  set {
-    name  = "armAuth.identityClientID"
-    value = azurerm_user_assigned_identity.agic_admin.client_id
-  }
-
-  set {
-    name  = "kubernetes.watchNamespace"
-    value = module.n8n.n8n_namespace
-  }
-
-  set {
-    name  = "kubernetes.ingressClass"
-    value = local.admin_ingress_class
-  }
-
-  set {
-    name  = "rbac.enabled"
-    value = "true"
-  }
+  set = [
+    {
+      name  = "appgw.applicationGatewayID"
+      value = azurerm_application_gateway.admin.id
+    },
+    {
+      name  = "armAuth.type"
+      value = "workloadIdentity"
+    },
+    {
+      name  = "armAuth.identityClientID"
+      value = azurerm_user_assigned_identity.agic_admin.client_id
+    },
+    {
+      name  = "kubernetes.watchNamespace"
+      value = module.n8n.n8n_namespace
+    },
+    {
+      name  = "kubernetes.ingressClass"
+      value = local.admin_ingress_class
+    },
+    # Both releases would otherwise try to own the cluster-scoped IngressClass
+    # "azure-application-gateway" (Helm rejects the second with an ownership
+    # error). The Ingresses below select their controller through the
+    # kubernetes.io/ingress.class annotation, so no IngressClass resource is needed.
+    {
+      name  = "kubernetes.ingressClassResource.enabled"
+      value = "false"
+    },
+    {
+      name  = "rbac.enabled"
+      value = "true"
+    },
+  ]
 
   depends_on = [
     azurerm_role_assignment.agic_admin_appgw_contributor,
     azurerm_role_assignment.agic_admin_rg_reader,
     azurerm_role_assignment.agic_admin_subnet_network_contributor,
+    azurerm_role_assignment.agic_admin_tls_identity_operator,
     azurerm_federated_identity_credential.agic_admin,
   ]
 }
@@ -581,6 +687,50 @@ resource "helm_release" "agic_admin" {
 # module output rather than hardcoded so this example cannot drift as n8n
 # adds endpoints.
 
+# ── Client IP without the source port ─────────────────────────────────────────
+# Application Gateway v2 writes X-Forwarded-For as IP:port, so n8n would see
+# req.ip as "203.0.113.7:51234", its rate limiter would log
+# ERR_ERL_INVALID_IP_ADDRESS, and the per-IP limit would key on source ports.
+# {var_add_x_forwarded_for_proxy} keeps upstream entries and appends the client
+# IP without its port, so n8n_proxy_hops keeps its meaning. The root module does
+# the same for its own Ingress (see ingress.tf there). kubectl_manifest defers
+# CRD schema resolution to apply time; the AzureApplicationGatewayRewrite CRD
+# ships with the AGIC Helm chart.
+resource "kubectl_manifest" "appgw_rewrite_xff" {
+  yaml_body = yamlencode({
+    apiVersion = "appgw.ingress.azure.io/v1beta1"
+    kind       = "AzureApplicationGatewayRewrite"
+    metadata = {
+      name      = "n8n-strip-xff-port"
+      namespace = module.n8n.n8n_namespace
+    }
+    spec = {
+      rewriteRules = [{
+        name         = "strip-xff-port"
+        ruleSequence = 100
+        actions = {
+          requestHeaderConfigurations = [{
+            actionType  = "set"
+            headerName  = "X-Forwarded-For"
+            headerValue = "{var_add_x_forwarded_for_proxy}"
+          }]
+        }
+      }]
+    }
+  })
+
+  depends_on = [
+    helm_release.agic_webhook,
+    helm_release.agic_admin,
+  ]
+}
+
+# ── Kubernetes Ingress object ─────────────────────────────────────────────────
+# Every prefix n8n disables on the main pods (taken from the module output,
+# not hardcoded, so this cannot drift as n8n adds endpoints) routes to the
+# webhook-processor Service; everything else falls through to the main
+# editor/API Service.
+
 resource "kubernetes_ingress_v1" "webhook_public" {
   metadata {
     name      = "n8n-webhook-public"
@@ -588,14 +738,22 @@ resource "kubernetes_ingress_v1" "webhook_public" {
 
     annotations = {
       "kubernetes.io/ingress.class" = local.webhook_ingress_class
+      # TLS: terminate on the gateway with the certificate each gateway already
+      # carries (`appgw-ssl-cert`) and redirect plain HTTP. Without these AGIC
+      # builds only a port-80 listener, which would serve webhooks and the editor
+      # unencrypted.
+      "appgw.ingress.kubernetes.io/ssl-redirect"          = "true"
+      "appgw.ingress.kubernetes.io/backend-protocol"      = "http"
+      "appgw.ingress.kubernetes.io/appgw-ssl-certificate" = "appgw-ssl-cert"
       # Match the root module's timeout and draining defaults
       # (local.appgw_ingress_default_annotations in locals.tf). AGIC's own
       # defaults are a 30 s request timeout and no connection draining. No
       # cookie-based affinity: webhook senders are machines, and webhook
       # processors do not need session persistence.
-      "appgw.ingress.kubernetes.io/request-timeout"             = "300"
-      "appgw.ingress.kubernetes.io/connection-draining"         = "true"
-      "appgw.ingress.kubernetes.io/connection-draining-timeout" = "30"
+      "appgw.ingress.kubernetes.io/request-timeout"                  = "300"
+      "appgw.ingress.kubernetes.io/connection-draining"              = "true"
+      "appgw.ingress.kubernetes.io/connection-draining-timeout"      = "30"
+      "appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource" = "n8n-strip-xff-port"
     }
   }
 
@@ -633,7 +791,10 @@ resource "kubernetes_ingress_v1" "webhook_public" {
     delete = "10m"
   }
 
-  depends_on = [helm_release.agic_webhook]
+  depends_on = [
+    helm_release.agic_webhook,
+    kubectl_manifest.appgw_rewrite_xff,
+  ]
 }
 
 resource "kubernetes_ingress_v1" "admin_internal" {
@@ -643,6 +804,16 @@ resource "kubernetes_ingress_v1" "admin_internal" {
 
     annotations = {
       "kubernetes.io/ingress.class" = local.admin_ingress_class
+      # TLS: terminate on the gateway with the certificate each gateway already
+      # carries (`appgw-ssl-cert`) and redirect plain HTTP. Without these AGIC
+      # builds only a port-80 listener, which would serve webhooks and the editor
+      # unencrypted.
+      "appgw.ingress.kubernetes.io/ssl-redirect"          = "true"
+      "appgw.ingress.kubernetes.io/backend-protocol"      = "http"
+      "appgw.ingress.kubernetes.io/appgw-ssl-certificate" = "appgw-ssl-cert"
+      # The admin gateway has only a private frontend; without this AGIC ignores the
+      # Ingress ("requires Application Gateway ... to have a public IP address").
+      "appgw.ingress.kubernetes.io/use-private-ip" = "true"
       # Match the root module's defaults (local.appgw_ingress_default_annotations
       # in locals.tf). AGIC's own defaults are a 30 s request timeout and no
       # connection draining.
@@ -654,7 +825,8 @@ resource "kubernetes_ingress_v1" "admin_internal" {
       # example, so each browser must stay on one main pod for its editor and
       # push connection. See
       # https://docs.n8n.io/deploy/host-n8n/configure-n8n/scaling/enable-queue-mode#configuring-multi-main-setup
-      "appgw.ingress.kubernetes.io/cookie-based-affinity" = "true"
+      "appgw.ingress.kubernetes.io/cookie-based-affinity"            = "true"
+      "appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource" = "n8n-strip-xff-port"
     }
   }
 
@@ -727,5 +899,8 @@ resource "kubernetes_ingress_v1" "admin_internal" {
     delete = "10m"
   }
 
-  depends_on = [helm_release.agic_admin]
+  depends_on = [
+    helm_release.agic_admin,
+    kubectl_manifest.appgw_rewrite_xff,
+  ]
 }

@@ -194,6 +194,17 @@ run "split_ingress_plan" {
     error_message = "Both Ingress objects must match the root module's 300 s request timeout and 30 s connection draining instead of AGIC's 30 s timeout and no draining."
   }
 
+  # The helm provider 3.x takes `set` as a list of objects, not blocks.
+  assert {
+    condition = (
+      { for s in helm_release.agic_webhook.set : s.name => s.value }["kubernetes.ingressClass"] == kubernetes_ingress_v1.webhook_public.metadata[0].annotations["kubernetes.io/ingress.class"] &&
+      { for s in helm_release.agic_admin.set : s.name => s.value }["kubernetes.ingressClass"] == kubernetes_ingress_v1.admin_internal.metadata[0].annotations["kubernetes.io/ingress.class"] &&
+      { for s in helm_release.agic_webhook.set : s.name => s.value }["appgw.applicationGatewayID"] == azurerm_application_gateway.webhook.id &&
+      { for s in helm_release.agic_admin.set : s.name => s.value }["appgw.applicationGatewayID"] == azurerm_application_gateway.admin.id
+    )
+    error_message = "Each AGIC release must watch its own ingress class and Application Gateway through its set list."
+  }
+
   # Each AGIC identity is scoped to only its own Application Gateway.
   assert {
     condition     = azurerm_role_assignment.agic_webhook_appgw_contributor.scope == azurerm_application_gateway.webhook.id
@@ -214,6 +225,126 @@ run "split_ingress_plan" {
   assert {
     condition     = azurerm_application_gateway.admin.sku[0].name == "Standard_v2"
     error_message = "The admin gateway must never carry a WAF policy: it is already private."
+  }
+
+  assert {
+    condition = (
+      azurerm_application_gateway.webhook.timeouts.create == null &&
+      azurerm_application_gateway.webhook.timeouts.update == null &&
+      azurerm_application_gateway.webhook.timeouts.delete == "20m" &&
+      azurerm_application_gateway.admin.timeouts.create == null &&
+      azurerm_application_gateway.admin.timeouts.update == null &&
+      azurerm_application_gateway.admin.timeouts.delete == "20m"
+    )
+    error_message = "Both gateways must bound delete to 20m and leave create/update at the provider's default, matching the module's own gateway."
+  }
+
+  assert {
+    condition     = kubernetes_ingress_v1.webhook_public.metadata[0].annotations["appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource"] == yamldecode(kubectl_manifest.appgw_rewrite_xff.yaml_body).metadata.name
+    error_message = "Ingress webhook_public must reference the AzureApplicationGatewayRewrite that strips the port from X-Forwarded-For."
+  }
+
+  assert {
+    condition     = kubernetes_ingress_v1.admin_internal.metadata[0].annotations["appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource"] == yamldecode(kubectl_manifest.appgw_rewrite_xff.yaml_body).metadata.name
+    error_message = "Ingress admin_internal must reference the AzureApplicationGatewayRewrite that strips the port from X-Forwarded-For."
+  }
+
+  assert {
+    condition = (
+      yamldecode(kubectl_manifest.appgw_rewrite_xff.yaml_body).kind == "AzureApplicationGatewayRewrite" &&
+      yamldecode(kubectl_manifest.appgw_rewrite_xff.yaml_body).spec.rewriteRules[0].actions.requestHeaderConfigurations[0].actionType == "set" &&
+      yamldecode(kubectl_manifest.appgw_rewrite_xff.yaml_body).spec.rewriteRules[0].actions.requestHeaderConfigurations[0].headerName == "X-Forwarded-For" &&
+      yamldecode(kubectl_manifest.appgw_rewrite_xff.yaml_body).spec.rewriteRules[0].actions.requestHeaderConfigurations[0].headerValue == "{var_add_x_forwarded_for_proxy}"
+    )
+    error_message = "The rewrite must set X-Forwarded-For to {var_add_x_forwarded_for_proxy} so upstream proxy entries survive and the port is dropped."
+  }
+
+  # Private-only Application Gateway v2 needs a delegated subnet, a static
+  # frontend address, and (so the VNet-only admin rule cannot be widened by the
+  # internet-facing webhook rule) its own subnet and NSG.
+  assert {
+    condition = alltrue([
+      for s in [azurerm_subnet.appgw_webhook, azurerm_subnet.appgw_admin] :
+      s.delegation[0].service_delegation[0].name == "Microsoft.Network/applicationGateways"
+    ])
+    error_message = "Both gateway subnets must be delegated to Microsoft.Network/applicationGateways."
+  }
+
+  assert {
+    condition     = azurerm_application_gateway.admin.frontend_ip_configuration[0].private_ip_address_allocation == "Static" && azurerm_application_gateway.admin.frontend_ip_configuration[0].private_ip_address == "10.0.12.10"
+    error_message = "The private-only admin gateway must use a static private frontend address inside its own subnet."
+  }
+
+  assert {
+    condition     = length([for r in azurerm_network_security_group.appgw_admin.security_rule : r if r.source_address_prefix == "Internet"]) == 0 && length([for r in azurerm_network_security_group.appgw_webhook.security_rule : r if r.source_address_prefix == "Internet"]) == 1
+    error_message = "Only the webhook gateway's NSG may admit the Internet; the admin gateway's NSG must not."
+  }
+
+  # A private-only gateway has no route to Key Vault's public endpoint, so both
+  # gateway subnets carry the Key Vault service endpoint (without it Azure fails
+  # the admin gateway create with a bare InternalServerError).
+  assert {
+    condition = alltrue([
+      for s in [azurerm_subnet.appgw_webhook, azurerm_subnet.appgw_admin] :
+      contains(s.service_endpoint[*].service, "Microsoft.KeyVault")
+    ])
+    error_message = "Both gateway subnets must carry the Microsoft.KeyVault service endpoint."
+  }
+
+  # Without these annotations AGIC builds only a port-80 listener and serves
+  # webhooks and the editor unencrypted.
+  assert {
+    condition = alltrue([
+      for ingress in [kubernetes_ingress_v1.webhook_public, kubernetes_ingress_v1.admin_internal] :
+      ingress.metadata[0].annotations["appgw.ingress.kubernetes.io/ssl-redirect"] == "true" &&
+      ingress.metadata[0].annotations["appgw.ingress.kubernetes.io/backend-protocol"] == "http" &&
+      ingress.metadata[0].annotations["appgw.ingress.kubernetes.io/appgw-ssl-certificate"] == "appgw-ssl-cert"
+    ])
+    error_message = "Both Ingresses must terminate TLS on the gateway certificate appgw-ssl-cert and redirect plain HTTP."
+  }
+
+  assert {
+    condition = (
+      kubernetes_ingress_v1.admin_internal.metadata[0].annotations["appgw.ingress.kubernetes.io/use-private-ip"] == "true" &&
+      !contains(keys(kubernetes_ingress_v1.webhook_public.metadata[0].annotations), "appgw.ingress.kubernetes.io/use-private-ip")
+    )
+    error_message = "Only the admin Ingress may set use-private-ip: AGIC ignores an Ingress on a gateway with no public IP unless it does."
+  }
+
+  # The ingress-azure chart names its service account <release>-sa-ingress-azure,
+  # so each federated subject must follow its own release's name and namespace
+  # (a mismatch gives AADSTS700213 in the AGIC pod).
+  assert {
+    condition = (
+      azurerm_federated_identity_credential.agic_webhook.subject == "system:serviceaccount:${helm_release.agic_webhook.namespace}:${helm_release.agic_webhook.name}-sa-ingress-azure" &&
+      azurerm_federated_identity_credential.agic_admin.subject == "system:serviceaccount:${helm_release.agic_admin.namespace}:${helm_release.agic_admin.name}-sa-ingress-azure"
+    )
+    error_message = "Each AGIC federated subject must match the chart's service account for that release: system:serviceaccount:<namespace>:<release>-sa-ingress-azure."
+  }
+
+  # Both releases would otherwise try to own the cluster-scoped IngressClass
+  # azure-application-gateway, and Helm rejects the second install.
+  assert {
+    condition = alltrue([
+      for release in [helm_release.agic_webhook, helm_release.agic_admin] :
+      anytrue([for s in release.set : s.name == "kubernetes.ingressClassResource.enabled" && s.value == "false"])
+    ])
+    error_message = "Both AGIC releases must set kubernetes.ingressClassResource.enabled=false."
+  }
+
+  # AGIC assigns the gateway's TLS identity on every gateway update, which needs
+  # Microsoft.ManagedIdentity/userAssignedIdentities/assign/action.
+  assert {
+    condition = alltrue([
+      for ra in [azurerm_role_assignment.agic_webhook_tls_identity_operator, azurerm_role_assignment.agic_admin_tls_identity_operator] :
+      ra.role_definition_name == "Managed Identity Operator"
+    ])
+    error_message = "Each AGIC identity needs Managed Identity Operator on its gateway's TLS identity, or gateway updates fail with LinkedAuthorizationFailed."
+  }
+
+  assert {
+    condition     = var.partner_id == "f1198e81-0323-4ce9-9753-ed1a8c596b19"
+    error_message = "partner_id must default to n8n's Microsoft-issued Customer Usage Attribution GUID."
   }
 }
 
@@ -424,5 +555,99 @@ run "retention_days_override_flows_through" {
   assert {
     condition     = output.blob_delete_retention_days == 30
     error_message = "An explicit blob_delete_retention_days override must flow through to the root module."
+  }
+}
+
+run "rejects_malformed_partner_id" {
+  command = plan
+
+  variables {
+    partner_id = "not-a-guid"
+  }
+
+  expect_failures = [var.partner_id]
+}
+
+# Explicit null on a nullable variable with a non-null default is not
+# replaced by the default, so the validation itself must accept null.
+run "accepts_partner_id_opt_out" {
+  command = plan
+
+  variables {
+    partner_id = null
+  }
+
+  override_resource {
+    target          = module.tls_self_signed_admin.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nsplita-tls-test.vault.azure.net/secrets/n8nsplita-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  override_resource {
+    target          = module.tls_self_signed_webhook.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nsplitw-tls-test.vault.azure.net/secrets/n8nsplitw-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_application_gateway.webhook
+    override_during = plan
+    values = {
+      id = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8nsplit-n8n-rg/providers/Microsoft.Network/applicationGateways/n8nsplit-webhook-appgw"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_application_gateway.admin
+    override_during = plan
+    values = {
+      id = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8nsplit-n8n-rg/providers/Microsoft.Network/applicationGateways/n8nsplit-admin-appgw"
+    }
+  }
+}
+
+# Uppercase input with the pid- prefix and -partnercenter suffix covers the
+# case-insensitive regex and both optional forms in one plan.
+run "accepts_partner_id_pid_partnercenter_form" {
+  command = plan
+
+  variables {
+    partner_id = "PID-F1198E81-0323-4CE9-9753-ED1A8C596B19-partnercenter"
+  }
+
+  override_resource {
+    target          = module.tls_self_signed_admin.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nsplita-tls-test.vault.azure.net/secrets/n8nsplita-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  override_resource {
+    target          = module.tls_self_signed_webhook.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nsplitw-tls-test.vault.azure.net/secrets/n8nsplitw-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_application_gateway.webhook
+    override_during = plan
+    values = {
+      id = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8nsplit-n8n-rg/providers/Microsoft.Network/applicationGateways/n8nsplit-webhook-appgw"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_application_gateway.admin
+    override_during = plan
+    values = {
+      id = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8nsplit-n8n-rg/providers/Microsoft.Network/applicationGateways/n8nsplit-admin-appgw"
+    }
   }
 }

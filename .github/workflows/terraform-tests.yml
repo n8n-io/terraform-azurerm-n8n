@@ -16,7 +16,7 @@ env:
   # examples to pin computed-at-apply attributes to plan-known synthetic
   # values under mock_provider). Bumped from 1.9.8 to track the version
   # the AGENTS.md combined-test-suite wall-clock note was measured on.
-  TF_VERSION: "1.16.4"
+  TF_VERSION: "1.16.6"
   TFLINT_VERSION: "v0.64.0"
   # checkov results are version-dependent, so this gate pins one version
   # rather than tracking latest. tests/scripts/check-checkov.sh reads this
@@ -24,7 +24,13 @@ env:
   # makes this line the single source of truth for both. Bumping it is a
   # deliberate change: expect a new release to report findings that need
   # triaging in the same commit.
-  CHECKOV_VERSION: "3.3.20"
+  # Ahead of terraform-aws-n8n, which holds 3.3.20 because 3.3.28 and 3.3.29
+  # fail CKV_K8S_14/15/43 on its redis_exporter (terraform-aws-n8n#193).
+  # That does not reproduce here: on 3.3.29 those checks pass on
+  # redis_exporter[0], and the only result changes from 3.3.20 are
+  # CKV2_AZURE_33 and CKV_AZURE_120 moving from failed to passed. Re-check
+  # redis_exporter[0] in pass 2 on every bump.
+  CHECKOV_VERSION: "3.3.29"
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
   # markdownlint results are version-dependent like checkov's; pinning here
@@ -153,10 +159,11 @@ jobs:
         # TF_VERSION plus the root module's required_version floor. The
         # floor cell is what proves the declared minimum still works: the
         # null guards in variables.tf need 1.12's short-circuit `||`/`&&`,
-        # and a newer runtime alone never notices code that needs more.
+        # 1.13 stops `terraform test` leaking provider processes (#63), and
+        # a newer runtime alone never notices code that needs more.
         # Keep the first entry equal to TF_VERSION (matrix values cannot
         # read `env`), and the second equal to the floor in versions.tf.
-        terraform: ["1.16.4", "1.12.0"]
+        terraform: ["1.16.6", "1.13.0"]
         target:
           [
             ".",
@@ -286,16 +293,25 @@ jobs:
 
       # Same for the scripts port-aws-050-enhancements added: real work
       # needs network or a live cluster, so CI proves syntax, shellcheck,
-      # and the --help path only.
+      # and the --help path only. check-version-drift.sh's own lookups run
+      # weekly in version-drift.yml; its version helpers
+      # (tests/scripts/lib/constraints.sh), that workflow's own shell steps,
+      # and its issue-sync decision (tests/scripts/drift-issue-sync.sh) are
+      # tested offline here.
       - name: bash -n + shellcheck new scripts
         run: |
           for script in tests/scripts/chart-values-diff.sh tests/scripts/verify-worker-pools.sh \
-            tests/scripts/check-version-drift.sh tests/scripts/check-checkov.sh scripts/check-example-parity.sh \
-            scripts/check-variable-banners.sh; do
+            tests/scripts/check-version-drift.sh tests/scripts/lib/constraints.sh \
+            tests/scripts/test-version-drift-constraints.sh tests/scripts/test-version-drift-workflow.sh \
+            tests/scripts/drift-issue-sync.sh tests/scripts/check-checkov.sh \
+            scripts/check-example-parity.sh scripts/check-variable-banners.sh; do
             bash -n "$script"
             shellcheck -S warning "$script"
           done
           tests/scripts/chart-values-diff.sh --help >/dev/null
+          tests/scripts/test-version-drift-constraints.sh
+          tests/scripts/test-version-drift-workflow.sh
+          DRIFT_SYNC_SELF_TEST=1 tests/scripts/drift-issue-sync.sh
 
   tflint:
     name: tflint (${{ matrix.target }})
@@ -383,20 +399,13 @@ jobs:
         run: pip install "checkov==${{ env.CHECKOV_VERSION }}"
 
       # The same script contributors run, so "clean locally" and "clean in
-      # CI" cannot drift apart. Module surfaces low-severity, uncurated
-      # findings across every sizing example (e.g. subnet NSG associations,
-      # storage SAS expiration policy) that are intentional defaults for a
-      # getting-started template; continue-on-error preserves the previous
-      # soft_fail: true posture until those are curated in a dedicated pass
-      # (see AGENTS.md's "Static analysis" quality-bar section). The
-      # opt-in second pass (tests/checkov/opt-in.tfvars,
-      # port-aws-050-enhancements section 3) still runs and its coverage
-      # assertion is not soft: check-checkov.sh exits non-zero, and this
-      # step is still reported (yellow) in the GitHub UI, if it fails to
-      # reach a listed opt-in resource.
+      # CI" cannot drift apart. Every finding is fixed or annotated inline
+      # with `checkov:skip=<ID>:<reason>` at its resource, so any finding
+      # fails the job, as in terraform-aws-n8n. Pass 2
+      # (tests/checkov/opt-in.tfvars) also fails if it does not reach a
+      # listed opt-in resource.
       - name: checkov
         run: tests/scripts/check-checkov.sh
-        continue-on-error: true
 
   markdownlint:
     name: markdownlint

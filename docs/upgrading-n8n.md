@@ -12,14 +12,323 @@ guide; the per-version sections below cover only what reaches this module.
 
 | Variable | Controls | Default |
 | --- | --- | --- |
-| `n8n_chart_version` | The [n8n Helm chart](https://github.com/n8n-io/n8n-hosting/tree/main/charts/n8n) version, which determines the chart's templates, defaults, and which values it accepts. | `"1.14.0"`, pinned |
-| `n8n_image_tag` | The n8n application image tag actually running inside the pods. | `"2.35.0"`, pinned. Unlike the AWS and GCP siblings this module never leaves the tag to the chart, so a chart bump on its own never changes the running n8n version. |
-| `n8n_task_runner_image_tag` | Task runner image tag; keep aligned with the underlying n8n version when using a custom application tag. | `null`, meaning `n8n_image_tag` |
+| `n8n_chart_version` | The [n8n Helm chart](https://github.com/n8n-io/n8n-hosting/tree/main/charts/n8n) version, which determines the chart's templates, defaults, and which values it accepts. | `"1.16.0"`, pinned |
+| `n8n_image_tag` | The n8n application image tag actually running inside the pods. | `null`, meaning the chart's `appVersion` (`2.43.5` at chart `1.16.0`), as in the AWS and GCP siblings. A chart bump then also upgrades n8n. Pin a version in production to upgrade n8n deliberately. |
+| `n8n_task_runner_image_tag` | Task runner image tag; keep aligned with the underlying n8n version when using a custom application tag. | `null`, meaning `n8n_image_tag`, else the chart's `appVersion` |
 
 Bumping the image tag alone gets you a new n8n version without changing the
 chart's templates or value schema. Bumping the chart version can also change
 what values the chart accepts and what the chart renders, so treat it as the
-larger-blast-radius change of the two.
+larger-blast-radius change of the two. With `n8n_image_tag = null` a chart
+bump is both changes at once: the new chart's `appVersion` replaces the
+running n8n version, across its database migrations.
+
+## Moving to the chart-default image tag
+
+`n8n_image_tag` now defaults to `null` (it was `"2.35.0"`;
+[#57](https://github.com/n8n-io/terraform-azurerm-n8n/issues/57)). With a
+null tag the module sends no `image.tag` or `taskRunners.image.tag`, so the
+chart's own default runs: its `appVersion` on upstream charts from `1.12.0`
+(`2.43.5` at `1.16.0`). A caller that relied on the old default therefore
+moves from n8n `2.35.0` to `2.43.5` on the next apply after upgrading the
+module, and every later `n8n_chart_version` bump moves n8n again. A caller
+that already sets `n8n_image_tag` sees no change: the rendered values are
+byte-identical.
+
+1. Read the version running now:
+
+   ```bash
+   kubectl -n <namespace> get deploy n8n-main \
+     -o jsonpath='{.spec.template.spec.containers[0].image}'
+   ```
+
+   or the "Application version" table `tests/scripts/smoke-test.sh` prints.
+2. Decide. To stay on that version (recommended for production), set
+   `n8n_image_tag = "2.35.0"` (or the tag after the last `:` in the image
+   reference step 1 printed) in the same change that upgrades the module, and plan the n8n upgrade separately with
+   [Bumping](#bumping). To accept the move, continue.
+3. Before accepting, take a PostgreSQL backup (a Flexible Server on-demand
+   backup or restore point, or `pg_dump` for an external database) and back
+   up the n8n encryption key (`n8n_encryption_key` output, or your own
+   Secret).
+4. `terraform apply`. The first n8n pod to start on the new version (main
+   or worker; the live upgrade saw a worker run them) runs the forward-only
+   migrations from the version step 1 printed (`2.35.0` if you relied on the
+   old default) to the chart's `appVersion` during the rollout, inside
+   `n8n_helm_timeout` (600 seconds by default). On a large database, raise
+   `n8n_helm_timeout` first.
+5. Rolling back means restoring the database backup with the old tag pinned.
+   `atomic = true` rolls back Kubernetes objects, not migrations, so setting
+   the tag back alone is not enough once the migrations have run.
+
+The version floors treat a null tag on an upstream numbered chart at
+`1.12.0` or later as current (`local.n8n_chart_default_image_current`).
+With a null tag on any other chart (older, a prerelease including the
+worker-pools preview, or a custom `n8n_chart_repository`), the plan warns
+through `check.n8n_image_version_is_known`, still renders `WEBHOOK_URL`
+next to `N8N_WEBHOOK_URL`, and fails when `n8n_worker_pools` is set. Pin
+the tag there.
+
+## Moving from KEDA chart 2.15.0 to 2.21.0
+
+The default `keda_chart_version` (root module and `modules/controllers`)
+moved from `2.15.0` to `2.21.0`
+([KEDA v2.21.0](https://github.com/kedacore/keda/releases/tag/v2.21.0)),
+matching `terraform-aws-n8n` #159 (`terraform-google-n8n` #37 makes the
+same bump and is still open). KEDA 2.15 is tested only on Kubernetes 1.28
+to 1.30, so the module's `aks_kubernetes_version` default at the time
+(`1.35`) ran it outside its tested window; 2.21 is tested on 1.34 to 1.36
+([compatibility matrix](https://keda.sh/docs/2.21/operate/cluster/#kubernetes-compatibility)),
+which covers both `1.35` and the current default, `1.36`, but not `1.37`.
+
+- **Security fix.** `2.21.0` is the first patched release for KEDA's
+  critical CVE-2026-77524
+  ([GHSA-637c-6jxx-4rwm](https://github.com/advisories/GHSA-637c-6jxx-4rwm)):
+  a namespace admin can escalate to cluster admin through a
+  `TriggerAuthentication`. Every release before `2.21.0`, including the old
+  `2.15.0` default, is affected. KEDA's own repository advisory lists no
+  patched version; the GitHub Advisory Database records `2.21.0` as the
+  first patched version of `github.com/kedacore/keda/v2`.
+
+- **Who this applies to.** Only `install_keda = true` (the default), where
+  the module installs KEDA through `modules/controllers`. With
+  `install_keda = false` the module plans no KEDA Helm release and ignores
+  `keda_chart_version`, so nothing below happens on apply: whoever owns
+  that KEDA install upgrades it (to `2.21.0` or later for the security fix
+  above), choosing a release KEDA tests on that cluster's Kubernetes
+  version.
+- **What the next apply does.** A caller that does not pin
+  `keda_chart_version` plans one in-place change,
+  `module.controllers.helm_release.keda[0]` `2.15.0` to `2.21.0`. The Helm
+  upgrade rolls the operator, metrics API server, and admission webhook
+  pods once; nothing in the n8n namespace is replaced. Expect a short
+  external-metrics gap while the pods restart, during which the worker HPA
+  holds its current replica count. Through the root module the release is
+  always `atomic` (direct `modules/controllers` callers control this with
+  `keda_helm_atomic`, default `true`), so a failed upgrade rolls back to
+  `2.15.0`. KEDA is cluster-wide: the upgrade also changes the controller
+  for every other `ScaledObject` and `ScaledJob` in the cluster, which
+  matters most on a shared cluster with `create_aks = false`.
+- **The jump crosses six minors in one Helm upgrade.** KEDA publishes
+  migration notes only for 2.20 to 2.21. The breaking changes on the way
+  (2.16 to 2.21) remove the NATS Streaming scaler, remove settings from
+  the Pulsar, CPU/memory, IBM MQ, External, GCP Pub/Sub, Huawei Cloudeye,
+  InfluxDB, Azure Data Explorer, and Temporal scalers, enforce service
+  account token audiences (Vault Kubernetes authentication and
+  `boundServiceAccountToken`), and change the Azure Pipelines scaler
+  default. The module uses none of them: its `TriggerAuthentication`
+  (`locals.tf`) uses only `secretTargetRef`, and
+  the n8n chart's worker `ScaledObject` uses only the `redis` scaler with
+  `address`, `listName`, `listLength`, and `enableTLS`, all still read the
+  same way by the 2.21 Redis scaler. If you run your own KEDA objects on the
+  same install, read KEDA's [migration guide](https://keda.sh/docs/2.21/migration/)
+  and the release notes for each minor first.
+- **CRDs upgrade with the release.** The chart renders its CRDs from
+  `templates/`, so the Helm upgrade updates them in place. Every KEDA CRD
+  still serves and stores only `v1alpha1`, so no stored object is
+  converted. The upgrade from 2.15 adds one CRD,
+  `clustercloudeventsources.eventing.keda.sh`, which the chart has shipped
+  since 2.16.
+  Since 2.20 the CRDs carry schema validation (`minimum`, `minLength`,
+  `minItems`, `enum`, and a rule that `minReplicaCount` must not exceed
+  `maxReplicaCount`). The module's own objects satisfy it (the worker and
+  pool replica bounds are already validated at plan time); a caller's own
+  object that does not is rejected on its next create or update.
+- **ScaledObject conditions.** In 2.21 the `Ready` condition reflects only
+  the `ScaledObject`'s own validity; HPA health moved to a new `HPAActive`
+  condition. Read both when checking scaling after the upgrade.
+- **KEDA's own Prometheus metrics.** 2.17 removed the deprecated KEDA
+  operator metric names. The module scrapes none of them; update any
+  dashboard or alert of your own that does.
+- **Older clusters.** With `install_keda = true`, check the Kubernetes
+  version of the cluster KEDA runs on: `aks_kubernetes_version` when
+  `create_aks = true`, or the caller-managed cluster's own version when
+  `create_aks = false` (`aks_kubernetes_version` does not describe that
+  cluster). Below 1.34, pin a release KEDA tests there (`"2.20.2"` on
+  1.33, `"2.19.0"` on 1.32, `"2.18.3"` on 1.31) as a temporary hold. None of them carries the
+  CVE-2026-77524 fix above, so weigh that before holding, and move to the
+  default as soon as the cluster reaches 1.34.
+
+## Moving from chart 1.15.0 to 1.16.0
+
+`helm_release.n8n` plans only the `version` change: the module sends
+`1.16.0` the same values it sent `1.15.0`. Every n8n pod still rolls once,
+because the chart version is a pod template label (`helm.sh/chart`) and
+also changes each pod's `checksum/config` annotation. Unpinned callers (`n8n_image_tag = null`) also move n8n from
+`2.42.4` to `2.43.5`, the new `appVersion`, across its database migrations;
+see [Moving to the chart-default image tag](#moving-to-the-chart-default-image-tag).
+Rendering the module's fixtures against both charts shows three changes for
+this module, apart from those labels and that checksum:
+
+- **No main PodDisruptionBudget in single-main** (n8n-hosting #228). The
+  chart now renders the main PDB only while main can run more than one
+  replica. Multi-main (`n8n_main_hpa_min_replicas` of 2 or more) keeps its
+  `minAvailable: 1` budget. Single-main loses its `minAvailable: 0` budget,
+  and Helm deletes `pdb/n8n-main` on the upgrade. That budget already
+  permitted every voluntary eviction, so node drains and AKS upgrades behave
+  as before. The module still sends `pdb.minAvailable = 0` for single-main,
+  which older charts (including the worker-pools preview) render.
+  `tests/scripts/smoke-test.sh` now accepts either shape for single-main and
+  still requires `minAvailable: 1` for multi-main.
+- **Liveness probe on the worker task-runner sidecar** (n8n-hosting #223):
+  an HTTP GET on `/healthz`, port 5680, the launcher's own health server,
+  every 10 seconds; Kubernetes restarts the sidecar after 6 failures. The
+  module never sets `N8N_RUNNERS_LAUNCHER_HEALTH_CHECK_PORT`, and a
+  caller-managed launcher file (`n8n_task_runner_custom_config`) cannot move
+  that port, because the launcher reads it from the environment only. Main
+  pods carry no sidecar in queue mode, so only workers get the probe. This
+  module does not expose `taskRunners.probes`.
+- **New render-time guards** (n8n-hosting #229): more than one main
+  (`replicaCount`, or `hpa.main.maxReplicas` above 1) requires
+  `multiMain.enabled`, which requires `license.enabled`. The module derives
+  `multiMain.enabled` from `n8n_main_hpa_min_replicas`, clamps the
+  single-main HPA to 1, and always enables the license, so every
+  configuration it accepts passes. `tests/scripts/check-n8n-chart.sh`
+  renders both topologies.
+
+Not exposed by this module: `editor.url` (#243; the module keeps rendering
+its own `N8N_EDITOR_BASE_URL` and sets neither `ingress` nor `webhook.url`,
+so the chart renders none), `hostAliases` (#167), image digests and
+`persistence.annotations` (#240), per-role `podSecurityContext` and
+`containerSecurityContext` (#236; their defaults render the same security
+contexts as `1.15.0`), and `secretRefs.env.N8N_ENCRYPTION_KEY_FILE` (#183;
+the module passes its key through `secretRefs.existingSecret`). The
+task-runner sidecar moved into a shared template helper with the same
+resources and the same placement, so `1.16.0` joins
+`local.n8n_chart_has_worker_only_runners`.
+
+**Check after the upgrade** (namespace `n8n` unless you changed it):
+
+1. `helm history n8n -n n8n`: the newest revision is `deployed` with chart
+   `n8n-1.16.0`, and no `failed` or rolled-back revision came after the
+   previous one.
+2. `kubectl rollout status deploy/n8n-main deploy/n8n-worker deploy/n8n-webhook-processor -n n8n`.
+3. `kubectl get deploy n8n-main -n n8n -o jsonpath='{.spec.template.spec.containers[0].image}'`
+   prints `docker.n8n.io/n8nio/n8n:2.43.5` with `n8n_image_tag = null`, or
+   your pinned tag.
+4. `kubectl get pdb -n n8n`: multi-main lists `n8n-main` with
+   `MIN AVAILABLE` 1; single-main lists no `n8n-main`. It also lists
+   `n8n-webhook-processor` when `n8n_webhook_pdb_enabled` is `true` and
+   `n8n-worker` when `n8n_worker_pdb_enabled` is `true`, each with
+   `MAX UNAVAILABLE` 1. These two are module-owned, not rendered by the chart.
+5. `kubectl get deploy n8n-worker -n n8n -o json | jq '.spec.template.spec.containers[] | select(.name == "task-runner") | .livenessProbe.httpGet'`
+   prints path `/healthz` and port `5680`. Over the next few minutes the
+   worker pods' restart counts stay flat and
+   `kubectl get events -n n8n --field-selector reason=Unhealthy` lists no
+   `task-runner` liveness failures.
+6. `tests/scripts/smoke-test.sh` passes.
+
+Failure signs: the Helm upgrade fails with an `n8n` values-validation error
+naming `multiMain`, `replicaCount`, or `hpa.main` (not expected from any
+configuration the module accepts; report it), worker `task-runner`
+containers restarting on `Liveness probe failed` (read the sidecar logs for
+the launcher's health server), or the apply rolling back to `1.15.0`.
+
+## Moving from chart 1.14.0 to 1.15.0
+
+`helm_release.n8n` plans the `version` change and, on the upstream chart
+repository with PostgreSQL TLS on (always on the module-managed Flexible
+Server; on the external path unless
+`postgres_external_ssl_mode = "disable"`), the removal of the module's own
+`DB_POSTGRESDB_SSL_ENABLED` entry from `config.extraEnv`. A custom `n8n_chart_repository` or a
+prerelease version keeps that entry (see below). Every n8n pod rolls once. No `deployment-*.yaml` template changed, so replica
+ownership, the worker `ScaledObject`, and task-runner placement are as on
+`1.14.0`. The upstream changes:
+
+- **`DB_POSTGRESDB_SSL` renamed to `DB_POSTGRESDB_SSL_ENABLED`** in the
+  chart ConfigMap and pod env (n8n-hosting #175). This is the name n8n
+  reads, and the module had been setting it itself through
+  `config.extraEnv` because older charts used the wrong one (see
+  [PostgreSQL TLS](./postgresql-tls.md#chart-workaround-for-db_postgresdb_ssl_enabled)).
+  Kept as is, every n8n container would carry the name twice, so on the
+  upstream repository at a numbered `1.15.0` or newer the module now leaves
+  it to the chart (`local.n8n_chart_renders_postgres_ssl_enabled`). The
+  rendered manifests give each n8n container exactly one
+  `DB_POSTGRESDB_SSL_ENABLED`, a `configMapKeyRef` to the chart's ConfigMap
+  key of the same name (value `"true"`), and no `DB_POSTGRESDB_SSL`;
+  `tests/scripts/check-n8n-chart.sh` verifies this offline. The live pods
+  match after the upgrade, keeping the effective value `"true"` so n8n's
+  TLS behavior does not change (verified on a live in-place upgrade from
+  `1.14.0`, see below).
+- **`extraObjects`** (n8n-hosting #219) renders extra Kubernetes objects
+  inside the release, and **`database.ssl.existingSecret`** (n8n-hosting
+  #222) sources a CA, client certificate, or client key from a Secret.
+  Neither is exposed by this module. The chart's `NOTES.txt` warns when
+  `database.ssl.key` is set; the module never sets it.
+
+The chart's `appVersion` moved to `2.42.4`. Unpinned callers
+(`n8n_image_tag = null`) also move n8n to `2.42.4` with this bump; see
+[Moving to the chart-default image tag](#moving-to-the-chart-default-image-tag).
+
+**What the upgrade from `1.14.0` does (verified live once).** On `1.14.0`
+the chart's entry is `DB_POSTGRESDB_SSL` and the module's is
+`DB_POSTGRESDB_SSL_ENABLED`, so no container carries a duplicate name
+before or after. Helm's three-way strategic merge patch keys env entries
+by `name`, so it replaces the module's `value: "true"` literal with the
+chart's `configMapKeyRef` in place and deletes `DB_POSTGRESDB_SSL`. This
+was observed on a live `examples/small` upgrade in swedencentral (upstream
+repository, chart `1.14.0` to `1.15.0`, TLS on, multi-main): the Helm
+release went to revision 2 as `deployed` with no rollback and no
+`value`/`valueFrom` error, main, worker and webhook-processor stayed at
+their replica floors, each n8n container carried exactly one
+`DB_POSTGRESDB_SSL_ENABLED` from ConfigMap `n8n`, and `printenv` in a main
+pod printed `true`. It is one run on one chart source: run the checks below
+on every upgraded deployment, against the expected shape for your chart
+source.
+
+Duplicates can only arise where the module cannot verify the chart: a
+custom `n8n_chart_repository` or a prerelease at `1.15.0` or newer keeps
+the module's entry, and if that chart also renders
+`DB_POSTGRESDB_SSL_ENABLED` (as upstream `1.15.0` does), each container
+carries the name twice (both `"true"`; Kubernetes may print a "hides
+previous definition" warning). A chart that does not render it leaves the
+module's entry as the only one. A strategic merge patch matches list
+entries by `name`, so a later change that removes one of two same-named
+entries (for example switching such a deployment to the upstream
+repository) is the riskiest path: check the pods afterwards as below, and
+`kubectl rollout restart` with a re-apply if the name went missing.
+
+**Expected `DB_POSTGRESDB_SSL_ENABLED` shape after the upgrade**, per n8n
+container (main, worker, and webhook-processor; the `task-runner` sidecar
+carries none):
+
+| Chart source and TLS | Expected entries | ConfigMap `n8n` |
+| --- | --- | --- |
+| Upstream `n8n_chart_repository`, numbered `1.15.0` or newer, TLS on | Exactly one, `configMapKeyRef` `n8n` / `DB_POSTGRESDB_SSL_ENABLED` | `DB_POSTGRESDB_SSL_ENABLED: "true"`, no `DB_POSTGRESDB_SSL` |
+| Custom repository or prerelease whose chart does not render the name | Exactly one, the module's `value: "true"` | Whatever that chart renders (for example `DB_POSTGRESDB_SSL`); not checked |
+| Custom repository or prerelease whose chart renders the name | Two by design: the chart's `configMapKeyRef` first, then the module's `value: "true"` | `DB_POSTGRESDB_SSL_ENABLED: "true"` |
+| `postgres_external_ssl_mode = "disable"` (any chart) | None | No `DB_POSTGRESDB_SSL*` key |
+
+**Check after the upgrade** (namespace `n8n` unless you changed it):
+
+1. `helm history n8n -n n8n`: the newest revision is `deployed` with the
+   chart you selected in `n8n_chart_version` (`n8n-1.15.0` for the
+   default; a prerelease or mirrored chart shows its own version), and no
+   `failed` or rolled-back revision came after the previous one
+   (`atomic = true` rolls a failed upgrade back, so a successful-looking
+   apply that left `1.14.0` deployed means it failed).
+2. `kubectl rollout status deploy/n8n-main deploy/n8n-worker deploy/n8n-webhook-processor -n n8n`.
+3. For each of those Deployments, the n8n container's
+   `DB_POSTGRESDB_SSL_ENABLED` entries match the table row for your chart
+   source:
+   `kubectl get deploy n8n-main -n n8n -o json | jq '[.spec.template.spec.containers[] | {name, ssl: [.env[]? | select(.name | startswith("DB_POSTGRESDB_SSL"))]}]'`
+   (the filter also lists `DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED` and
+   `DB_POSTGRESDB_SSL_CA` where your TLS mode renders them; those do not
+   change, and the `task-runner` sidecar lists none).
+4. Where the table expects a ConfigMap key, check it with
+   `kubectl get configmap n8n -n n8n -o json | jq '.data | with_entries(select(.key | startswith("DB_POSTGRESDB_SSL")))'`.
+5. With TLS on, `printenv DB_POSTGRESDB_SSL_ENABLED` in a running pod
+   prints `true`, and the n8n logs show no PostgreSQL connection or TLS
+   errors.
+6. `tests/scripts/smoke-test.sh` passes.
+
+Failure signs: the Helm upgrade fails with
+`valueFrom: Invalid value: "": may not be specified when 'value' is not empty`
+(the patch kept the old literal next to the new reference), a container
+whose `DB_POSTGRESDB_SSL_ENABLED` entries differ from its table row (for
+example none with TLS on, or two on the upstream chart), or main pods
+failing their readiness probe on database connection errors after the
+roll.
 
 ## Moving to chart 2.0
 
@@ -106,8 +415,9 @@ different for this module's configurations. The three upstream changes:
 - **Values validation reports every failure in one render** (n8n-hosting
   #209). Only the error text changes when several checks fail at once.
 
-The chart's `appVersion` moved to `2.41.4`; inert here because
-`n8n_image_tag` always sets the image.
+The chart's `appVersion` moved to `2.41.4`. This was inert at the time,
+when `n8n_image_tag` always set the image; with today's null default an
+unpinned caller on this chart runs `2.41.4`.
 
 ## Moving from chart 1.11.0 to 1.13.0
 
@@ -122,10 +432,13 @@ changes that matter are in `templates/`, which is why the offline
 diffing values.
 
 **The chart's `image.tag` default moved from floating `stable` to its
-`appVersion`.** Inert here: this module always sets `image.tag` from
-`n8n_image_tag`, so nothing about the running application changes on the
-chart bump. The AWS and GCP siblings, whose `n8n_image_tag` defaults to
-null, have to pin before upgrading; this module does not.
+`appVersion`.** This was inert at the time of this bump, when the module
+always set `image.tag` from `n8n_image_tag`. Since `n8n_image_tag` defaults
+to null, this is what lets a null tag count as a known version on charts
+from `1.12.0` (see
+[Moving to the chart-default image tag](#moving-to-the-chart-default-image-tag));
+on `1.11.0` and older a null tag runs the floating `stable` tag, and the
+plan warns.
 
 **The first upgrade resets the worker count to 1, once.**
 Chart `1.13.0` stops setting `spec.replicas` on the worker Deployment
@@ -184,7 +497,7 @@ main, so the sidecar was idle there. Main pods roll once to drop the
 container. `n8n_task_runner_*` resources now describe worker pods only, and
 the advisory capacity check (`check.autoscaling_maxima_fit_aks_capacity`)
 stops adding the sidecar request to the main ceiling for the verified
-charts `1.12.0`, `1.13.0`, and `1.14.0` (`local.n8n_chart_has_worker_only_runners`);
+charts `1.12.0`, `1.13.0`, `1.14.0`, `1.15.0`, and `1.16.0` (`local.n8n_chart_has_worker_only_runners`);
 any other `n8n_chart_version` keeps the conservative allowance. Verify
 JavaScript and Python Code nodes through workers after the upgrade,
 including manual executions from the editor.
@@ -238,7 +551,8 @@ receive neither #201 nor #179 until a new preview build exists.
 ## Bumping
 
 1. Set `n8n_image_tag`, any required `n8n_chart_version`, and, when using a
-   custom application tag, the matching `n8n_task_runner_image_tag`.
+   custom application tag, the matching `n8n_task_runner_image_tag`. With
+   `n8n_image_tag = null`, the chart bump alone is the n8n upgrade.
 2. `terraform plan` and review the diff and warnings. A chart-only bump
    plans as exactly one in-place change to `module.n8n.helm_release.n8n`.
 3. `terraform apply`. Watch the main pods through the rollout:

@@ -110,6 +110,101 @@ Node upgrades and pool rotations need quota on top of this. `aks_node_upgrade_ma
 3. After a quota increase, the autoscaler's own backoff (observed up to 10-15 minutes) still has to expire before it retries. A `terraform apply` retry immediately after the quota change can fail the same way. Watch `kubectl -n kube-system get configmap cluster-autoscaler-status -o yaml` until the pool's `scaleUp.status` is no longer `Backoff`, then re-run `terraform apply`.
 4. Alternatively, lower `aks_node_vm_size` or `aks_node_count_max` (which size the user pool, and the system pool too unless overridden), or `aks_system_node_vm_size` or `aks_system_node_count_max` for the system pool alone, or move to a region/subscription with more headroom.
 
+## `terraform apply`: Application Gateway fails with `ApplicationGatewayNetworkIsolationRequiresSubnetDelegation`
+
+**Symptom**
+
+```text
+Error: creating Application Gateway ... unexpected status 400 (400 Bad Request) with error:
+ApplicationGatewayNetworkIsolationRequiresSubnetDelegation: Application Gateway ... with
+NetworkIsolation requires subnet delegation. Please delegate subnet ...
+```
+
+**Root cause**
+
+The subscription has the `Microsoft.Network/EnableApplicationGatewayNetworkIsolation` feature registered. The capability is generally available; the Azure portal only lists its registration under *Preview features*. Azure requires that feature for private-only (no public IP) Application Gateway v2 deployments, and once it is on, [every v2 gateway in the subscription](https://learn.microsoft.com/azure/application-gateway/application-gateway-private-deployment) must sit in a subnet delegated to `Microsoft.Network/applicationGateways`, public ones included. The sizing examples' gateway subnets are not delegated, because without the feature they do not need to be. A private-only gateway (`appgw_frontend_mode = "internal"`) additionally needs a static private frontend address (`appgw_private_ip_address`) and a route to Key Vault, covered in the next entry.
+
+**Fix**
+
+Check the feature, and delegate the gateway subnet before the gateway is created:
+
+```bash
+az feature show --namespace Microsoft.Network --name EnableApplicationGatewayNetworkIsolation --query properties.state -o tsv
+```
+
+```hcl
+resource "azurerm_subnet" "appgw" {
+  # ...
+  delegation {
+    name = "application-gateways"
+
+    service_delegation {
+      name    = "Microsoft.Network/applicationGateways"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+    }
+  }
+}
+```
+
+`examples/split-ingress` is the worked example (delegated subnet and NSG per gateway, static admin address).
+
+## `terraform apply`: a private-only Application Gateway fails with a bare `InternalServerError`
+
+**Symptom**
+
+```text
+Error: creating Application Gateway ...: polling after CreateOrUpdate: polling failed:
+Status: "InternalServerError"  Message: "An error occurred."
+```
+
+The gateway is left in `provisioningState: Failed`, usually about 6 minutes after the create started. The error carries no detail.
+
+**Root cause**
+
+Seen live with `appgw_frontend_mode = "internal"`, a delegated subnet, and a static private address. A private-only gateway has no public IP and, unless you add separate outbound connectivity (a NAT gateway on the gateway subnet, or a route to a virtual appliance), no route to the internet, but it still has to read its TLS certificate from the Key Vault named by `app_gateway_tls_cert_secret_id`. With the vault reachable only over its public endpoint, Azure fails the create with this generic error. Adding the `Microsoft.KeyVault` service endpoint to the gateway subnet fixed the same configuration (the gateway then created and served traffic); a private endpoint for the vault is the other route, and it works only with the `privatelink.vaultcore.azure.net` private DNS zone linked to the gateway's VNet. Verified live with no service endpoint: a private endpoint with the zone linked created the gateway, while the identical setup with the zone present but not linked failed with the same `InternalServerError` (the gateway cannot resolve the vault to its private address and has no route to the public one). Microsoft lists Key Vault access without a private or service endpoint as a scenario that needs a public IP.
+
+**Fix**
+
+```hcl
+resource "azurerm_subnet" "appgw" {
+  # ...
+  service_endpoints = ["Microsoft.KeyVault"]
+}
+```
+
+Set `persist_id_on_create_before_polling_for_completion = true` in the azurerm provider's `features` block (azurerm 4.75.0 or later; every example sets it). Terraform then records the gateway's ID before polling the create, so the failed gateway stays in state as tainted and the next `terraform apply` replaces it, and `terraform destroy` removes it. Without the flag the failed gateway is orphaned outside state and blocks both the next create (same name) and the subnet delete, so delete it before re-applying:
+
+```bash
+az network application-gateway delete -g <rg> -n <name>
+```
+
+In rare cases Azure refuses to delete a tainted gateway through the API. Try the `az` command above (it uses the same API, so it can fail the same way). If it succeeds, the next `terraform apply` or `terraform destroy` refreshes the address, sees the gateway is gone, and drops it from state, so no `terraform state rm` is needed. Confirm the deletion first: `az network application-gateway show -g <rg> -n <name>` must return `ResourceNotFound`. Run `terraform state rm` on the address only if the gateway cannot be deleted at all and you accept leaving it behind outside Terraform; it then still blocks a gateway with the same name, the subnet delete, and the resource-group delete until Azure support removes it.
+
+## `terraform destroy`: an Application Gateway delete runs for an hour
+
+**Symptom**
+
+`terraform destroy` prints `azurerm_application_gateway...: Still destroying...` for tens of minutes. In one live run Azure marked the delete operation `Failed` after about 7 minutes, the gateway stayed in `provisioningState: Failed`, and the azurerm provider kept polling for over 60 minutes (its per-operation default is 90).
+
+**Root cause**
+
+A gateway left in `Failed` (typically orphaned by a failed first apply, see the previous entry) can reject or stall a delete. Why the provider's poller did not stop on Azure's `Failed` is not established; capture a debug trace if it recurs (below).
+
+**Fix and prevention**
+
+The module and the examples set `timeouts { delete = "20m" }` on their gateways, so a stalled delete fails after at most 20 minutes instead of 90. Create and update keep the provider's 90-minute default, so a slow but successful operation is not cut short. The delete bound covers gateways created after the upgrade, and existing gateways only after their next real update: the azurerm provider stores timeout values in state on a create or an update, and an apply that changes nothing but `timeouts` is a no-op that keeps the stored 90-minute default ([terraform-plugin-sdk#963](https://github.com/hashicorp/terraform-plugin-sdk/issues/963)). Do not replace a healthy gateway just to pick up the new value.
+
+To stop waiting sooner, run this in a second terminal; it returns as soon as Azure marks the gateway `Failed` (it checks every 15 seconds). If the gateway was already `Failed` before the destroy started, it returns at once and proves nothing about the current delete; check the gateway's activity log in the Azure portal instead.
+
+```bash
+az network application-gateway wait -g <rg> -n <name> \
+  --custom "provisioningState=='Failed'" --interval 15 --timeout 1800
+```
+
+Then press Ctrl-C once in the Terraform terminal and wait for it to shut down: Terraform stops polling and tries to write state and release the lock. A second Ctrl-C exits at once and can lose those final state updates. Neither cancels the operation on Azure's side. Delete the gateway with `az network application-gateway delete -g <rg> -n <name>`, confirm it is gone as described in the previous entry, and rerun `terraform destroy` so state catches up.
+
+To see what the provider was polling, rerun with `TF_LOG=DEBUG TF_LOG_PATH=destroy.log`; that trace is what the azurerm and go-azure-sdk maintainers need. A debug log can contain Azure API request and response bodies for the resources in the run, including access keys, connection strings and cluster credentials. Keep the file private, and review and redact it before attaching it to an issue.
+
 ## Changing `aks_node_os_disk_size_gb` on an existing cluster disrupts workloads
 
 **Symptom**
@@ -181,6 +276,33 @@ This input has no effect at all when `create_aks = false`; `check.aks_tuning_req
 
 The Standard and Premium tiers add an hourly charge per cluster. Premium is a prerequisite for AKS Long Term Support, but this module does not set the cluster's `support_plan`.
 
+## Changing `aks_kubernetes_version` upgrades the control plane and both node pools
+
+**Validation scope.** The default (`aks_node_pools_follow_cluster_version = true`) was observed live on 2026-10-14 with `azurerm` 5.9.0 (`examples/small`, `swedencentral`, 1.35 to 1.36, issue [#85](https://github.com/n8n-io/terraform-azurerm-n8n/issues/85)). The control-plane-only behavior that `false` keeps was observed live the same day, before this setting existed (`azurerm` 4.81.0; see [`qualification-runs/2026-10-14-aks-1.36-swedencentral.md`](./qualification-runs/2026-10-14-aks-1.36-swedencentral.md)). The `false` setting itself is checked by plan only.
+
+**Symptom**
+
+An apply that changed `aks_kubernetes_version` on an existing cluster (for example, moving to a module release whose default is `1.36` without pinning the input) runs much longer than a control plane upgrade (about 22 minutes for `examples/small`), n8n pods restart, and extra nodes briefly appear in `kubectl get nodes`. The plan showed two in-place updates (`2 to change`) and no replacement: `kubernetes_version` and `default_node_pool[0].orchestrator_version` on `azurerm_kubernetes_cluster.n8n`, and `orchestrator_version` on `azurerm_kubernetes_cluster_node_pool.n8n_user`.
+
+**Root cause**
+
+While `aks_node_pools_follow_cluster_version` is `true` (the default), both pools set `orchestrator_version` to `aks_kubernetes_version`. In one cluster update the provider first upgrades the control plane, then sends the system pool's new version through the agent pool API. `azurerm_kubernetes_cluster_node_pool.n8n_user` references the cluster, so Terraform upgrades it only after the cluster update finishes. AKS rejects a pool version the control plane does not run yet. `orchestrator_version` is not a rotation property, so no pool is recreated: AKS surge-upgrades each pool in place. It adds `aks_node_upgrade_max_surge` nodes (default `10%`, rounded up, so one node per pool at the module's default sizing), then cordons, drains, and replaces each node. Draining respects PodDisruptionBudgets: with multi-main the main budget (`minAvailable: 1`) keeps one main pod serving, while with `n8n_main_hpa_min_replicas = 1` the chart renders no main budget and the editor is unavailable while its pod moves. Components that run a single replica have no budget either: with `examples/small`'s one worker, queued executions wait in Redis while the worker moves. The API server can also be briefly unavailable during the control plane step, and `time_sleep.aks_api_warmup` does not run again on an update.
+
+In the live run the apply took 21m52s: the cluster update 13m36s (control plane about 2.5 minutes, then the system pool about 10 minutes) and the `n8nuser` pool 8m5s, which started only after the cluster update finished. Each pool grew from 2 to 3 nodes during its upgrade, so the peak was one extra `Standard_D2s_v5` (2 vCPU) and no `OperationNotAllowed`. Sampled every 5 to 8 seconds, `/readyz` and HTTPS `/healthz` through the Application Gateway never failed (169 of 169 samples), one main pod and one webhook processor stayed ready throughout, and no eviction was blocked. The single worker had no ready replica for about 100 seconds, mostly spent pulling its image on the new node. Both pools then reported `orchestratorVersion` `1.36` and `currentOrchestratorVersion` `1.36.4`, every node reported `v1.36.4`, and the next plans were clean.
+
+The module passes the version through verbatim. A minor alias such as `1.36` resolves to the latest GA patch at upgrade time and stays `1.36` in state, so a later patch release neither upgrades the nodes nor changes the plan. A pool created before this setting existed, or with it off, stores the cluster's `kubernetes_version` at creation (for example `1.35`, observed live as the pools' `orchestratorVersion` next to `currentOrchestratorVersion` `1.35.8`), so a cluster whose pools already run the cluster's version plans no change when the version does not change. A pool upgraded out of band to a specific patch (for example with `az aks nodepool upgrade --kubernetes-version 1.36.4`) stores that patch, so the first apply with the setting on plans a one-time in-place `orchestrator_version` change from `1.36.4` to `1.36`. AKS does not upgrade a pool when only the alias changes within the same minor ([AKS agent pools API](https://learn.microsoft.com/rest/api/aks/agent-pools/create-or-update)), so no node is drained; check with `az aks nodepool list --query "[].orchestratorVersion"` before applying. A cluster whose control plane was already upgraded with the setting off, leaving the pools behind, plans the two pool upgrades on the first apply with the setting on, even though `aks_kubernetes_version` did not change, and that upgrade drains every node; compare `az aks show` with `az aks nodepool list` first.
+
+The module sets no `automatic_upgrade_channel` (Azure treats it as `none`) and no maintenance windows, so the cluster is not opted into routine Kubernetes auto-upgrades. The exception is an unsupported version: starting June 1, 2027, AKS upgrades a cluster that stays on an unsupported version after its 60-day platform support grace period ends. That platform-initiated upgrade runs regardless of the auto-upgrade channel, ignores maintenance windows, and can override Pod Disruption Budgets ([AKS auto-upgrade](https://learn.microsoft.com/azure/aks/auto-upgrade-cluster#customer-versus-aks-initiated-cluster-autoupgrades)). Keep `aks_kubernetes_version` on a supported version to avoid it. `node_os_upgrade_channel` stays at the provider default, `NodeImage`: AKS updates the node OS image automatically, which reimages nodes but keeps their Kubernetes version. The module configures no `maintenance_window_node_os`, so AKS chooses when those node image upgrades run.
+
+A caller that sets `aks_kubernetes_version` explicitly sees no change from a new default. With `create_aks = false` neither input has an effect; `check.aks_tuning_requires_module_managed_aks` warns (non-failing) if either is set to anything other than its default.
+
+**Resolution**
+
+1. Change the version in its own apply, without other module changes, and confirm the plan contains only the two in-place updates above. When a module release moves this default together with other defaults, pin the old version first (for example `aks_kubernetes_version = "1.35"`), apply the rest of the release, then remove the pin in a separate apply. Minor versions cannot be skipped, so move one minor per apply. AKS cannot downgrade.
+2. Before applying, confirm vCPU quota headroom for the surge nodes: `aks_node_upgrade_max_surge` extra nodes per pool, where an integer is used as is and a percentage is rounded up against the pool's node count (the default `10%` is one node for pools of 1 to 10 nodes). The pools upgrade one after the other, so reserve the larger pool's surge in its VM size (`tests/scripts/preflight-region-check.sh` checks only the autoscaler ceiling). A shortfall fails the pool upgrade with `OperationNotAllowed` and leaves that pool on the old version; raise the quota and apply again.
+3. If an apply that combined the upgrade with Kubernetes or Helm changes fails with `ServiceUnavailable`, `InternalError`, or a connection timeout, wait until `kubectl get --raw=/readyz` returns `ok`, then run `terraform plan` and `terraform apply` again. Any step that already finished is not repeated.
+4. To upgrade only the control plane from Terraform, set `aks_node_pools_follow_cluster_version = false` (this plans no change by itself). The pools then keep their version, and the plan stays clean because `orchestrator_version` is computed. Upgrade them outside Terraform, one at a time, with `az aks nodepool upgrade --resource-group <rg> --cluster-name <cluster> --name system --kubernetes-version <version>`, then `--name n8nuser`. Control plane and node pools may differ by up to three minor versions.
+
 ## `terraform apply`: `no cached repo found … kedacore-index.yaml`
 
 **Symptom**
@@ -195,7 +317,7 @@ open /Users/<you>/Library/Caches/helm/repository/kedacore-index.yaml: no such fi
 
 **Root cause**
 
-The `hashicorp/helm` Terraform provider (v2.x) embeds Helm SDK v3 and reuses the local Helm CLI's repository cache (`$HELM_REPOSITORY_CACHE`). When the system Helm CLI is **Helm 4** (released 2025) the cache layout differs slightly from the v3 SDK's expectations, so the SDK fails to find the index file even though the chart URL is hard-coded on `helm_release.keda`. This is environmental, not a module bug — but anyone running Helm 4 on macOS will see it.
+The `hashicorp/helm` Terraform provider (both v2.x and v3.x) embeds Helm SDK v3 and reuses the local Helm CLI's repository cache (`$HELM_REPOSITORY_CACHE`). When the system Helm CLI is **Helm 4** (released 2025) the cache layout differs slightly from the v3 SDK's expectations, so the SDK fails to find the index file even though the chart URL is hard-coded on `helm_release.keda`. This is environmental, not a module bug, but anyone running Helm 4 on macOS will see it.
 
 The n8n chart is OCI-pulled and not affected only when `n8n_chart_repository` stays at its default, `oci://ghcr.io/n8n-io/n8n-helm-chart`, or another `oci://` mirror. An `n8n_chart_repository` pointed at an `https://` mirror instead uses the same classic Helm repository path as `helm_release.keda` and can hit this same cache issue.
 
@@ -352,12 +474,27 @@ kubectl -n n8n get pods -l app.kubernetes.io/component=main
 # 2. Tail logs for the migration-race signature.
 kubectl -n n8n logs -l app.kubernetes.io/component=main --tail=200 | grep -E 'already exists|CREATE INDEX'
 
-# 3. Bounce the deployment so all pods come up against the migrated schema.
-kubectl -n n8n rollout restart deployment/n8n
-kubectl -n n8n rollout status deployment/n8n --timeout=5m
+# 3. Bounce the three n8n Deployments so their pods come up against the migrated schema.
+kubectl -n n8n rollout restart \
+  deployment/n8n-main deployment/n8n-worker deployment/n8n-webhook-processor
+for d in n8n-main n8n-worker n8n-webhook-processor; do
+  kubectl -n n8n rollout status "deployment/$d" --timeout=5m || break
+done
 ```
 
-If the UI still hangs after a manual restart, the migration is probably wedged in `pg_stat_activity`. Connect from a bootstrap pod (see the uuid-ossp section above), run `SELECT pid, state, query FROM pg_stat_activity WHERE state != 'idle';`, and `pg_cancel_backend(pid)` any session stuck on `CREATE INDEX`. Then `kubectl -n n8n rollout restart deployment/n8n`. If the race recurs on subsequent applies, raise `var.n8n_helm_post_install_settle_seconds` (e.g. to 120) so the Ingress wait window comfortably outlasts the chart's leader-election bootstrap.
+If `var.n8n_worker_pools` is non-empty, also bounce the pool Deployments:
+
+```bash
+# 3a. Bounce the worker-pool Deployments.
+kubectl -n n8n rollout restart deployment -l app.kubernetes.io/component=worker-group
+for d in $(kubectl -n n8n get deployment -l app.kubernetes.io/component=worker-group -o name); do
+  kubectl -n n8n rollout status "$d" --timeout=5m || break
+done
+```
+
+Each loop stops checking further Deployments after its first rollout failure. If that happens, investigate the failed Deployment before you run the next step.
+
+If the UI still hangs after a manual restart, the migration is probably wedged in `pg_stat_activity`. Connect from a bootstrap pod (see the uuid-ossp section above), run `SELECT pid, state, query FROM pg_stat_activity WHERE state != 'idle';`, and `pg_cancel_backend(pid)` any session stuck on `CREATE INDEX`. Then restart the Deployments again as in steps 3 and 3a above. If the race recurs on subsequent applies, raise `var.n8n_helm_post_install_settle_seconds` (e.g. to 120) so the Ingress wait window comfortably outlasts the chart's leader-election bootstrap.
 
 ## Main topology changes report competing leaders or missing execution data
 

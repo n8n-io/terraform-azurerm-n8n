@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: MIT
 
 terraform {
-  required_version = ">= 1.12"
+  required_version = ">= 1.13"
 
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
-      version = ">= 4.39.0, < 5.0.0"
+      version = ">= 5.5.0, < 6.0.0"
     }
     kubernetes = {
       source  = "hashicorp/kubernetes"
@@ -15,7 +15,7 @@ terraform {
     }
     helm = {
       source  = "hashicorp/helm"
-      version = "~> 2.12"
+      version = "~> 3.0"
     }
     kubectl = {
       source  = "gavinbunney/kubectl"

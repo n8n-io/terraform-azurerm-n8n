@@ -47,6 +47,11 @@ run "small_tier_plan" {
   }
 
   assert {
+    condition     = length(azurerm_subnet.postgres.service_endpoint) == 1 && azurerm_subnet.postgres.service_endpoint[0].service == "Microsoft.Storage"
+    error_message = "The PostgreSQL subnet must keep its single Microsoft.Storage service endpoint (the azurerm 5.x service_endpoint block)."
+  }
+
+  assert {
     condition     = azurerm_subnet.redis.private_endpoint_network_policies == "Disabled" && azurerm_subnet.private_endpoints.private_endpoint_network_policies == "Disabled"
     error_message = "Both private-endpoint subnets must disable private endpoint network policies."
   }
@@ -71,6 +76,11 @@ run "small_tier_plan" {
   assert {
     condition     = module.n8n.n8n_url == "https://n8n.test.example.com"
     error_message = "The root module URL output must preserve the canonical domain."
+  }
+
+  assert {
+    condition     = var.partner_id == "f1198e81-0323-4ce9-9753-ed1a8c596b19"
+    error_message = "partner_id must default to n8n's Microsoft-issued Customer Usage Attribution GUID."
   }
 }
 
@@ -144,5 +154,152 @@ run "small_tier_blob_delete_retention_days_override" {
   assert {
     condition     = module.n8n.n8n_url == "https://n8n.test.example.com"
     error_message = "Setting blob_delete_retention_days must not change unrelated example outputs."
+  }
+}
+
+# Offline license activation passthrough. The root module requires exactly one
+# license credential, so this plan only succeeds if n8n_license_cert_secret_ref
+# reaches module.n8n while n8n_license_key stays null.
+run "small_tier_license_cert_secret_ref_passthrough" {
+  command = plan
+
+  variables {
+    n8n_license_key             = null
+    n8n_license_cert_secret_ref = { name = "n8n-license-cert", key = "cert" }
+    n8n_extra_env = [
+      { name = "N8N_INSTANCE_ID", value = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
+    ]
+  }
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nsmall-tls-test.vault.azure.net/secrets/n8nsmall-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  assert {
+    condition     = module.n8n.n8n_url == "https://n8n.test.example.com"
+    error_message = "Selecting the offline certificate path must not change unrelated example outputs."
+  }
+}
+
+run "small_tier_n8n_image_tag_defaults_to_the_chart_appversion" {
+  command = plan
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nsmall-tls-test.vault.azure.net/secrets/n8nsmall-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  assert {
+    condition     = module.n8n.n8n_image_tag == null
+    error_message = "Leaving n8n_image_tag unset must pass null through to the root module, so the chart's appVersion runs."
+  }
+}
+
+run "small_tier_n8n_image_tag_override" {
+  command = plan
+
+  variables {
+    n8n_image_tag = "2.42.4"
+  }
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nsmall-tls-test.vault.azure.net/secrets/n8nsmall-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  assert {
+    condition     = module.n8n.n8n_image_tag == "2.42.4"
+    error_message = "Setting n8n_image_tag must pass the pinned tag through to the root module unchanged."
+  }
+}
+
+run "small_tier_rejects_a_malformed_n8n_image_tag" {
+  command = plan
+
+  variables {
+    n8n_image_tag = "latest"
+  }
+
+  expect_failures = [var.n8n_image_tag]
+}
+
+# The root module has no output for the node pool version, so this run only
+# proves the example plans with false. tflint's terraform_unused_declarations
+# rule fails CI if main.tf stops passing the variable to module.n8n, and the
+# root suite asserts what false does to both node pools.
+run "small_tier_node_pools_follow_cluster_version_opt_out" {
+  command = plan
+
+  variables {
+    aks_node_pools_follow_cluster_version = false
+  }
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nsmall-tls-test.vault.azure.net/secrets/n8nsmall-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  assert {
+    condition     = module.n8n.n8n_url == "https://n8n.test.example.com"
+    error_message = "Opting out of node pool upgrades must not change unrelated example outputs."
+  }
+}
+
+run "rejects_malformed_partner_id" {
+  command = plan
+
+  variables {
+    partner_id = "not-a-guid"
+  }
+
+  expect_failures = [var.partner_id]
+}
+
+# Explicit null on a nullable variable with a non-null default is not
+# replaced by the default, so the validation itself must accept null.
+run "accepts_partner_id_opt_out" {
+  command = plan
+
+  variables {
+    partner_id = null
+  }
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nsmall-tls-test.vault.azure.net/secrets/n8nsmall-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+}
+
+# Uppercase input with the pid- prefix and -partnercenter suffix covers the
+# case-insensitive regex and both optional forms in one plan.
+run "accepts_partner_id_pid_partnercenter_form" {
+  command = plan
+
+  variables {
+    partner_id = "PID-F1198E81-0323-4CE9-9753-ED1A8C596B19-partnercenter"
+  }
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nsmall-tls-test.vault.azure.net/secrets/n8nsmall-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
   }
 }

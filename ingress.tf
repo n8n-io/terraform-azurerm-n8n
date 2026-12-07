@@ -118,9 +118,14 @@ resource "azurerm_web_application_firewall_policy" "appgw" {
   location            = var.location
 
   policy_settings {
-    enabled                     = true
-    mode                        = var.appgw_waf_mode
-    request_body_check          = true
+    enabled            = true
+    mode               = var.appgw_waf_mode
+    request_body_check = true
+    # Pinned to what every azurerm 4.x create sent when the argument was
+    # unset. The azurerm 5.0 upgrade guide documents a `true` default that
+    # 5.x does not implement yet; pinning keeps a later provider release from
+    # starting to enforce the upload limit below on existing gateways.
+    file_upload_enforcement     = false
     file_upload_limit_in_mb     = 100
     max_request_body_size_in_kb = 128
   }
@@ -199,7 +204,8 @@ resource "azurerm_application_gateway" "n8n" {
     content {
       name                          = local.appgw_frontend_ip_configuration_name
       subnet_id                     = var.appgw_subnet_id
-      private_ip_address_allocation = "Dynamic"
+      private_ip_address_allocation = "Static"
+      private_ip_address            = var.appgw_private_ip_address
     }
   }
 
@@ -247,6 +253,18 @@ resource "azurerm_application_gateway" "n8n" {
   ) : null
 
   tags = merge(local.common_tags, { Name = local.app_gateway_name })
+
+  # Bound the provider's delete wait. The azurerm default is 90 minutes per
+  # operation, and a gateway that landed in provisioningState Failed (for
+  # example after a partially failed first apply) made `terraform destroy`
+  # poll for over an hour after Azure had already marked the delete failed.
+  # Create and update keep the provider default, so a slow but successful
+  # operation is not turned into a failure. The provider stores timeouts in
+  # state only on a create or a real update: a gateway that existed before
+  # this value was added keeps the 90-minute delete default until then.
+  timeouts {
+    delete = "20m"
+  }
 
   # AGIC owns the listener, pool, probe, and path-map blocks it renders from
   # the Ingress. ssl_certificate is deliberately not ignored: AGIC references
@@ -300,6 +318,56 @@ resource "azurerm_role_assignment" "agic_addon_appgw_subnet_network_contributor"
   scope                = var.appgw_subnet_id
   role_definition_name = "Network Contributor"
   principal_id         = azurerm_kubernetes_cluster.n8n[0].ingress_application_gateway[0].ingress_application_gateway_identity[0].object_id
+}
+
+# ── Client IP without the source port ────────────────────────────────────────
+# Application Gateway v2 writes X-Forwarded-For as IP:port, so with
+# N8N_PROXY_HOPS=1 Express reports req.ip as "203.0.113.7:51234". n8n's
+# express-rate-limit then rejects the key (ERR_ERL_INVALID_IP_ADDRESS) and
+# the per-IP limiter never groups one client's requests. The
+# {var_add_x_forwarded_for_proxy} server variable is the incoming
+# X-Forwarded-For with the client IP, minus its port, appended, so entries an
+# upstream proxy such as Azure Front Door added survive and n8n_proxy_hops = 2
+# still resolves the right client. {var_client_ip} would drop them.
+#
+# The gateway ignores rewrite_rule_set changes because AGIC owns it, so the
+# rule set is an AzureApplicationGatewayRewrite custom resource that AGIC
+# reconciles onto the gateway and attaches through the Ingress annotation in
+# local.appgw_ingress_default_annotations. kubectl_manifest defers schema
+# resolution to apply time, like the KEDA TriggerAuthentication. It depends on
+# time_sleep.aks_api_warmup directly, not only through kubernetes_namespace.n8n,
+# so a caller-owned namespace (create_namespace = false) gets the same API
+# readiness gate. create_ingress requires create_aks, so the gate always exists
+# here.
+resource "kubectl_manifest" "appgw_rewrite_xff" {
+  count = var.create_ingress ? 1 : 0
+
+  yaml_body = yamlencode({
+    apiVersion = "appgw.ingress.azure.io/v1beta1"
+    kind       = "AzureApplicationGatewayRewrite"
+    metadata = {
+      name      = local.appgw_rewrite_xff_name
+      namespace = local.n8n_namespace
+    }
+    spec = {
+      rewriteRules = [{
+        name         = "strip-xff-port"
+        ruleSequence = 100
+        actions = {
+          requestHeaderConfigurations = [{
+            actionType  = "set"
+            headerName  = "X-Forwarded-For"
+            headerValue = "{var_add_x_forwarded_for_proxy}"
+          }]
+        }
+      }]
+    }
+  })
+
+  depends_on = [
+    kubernetes_namespace.n8n,
+    time_sleep.aks_api_warmup,
+  ]
 }
 
 # ── AGIC-managed Kubernetes Ingress ──────────────────────────────────────────
@@ -395,6 +463,7 @@ resource "kubernetes_ingress_v1" "n8n" {
     azurerm_role_assignment.agic_addon_appgw_subnet_network_contributor,
     azurerm_role_assignment.agic_addon_rg_reader,
     time_sleep.n8n_helm_settle,
+    kubectl_manifest.appgw_rewrite_xff,
   ]
 }
 
@@ -419,12 +488,19 @@ check "ingress_tuning_requires_module_managed_ingress" {
   }
 }
 
+check "appgw_private_ip_requires_internal_frontend" {
+  assert {
+    condition     = var.appgw_private_ip_address == null || (var.create_ingress && var.appgw_frontend_mode == "internal")
+    error_message = "appgw_private_ip_address is set, but the module-managed Application Gateway has no private frontend (appgw_frontend_mode is public or create_ingress is false), so the address is ignored."
+  }
+}
+
 check "ingress_annotations_override_module_controls" {
   assert {
     condition = var.create_ingress ? length(setintersection(
       toset(keys(var.ingress_annotations)),
       local.appgw_ingress_control_annotation_names,
     )) == 0 : true
-    error_message = "ingress_annotations overrides one or more module-owned AGIC annotations for TLS, frontend selection, backend protocol, timeout, draining, or affinity. Caller annotations are merged last and win; confirm the override preserves the intended dedicated ingress control."
+    error_message = "ingress_annotations overrides one or more module-owned AGIC annotations for TLS, frontend selection, backend protocol, timeout, draining, affinity, or the X-Forwarded-For rewrite. Caller annotations are merged last and win; confirm the override preserves the intended dedicated ingress control. A caller rewrite rule set replaces n8n-strip-xff-port, so it must strip the client port from X-Forwarded-For itself."
   }
 }

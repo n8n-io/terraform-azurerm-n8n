@@ -188,9 +188,12 @@ fails the plan instead, or the apply if the zone ID is only known then. See
   on the module block defers the module's data source reads to apply time.
   That weakens the plan-time protection of `pg_storage_drift_guard_enabled`
   (see the comment above `data.azurerm_postgresql_flexible_server.current`
-  in `database.tf`), and with `create_ingress = true` it replaces the two
-  AGIC `Reader` role assignments, whose scope comes from
-  `data.azurerm_resource_group.n8n`. A live test that created the zones and
+  in `database.tf`). The two AGIC `Reader` role assignments are not affected:
+  their scope comes from the AGIC identity's resource ID, not a data source,
+  so once that identity exists `depends_on` cannot make the scope unknown at
+  plan time. On the first apply the scope is unknown until the identity is
+  created, but the assignments are being created too, so nothing is
+  replaced. A live test that created the zones and
   links in the same apply without `depends_on` resolved correctly once the
   apply finished, so prefer an earlier apply over `depends_on`.
 - **Permissions.** The identity running Terraform must be allowed to write
@@ -235,8 +238,9 @@ hide a real misconfiguration as well.
 
 Plan this change in its own apply, save and review the plan before
 applying, and back up the n8n encryption key and the database first. The
-behavior below follows from the `hashicorp/azurerm` v4.81.0 source,
-Microsoft's documentation, and one live test of `examples/small` that moved
+behavior below follows from the `hashicorp/azurerm` v4.81.0 source
+(rechecked unchanged in v5.9.0), Microsoft's documentation, and one live
+test of `examples/small` on azurerm 4.x that moved
 all three services to caller-owned zones with the same names and back
 again. Timings from that test are a guide, not a guarantee. There are two
 cases.
@@ -439,9 +443,15 @@ in different repositories on the same mirror, and `n8n_image_pull_secrets`
 grants both images' pods registry authentication through the same Secret
 names. Set `n8n_task_runner_image_tag` alongside
 `n8n_task_runner_image_repository`: left null, the sidecar inherits
-`n8n_image_tag`, and a plan-time warning
-(`check.custom_task_runner_repository_needs_an_explicit_tag`) reminds you
-that the mirror must carry that tag.
+`n8n_image_tag` (or the chart's `appVersion` when it is null), and a
+plan-time warning (`check.custom_task_runner_repository_needs_an_explicit_tag`)
+reminds you that the mirror must carry that tag. Likewise, set
+`n8n_image_tag` alongside `n8n_image_repository`: left null, the chart
+appends its own default tag, which moves with `n8n_chart_version`, and
+`check.custom_image_repository_needs_an_explicit_tag` warns. A mirrored
+chart (`n8n_chart_repository`) with a null `n8n_image_tag` also draws
+`check.n8n_image_version_is_known`, because the module cannot verify what
+that chart's default tag is.
 
 #### Authenticating to a private chart mirror
 
@@ -453,8 +463,10 @@ happens during `terraform apply`, and a failure there fails the release. That
 machine must be able to authenticate to the mirror. The cluster's
 `n8n_image_pull_secrets` do not help here: they only authenticate image
 pulls by the cluster's nodes. For an OCI mirror such as Azure Container
-Registry, add a `registry` block to the caller's `helm` provider
-configuration, with the registry URL, a username, and a password or token.
+Registry, add an entry to the `registries` list attribute in the caller's
+`helm` provider configuration (`registries = [{ url = ..., username = ...,
+password = ... }]` on the 3.x provider, which replaced 2.x's `registry`
+blocks), with the registry URL, a username, and a password or token.
 The provider block belongs to the calling root, not this module, so the
 credentials stay under the caller's control.
 
@@ -489,17 +501,23 @@ independently rejects a timeout that leaves no margin before
 
 ### Kubernetes Secret references
 
-Five inputs support a caller-managed Kubernetes Secret reference. The four
+Six inputs support a caller-managed Kubernetes Secret reference. The five
 credential references replace a Terraform-managed value and use
 `object({ name = string, key = string })`:
 
 | Data | Secret-ref input | Conflicts with |
 |---|---|---|
-| n8n license key | `n8n_license_key_secret_ref` | `n8n_license_key` |
+| n8n license key | `n8n_license_key_secret_ref` | `n8n_license_key`, `n8n_license_cert_secret_ref` |
+| n8n offline license certificate | `n8n_license_cert_secret_ref` | `n8n_license_key`, `n8n_license_key_secret_ref` |
 | n8n encryption key | `n8n_encryption_key_secret_ref` | `n8n_encryption_key` |
 | PostgreSQL password (external database, or the managed server with `postgres_password_write_only = true`) | `postgres_password_secret_ref` | `postgres_external_password` |
 | External Redis password | `redis_password_secret_ref` | `redis_external_password` |
 | n8n credential overwrite JSON | `n8n_credentials_overwrite_secret_ref` | `CREDENTIALS_OVERWRITE_DATA` or `CREDENTIALS_OVERWRITE_DATA_FILE` in `n8n_extra_env`; the reserved volume name `credentials-overwrite`; the reserved mount path `/etc/n8n/credentials-overwrite` |
+
+`n8n_license_cert_secret_ref` renders into the shared `env.shared` map as an
+`N8N_LICENSE_CERT` `{secretKeyRef}` value, not into the chart's
+`license.existingSecret` block — see [Offline license
+activation](../README.md#offline-license-activation) in the root README.
 
 `n8n_credentials_overwrite_secret_ref` uses
 `object({ name = string, key = optional(string, "credentials-overwrite.json") })`.
@@ -822,7 +840,7 @@ writes the administrator password through
 `azurerm_postgresql_flexible_server.n8n`'s write-only
 `administrator_password_wo` argument instead of generating one with
 `random_password.postgres_admin`. This needs Terraform >= 1.11 and azurerm
->= 4.39.0, both already required by this module's `versions.tf`. Feed the
+>= 4.39.0, both already met by this module's `versions.tf`. Feed the
 actual value in through `postgres_admin_password_wo`, an `ephemeral` module
 variable, so this module never writes it to a plan or state file. Increment
 `postgres_admin_password_wo_version` whenever you rotate it: Terraform only
