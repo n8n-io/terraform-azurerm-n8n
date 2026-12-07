@@ -14,18 +14,22 @@ Use this example when some executions need different hardware or isolation: heav
 >
 > - **n8n 2.39.0 or later** on the image. That is the first release that reads `N8N_WORKER_POOLS_ENABLED` and `N8N_WORKER_POOL_NAME`; an older image accepts both and ignores them, so the pods come up healthy with the feature doing nothing. The root module enforces the floor as a validation on `n8n_image_tag` whenever `n8n_worker_pools` is non-empty; its own default (null) resolves to the floating `stable` tag on the preview chart, which the plan cannot verify against that floor, so that validation rejects the plan. This example pins its own default, `3.4.1`, above that floor -- chosen to also satisfy chart 2.0's own n8n-3.x requirement, which a plain apply with the pools left commented out needs regardless of worker pools.
 > - **A license carrying `feat:workerPools`.** Without it a worker started with `N8N_WORKER_POOL_NAME` exits 1 with `worker pools are not licensed`, every pool pod crash-loops, and the Helm release fails its wait and is rolled back by `atomic`, so the apply fails. Terraform cannot see entitlements at plan, so the log line is the diagnosis: `kubectl -n n8n logs -l n8n.io/worker-pool=<pool> -c n8n-worker --previous | grep licensed`. Multi-main (this example's default) also needs `feat:multipleMainInstances`; set `n8n_main_hpa_min_replicas = 1` to run single-main on a license that lacks it.
-> - **A chart 2.x build that renders `queueMode.workerGroups`.** No published chart carries it yet (neither `1.16.0`, the last 1.x release, nor `2.0.0-rc.1` or `2.0.0` does); the feature is [n8n-io/n8n-hosting#189](https://github.com/n8n-io/n8n-hosting/pull/189), merged to the chart's `preview/worker-pools` branch, which predates chart 2.0's `env.shared`/`env.worker` model and has not been rebased onto it. A pre-2.0 build of that branch (e.g. `1.11.0-preview.workerpools.1`, the one `oci://ghcr.io/n8n-io/n8n-helm-chart` currently publishes) ignores the `env.shared`/`env.worker`/`env.webhookProcessor` values this module sends, so n8n would start with no database, Redis, encryption key, or any other configuration at all. `n8n_chart_version`'s own validation therefore rejects every chart below major 2, with no prerelease exemption. See [Getting a chart that renders pools](#getting-a-chart-that-renders-pools) below.
+> - **A chart 2.x build that renders `queueMode.workerGroups`.** No published chart carries it yet (neither `1.16.0`, the last 1.x release, nor `2.0.0-rc.1` or `2.0.0` does); the feature is [n8n-io/n8n-hosting#189](https://github.com/n8n-io/n8n-hosting/pull/189), merged to the chart's `preview/worker-pools` branch, which predates chart 2.0's `env.shared`/`env.worker` model and has not been rebased onto it. A pre-2.0 build of that branch (e.g. `1.11.0-preview.workerpools.1`, the one `oci://ghcr.io/n8n-io/n8n-helm-chart` currently publishes) ignores the `env.shared`/`env.worker`/`env.webhookProcessor` values this module sends, so every env.*-sourced setting the module sends -- `n8n_extra_env` itself included -- never reaches n8n, even though database, Redis, and the encryption-key Secret (sent through separate chart keys, unaffected by this change) still would. `n8n_chart_version`'s own validation therefore rejects every chart below major 2, with no prerelease exemption. See [Getting a chart that renders pools](#getting-a-chart-that-renders-pools) below.
 >
 > Treat the pool topology as non-production until all three are released.
 >
 > **Upgrading an existing `n8n_worker_pools` deployment past module `0.2.0`
-> is unsupported.** This module's `n8n_chart_version` now requires chart
-> major `2` unconditionally (no prerelease exemption); the only
-> previously-working chart for this example, the `1.11.0`-based preview
-> build, is chart major `1` and now fails that validation outright. There
-> is no in-place path and no workaround -- stay on module `0.2.0` for any
-> deployment using `n8n_worker_pools` until a chart 2.x build that renders
-> `queueMode.workerGroups` exists.
+> has no working path today.** This module's `n8n_chart_version` now
+> requires chart major `2` unconditionally (no prerelease exemption); the
+> only previously-working chart for this example, the `1.11.0`-based
+> preview build, is chart major `1` and now fails that validation
+> outright. A self-built chart 2.x mirror (see
+> [Getting a chart that renders pools](#getting-a-chart-that-renders-pools)
+> below) is the intended eventual route, but it is blocked too right now:
+> the upstream `preview/worker-pools` branch itself still predates chart
+> 2.0's env model, so nothing it can publish today passes this module's
+> guard either. Stay on module `0.2.0` for any deployment using
+> `n8n_worker_pools` until that changes.
 
 ## What it creates
 

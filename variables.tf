@@ -1331,7 +1331,7 @@ variable "keda_chart_version" {
 }
 
 variable "n8n_chart_version" {
-  description = "n8n Helm chart version to deploy, fetched from n8n_chart_repository (default oci://ghcr.io/n8n-io/n8n-helm-chart). Must be an exact version, not a constraint: the Helm provider resolves this literally. The module requires chart 2.x: it passes n8n's environment through the chart 2.0 env.shared / env.worker / env.webhookProcessor maps, which a 1.x chart silently ignores in favor of its own pre-2.0 config.extraEnv, so n8n would start with no database, Redis, encryption key, or any other configuration at all. The default, 2.0.0, is the stable chart (appVersion 3.4.1, n8n 3.x) verified by this module; a mirror must serve this exact version. See docs/upgrading-n8n.md for the chart 1.16.0 to 2.0.0 migration."
+  description = "n8n Helm chart version to deploy, fetched from n8n_chart_repository (default oci://ghcr.io/n8n-io/n8n-helm-chart). Must be an exact version, not a constraint: the Helm provider resolves this literally. The module requires chart 2.x: it passes n8n's environment through the chart 2.0 env.shared / env.worker / env.webhookProcessor maps, which a 1.x chart silently ignores in favor of its own pre-2.0 config.extraEnv, so every env.*-sourced setting this module sends -- log level, proxy/runtime tuning, binary-storage mode, n8n_extra_env itself -- never reaches n8n, even though database, Redis, and the encryption-key Secret (sent through separate chart keys, unaffected by this change) still would. The default, 2.0.0, is the stable chart (appVersion 3.4.1, n8n 3.x) verified by this module; a mirror must serve this exact version. See docs/upgrading-n8n.md for the chart 1.16.0 to 2.0.0 migration."
   type        = string
   default     = "2.0.0"
 
@@ -1357,7 +1357,7 @@ variable "n8n_chart_version" {
     # release that applied clean and rendered n8n with no database, Redis,
     # encryption key, or any other configuration at all.
     condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$", var.n8n_chart_version)) ? tonumber(split(".", var.n8n_chart_version)[0]) >= 2 : true
-    error_message = "n8n_chart_version must be chart major 2 or higher. The module passes n8n's environment through chart 2.0's env.shared / env.worker / env.webhookProcessor maps (see helm_release.n8n), which a chart 1.x silently ignores in favor of its own pre-2.0 config.extraEnv list, so n8n would start with no database, Redis, encryption key, or any other configuration at all."
+    error_message = "n8n_chart_version must be chart major 2 or higher. The module passes n8n's environment through chart 2.0's env.shared / env.worker / env.webhookProcessor maps (see helm_release.n8n), which a chart 1.x silently ignores in favor of its own pre-2.0 config.extraEnv list, so every env.*-sourced setting this module sends never reaches n8n, even though database, Redis, and the encryption-key Secret (sent through separate chart keys, unaffected by this change) still would."
   }
 
   validation {
