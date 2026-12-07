@@ -97,11 +97,10 @@ helm template n8n charts/n8n -f charts/n8n/ci/workerGroups-values.yaml \
 helm template n8n charts/n8n -f charts/n8n/ci/workerGroups-values.yaml \
   | grep -A5 '^kind: ConfigMap$' | grep -B5 'name: n8n-worker'
 
-# 3. Package with a prerelease version tagged "preview.*". The module's
-#    chart-version check takes that specific tag at your word -- any other
-#    prerelease ("-rc.<N>", "-beta.N", "-alpha.N") or a numbered version
-#    does not qualify for the automatic exemption and needs
-#    n8n_worker_pools_chart_verified = true instead.
+# 3. Package with a chart 2.x SemVer prerelease. The module's worker-pool
+#    check takes any hyphenated prerelease at its word (except 2.0.0-rc.N,
+#    which the chart-version validation rejects); numbered versions require
+#    n8n_worker_pools_chart_verified = true after you confirm the chart.
 helm package charts/n8n --version "$CHART_VERSION" --destination /tmp/chart-pkg
 
 # 4. Create the registry and push. The OCI path is <registry>/<repo>/<chart

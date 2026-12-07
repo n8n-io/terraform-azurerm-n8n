@@ -239,7 +239,7 @@ ownership, the worker `ScaledObject`, and task-runner placement are as on
   chart ConfigMap and pod env (n8n-hosting #175). This is the name n8n
   reads, and the module had been setting it itself through
   `config.extraEnv` because older charts used the wrong one (see
-  [PostgreSQL TLS](./postgresql-tls.md#chart-workaround-for-db_postgresdb_ssl_enabled)).
+  [PostgreSQL TLS](./postgresql-tls.md#db_postgresdb_ssl_enabled-chart-20-and-later)).
   Kept as is, every n8n container would carry the name twice, so on the
   upstream repository at a numbered `1.15.0` or newer the module now leaves
   it to the chart (`local.n8n_chart_renders_postgres_ssl_enabled`). The
@@ -337,10 +337,11 @@ chart (appVersion `3.4.1`). With `n8n_image_tag = null` (most deployments),
 this upgrade also moves the running application from n8n 2.x to n8n 3.x.
 `n8n_chart_version` rejects any chart `1.x` and any `2.0.0-rc.N` candidate
 at plan time now; only the `1.11.0`-based `examples/worker-pools` preview
-chart is exempt, since it predates chart 2.0 entirely. A readable
-`n8n_image_tag` below n8n `3.0` also fails the plan: chart 2.x configures
-task runners the way n8n 3.x expects, and an n8n 2.x main stops at startup
-with a missing runner token.
+chart is exempt, since it predates chart 2.0 entirely. Only stable chart
+versions reject a readable `n8n_image_tag` below n8n `3.0`; chart
+prereleases bypass this precondition. Chart 2.x configures task runners the
+way n8n 3.x expects, and an n8n 2.x main stops at startup with a missing
+runner token.
 
 **n8n 3.0's database migration is one-way.** Before you apply:
 

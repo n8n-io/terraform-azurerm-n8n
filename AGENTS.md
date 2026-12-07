@@ -894,8 +894,8 @@ migration.
 **`config.extraEnv` is no longer one shared list.** Chart decision 0012
 replaces it, and `queueMode.workerExtraEnv`, with per-component flat
 `NAME: value` maps: `env.shared`, `env.worker`, `env.webhookProcessor`
-(`env.main` and `env.taskRunner` exist on the chart but this module only
-uses `env.taskRunner`, not `env.main`). `n8n.tf` builds these maps from the
+(`env.main` and `env.taskRunner` exist on the chart but this module uses
+neither). `n8n.tf` builds these maps from the
 module's existing inputs instead of `config.extraEnv` lists. The map-backed
 variables move into per-component ConfigMaps loaded with `envFrom`;
 Secret-backed references (encryption, PostgreSQL, Redis) are unaffected.
