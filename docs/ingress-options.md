@@ -18,6 +18,17 @@ Microsoft is moving AKS ingress guidance toward two newer paths. Both are worth 
 
 Neither alternative is wired into this module. Both are valid for a caller-owned ingress under `create_ingress = false`, as long as the caller reproduces the contract below.
 
+**`create_kubernetes_resources = false` is a different case.** The
+Application Gateway, AGIC addon, WAF policy, and DNS records stay
+module-managed even in that mode (`docs/infrastructure-only.md`), only the
+in-cluster `kubernetes_ingress_v1.n8n` and its AGIC rewrite resource are
+skipped. The operator's own Ingress attaches to the same module-managed
+gateway and must still reproduce every contract below (path-prefix
+ordering, session affinity, `N8N_PROXY_HOPS`), but applies the
+`n8n_appgw_rewrite_manifest` output verbatim instead of writing the
+`AzureApplicationGatewayRewrite` custom resource by hand. See
+[`docs/infrastructure-only.md`](./infrastructure-only.md).
+
 ## Before you set `create_ingress = false`
 
 ### Switching an existing deployment destroys module-owned ingress resources

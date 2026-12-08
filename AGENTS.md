@@ -266,7 +266,7 @@ the caller's own cluster resource or data source, never against
 `module.n8n.aks_kube_config`, when `create_aks = false`), the excluded
 AWS-only capabilities (keyless n8n Azure Key Vault external secrets, IAM
 permission boundaries, AWS KMS controls, RDS snapshot restoration, EBS CSI
-ownership), and the pre-release upgrade boundary (no `moved` blocks; `count`
+ownership), and the pre-0.1.0 upgrade boundary that one change (section 8) hit (no `moved` blocks were possible yet, since the module had not shipped a release to move state from; `count`
 additions move to `[0]` implicitly, the KEDA move into `module.controllers`
 needs `terraform state mv`; back up the encryption key and durable data). Root
 `README.md` gained a "Customer-managed infrastructure" section that
@@ -1235,12 +1235,14 @@ concern, and one deliberate nested call to the directly composable
 | `redis.tf`                        | Managed Azure Managed Redis or external-endpoint contract; `local.redis_connection`. |
 | `storage.tf`                      | Private Azure Blob container, private endpoint, private DNS. |
 | `controllers.tf`, `keda.tf`, `n8n.tf` | KEDA + namespace + Secrets + n8n Helm release + post-install settle gate. |
+| `refactoring.tf`                  | `moved` blocks for resources that gained a `count` after `0.1.0`/`0.2.0` shipped (see "Upgrading a pre-release deployment" and the `create_kubernetes_resources` section in `docs/customer-managed-infrastructure.md`). |
 | `scaling.tf`                      | Webhook-processor HPA and the advisory AKS capacity diagnostic. |
 | `ingress.tf`, `keyvault.tf`, `dns.tf` | Conditional Application Gateway + AGIC + NSG + Kubernetes Ingress, Key Vault role assignment, public/private Azure DNS A-records. |
 | `modules/tls-self-signed/`        | Lab-grade self-signed cert issued inside a caller-owned Key Vault by its `Self` issuer (`azurerm_key_vault_certificate`). |
 | `modules/tls-letsencrypt/`        | Production-grade Let's Encrypt cert issued via `vancluever/acme` (DNS-01, with subject alternative names) and imported into a caller-owned Key Vault. |
 | `examples/small/`, `examples/medium/`, `examples/large/` | End-to-end sizing examples with caller-owned Azure foundations, a Key Vault certificate helper, and one root `module "n8n"` call. |
 | `examples/split-ingress/` | Single-decision topology example — module ingress fully disabled in favor of two caller-owned Application Gateways. |
+| `examples/infrastructure-only/` | `create_kubernetes_resources = false`: same Azure foundation as `examples/small`, but Terraform makes no call to the Kubernetes API; the operator installs KEDA and n8n from the exported values and manifests. |
 | `tests/scripts/smoke-test.sh`     | Post-`apply` smoke test for live deployments.               |
 | `tests/scripts/preflight-region-check.sh` | Pre-`apply` region/subscription capability check (AKS SKU zones, subscription vCPU quota headroom, PostgreSQL Flexible Server versions/SKU, optional Managed Redis capacity probe); reads region, sizing, and SKUs from the caller's own `terraform plan`. |
 | `docs/`                           | Long-form supplementary docs (upgrading n8n and the chart, upgrading Kubernetes, upgrading to azurerm 5.x, troubleshooting, post-deploy, cleanup, TLS rotation, Redis, data storage, observability, Azure Key Vault external secrets, topology maintenance). `docs/qualification-runs/` holds one filled-in copy of `docs/manual-azure-qualification.md` per live run; never edit the template's Result rows in place. |
@@ -1534,7 +1536,8 @@ done
 # Examples
 for dir in examples/small examples/medium examples/large examples/split-ingress \
   examples/customer-managed-cluster examples/customer-managed-redis \
-  examples/customer-managed-storage examples/customer-managed-everything; do
+  examples/customer-managed-storage examples/customer-managed-everything \
+  examples/infrastructure-only; do
   terraform -chdir="$dir" init -backend=false
   terraform -chdir="$dir" validate
   terraform -chdir="$dir" test -verbose
@@ -1553,10 +1556,11 @@ terraform-docs examples/customer-managed-cluster
 terraform-docs examples/customer-managed-redis
 terraform-docs examples/customer-managed-storage
 terraform-docs examples/customer-managed-everything
+terraform-docs examples/infrastructure-only
 ```
 
 `./openspec/init.sh` runs the offline subset of this loop (fmt, init, validate,
-test) across the root, all three submodules, and all eight examples in one
+test) across the root, all three submodules, and all nine examples in one
 command — safe to run repeatedly, no Azure credentials required.
 
 `task ci` (see `Taskfile.yml`) runs the full local loop across every CI
@@ -1575,7 +1579,8 @@ for dir in . modules/controllers modules/tls-self-signed modules/tls-letsencrypt
   examples/small examples/medium examples/large \
   examples/split-ingress examples/customer-managed-cluster \
   examples/customer-managed-redis examples/customer-managed-storage \
-  examples/customer-managed-everything examples/worker-pools; do
+  examples/customer-managed-everything examples/worker-pools \
+  examples/infrastructure-only; do
   terraform -chdir="$dir" providers lock \
     -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64
 done

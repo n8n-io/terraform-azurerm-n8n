@@ -410,6 +410,37 @@ time — this is a plan-time attestation, not a runtime check.
 private ChartMuseum or ACR Helm registry instead of reaching
 `https://kedacore.github.io/charts` directly.
 
+### Every Kubernetes-API layer at once (`create_kubernetes_resources`)
+
+`create_kubernetes_resources = false` is a different shape from the
+per-layer switches above: instead of handing one layer to the caller, it
+removes the Kubernetes/Helm/kubectl provider dependency entirely. Every
+`kubernetes_*`, `helm_release`, and `kubectl_manifest` resource in the root
+and in `modules/controllers` gets `count = 0`, so `plan` and `apply` never
+call the Kubernetes API and the calling root needs no `kubernetes`, `helm`,
+or `kubectl` provider configuration at all — AKS, PostgreSQL, Redis, Blob
+storage, the Application Gateway, and every identity stay module-managed.
+
+It silently overrides `install_keda`, `create_namespace`,
+`n8n_webhook_hpa_enabled`, both PDB toggles, `redis_exporter_enabled`, and
+every Secret-creating toggle, whatever those inputs are set to — Terraform
+cannot distinguish an explicit `true` from the default, so this follows the
+same silent-override behavior `install_keda = false` already has over
+`existing_keda_prerequisites_confirmed`. The `install_keda = false` /
+`existing_keda_prerequisites_confirmed` requirement itself is skipped in
+this mode, since the operator owns KEDA by construction. Unlike the
+per-layer switches, the module generates no n8n encryption key and no
+task-runner token in this mode, and rejects a literal license key,
+encryption key, Blob connection string/account key, OTLP headers, or
+log-streaming destinations outright, because nothing would read them back
+out of Terraform state. See
+[`docs/infrastructure-only.md`](./infrastructure-only.md) for the full
+reference (what the module still creates, the Secrets and manifests the
+operator creates and applies, the KEDA/AGIC rewrite outputs, and the
+destroy-on-toggle warning) and
+[`examples/infrastructure-only`](../examples/infrastructure-only/) for a
+runnable walkthrough.
+
 ### External artifacts and private-registry mirrors
 
 Every Helm chart and container image this module pulls, and the input that

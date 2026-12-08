@@ -18,7 +18,7 @@
 module "controllers" {
   source = "./modules/controllers"
 
-  install_keda          = var.install_keda
+  install_keda          = var.install_keda && var.create_kubernetes_resources
   keda_namespace        = local.keda_namespace
   keda_chart_repository = var.keda_chart_repository
   keda_chart_version    = var.keda_chart_version

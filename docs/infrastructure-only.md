@@ -1,0 +1,270 @@
+# Infrastructure-only mode
+
+By default one `terraform apply` builds the Azure infrastructure and
+installs n8n into the cluster. Some teams split that work: Terraform owns
+Azure, and a cluster operator owns everything behind the Kubernetes API with
+tooling of their own, such as Helm, Argo CD, or Flux.
+
+`create_kubernetes_resources = false` gives you that split. The module then
+makes no call to the Kubernetes API: every `kubernetes_*`, `helm_release`,
+and `kubectl_manifest` resource in the root and in `modules/controllers`
+gets `count = 0`. AKS, PostgreSQL, Redis, Blob storage, the Application
+Gateway, WAF policy, DNS records, and every identity stay module-managed, the
+same as the default path. This page is the reference for what the module
+still creates, what it skips, and what the operator must create and apply so
+that n8n starts.
+
+For a runnable configuration and a step-by-step walkthrough, see
+[`examples/infrastructure-only`](../examples/infrastructure-only/).
+
+## Before you choose this mode
+
+- **It is for new deployments only.** Setting the toggle to `false` on a
+  running deployment makes Terraform destroy every cluster object it
+  manages: the n8n Helm release, its namespace (when module-managed), its
+  Secrets, the KEDA `TriggerAuthentication`, and the in-cluster Ingress.
+  Kubernetes then removes everything else in a deleted namespace, including
+  Secrets you created yourself and named through a `*_secret_ref` input.
+  Nothing is handed over. Setting the toggle back to `true` later does not
+  adopt a release the operator installed. **Back up the n8n encryption key
+  outside the cluster before you change this toggle**: if the only copy is
+  in a Secret that gets deleted, every credential stored in n8n becomes
+  unreadable.
+- **The operator owns every application Secret.** The module generates no
+  n8n encryption key and no task-runner token in this mode, and rejects a
+  literal license key, encryption key, Blob connection string/account key,
+  OTLP headers, or non-empty log-streaming destinations outright — each
+  would otherwise sit in Terraform state with nothing reading it. See
+  [Secrets the operator creates](#secrets-the-operator-creates).
+- **Azure keeps the Application Gateway and DNS.** Unlike some other clouds'
+  equivalent modes, this one does not skip the gateway, its public IP, its
+  WAF policy, or the DNS A-records: they are Azure resources this module
+  owns independently of any Kubernetes object, so `create_ingress` and the
+  DNS toggles still control them (see
+  [What the module creates and skips](#what-the-module-creates-and-skips)).
+  Only the in-cluster `kubernetes_ingress_v1.n8n` and the AGIC rewrite
+  custom resource go.
+- **The operator owns cluster teardown.** See [Teardown](#teardown).
+- **The providers are still downloaded.** `terraform init` installs the
+  `kubernetes`, `helm`, and `kubectl` providers, because the module declares
+  them. The calling configuration needs no `provider "kubernetes"`,
+  `provider "helm"`, or `provider "kubectl"` block, and no cluster
+  credentials.
+- **Plan-time checks cover less.** The module cannot see what the operator
+  installs. Two rules the n8n release enforces on the default path move to
+  the `n8n_helm_values` output in this mode: a chart that cannot render
+  worker pools, and an n8n image below 3.x, both fail the plan. Both only
+  cover the `n8n_chart_version` the module was given; the module cannot
+  confirm which chart version the operator actually installs.
+
+## What the module creates and skips
+
+The toggle skips everything the module would create through the Kubernetes
+API:
+
+- the KEDA namespace and Helm release (`module.controllers`),
+- the namespace, the Secrets, and the ServiceAccount,
+- the n8n Helm release,
+- the webhook HorizontalPodAutoscaler, both PodDisruptionBudgets,
+- the KEDA `TriggerAuthentication` and the AGIC `AzureApplicationGatewayRewrite`,
+- the in-cluster Ingress,
+- the optional `redis_exporter` Deployment and Service.
+
+Every other Azure resource keeps following the input that already controls
+it:
+
+| Azure resource | Controlled by |
+| --- | --- |
+| AKS cluster, node pools | `create_aks` |
+| Application Gateway, WAF policy, public IP, DNS A-records | `create_ingress` and the DNS toggles — **not overridden** |
+| PostgreSQL Flexible Server | `create_database` |
+| Azure Managed Redis | `create_redis` |
+| Blob storage account and container | `create_blob_storage` |
+| The n8n workload identity and its federated credential | Always created (see "The n8n workload identity stays module-owned" in [`docs/customer-managed-infrastructure.md`](./customer-managed-infrastructure.md)) |
+
+The toggle silently overrides `install_keda`, `create_namespace`,
+`n8n_webhook_hpa_enabled`, both PDB toggles, and `redis_exporter_enabled` —
+Terraform cannot tell a default `true` from an explicit one, so it does this
+without a warning, whatever those inputs are set to. The
+`install_keda = false` requirement for
+`existing_keda_prerequisites_confirmed` is skipped in this mode, since the
+operator owns KEDA by construction.
+
+## Inputs that behave differently
+
+| Input | Behavior in this mode |
+| --- | --- |
+| `n8n_license_key` | Must be `null`. The plan fails otherwise. |
+| `n8n_encryption_key` | Must be `null`, for the same reason. |
+| `azure_blob_connection_string`, `azure_blob_account_key` | Must be `null`. Workload identity already works in this mode; a Secret-ref equivalent can be added later on request. |
+| `n8n_otel_exporter_otlp_headers` | Must be `null`. Use `n8n_otel_exporter_otlp_headers_secret_ref` instead. |
+| `n8n_log_streaming_destinations` | Must be empty. Use `n8n_log_streaming_destinations_secret_ref` instead; required when `n8n_log_streaming_managed_by_env = true`, since otherwise n8n's Log Streaming UI goes read-only with no destinations. |
+| `n8n_license_key_secret_ref`, `n8n_license_cert_secret_ref` | Optional, mutually exclusive. With neither set, the values name the fixed Secret `n8n-license-secret` / key `license-key`. |
+| `n8n_otel_exporter_otlp_headers_secret_ref`, `n8n_log_streaming_destinations_secret_ref` | Accepted in both modes; render into `env.shared` as non-optional `secretKeyRef`s because the operator owns the Secret. |
+| Every other `*_secret_ref` input | Still legal; changes which Secret name appears in the values. |
+| Every other input | Unchanged. Inputs that configure n8n itself shape the Helm values in the `n8n_helm_values` output. Inputs that size or protect Azure resources still act on those resources only. |
+
+## The n8n release
+
+Re-export the values and chart coordinates next to your module call, since
+`terraform output` only reads your own root's outputs:
+
+```hcl
+output "n8n_helm_values" {
+  value     = module.n8n.n8n_helm_values
+  sensitive = true
+}
+
+output "n8n_chart_repository" {
+  value = module.n8n.n8n_chart_repository
+}
+
+output "n8n_chart_version" {
+  value = module.n8n.n8n_chart_version
+}
+```
+
+After `terraform apply`:
+
+```bash
+terraform output -raw n8n_helm_values |
+  helm upgrade --install n8n "$(terraform output -raw n8n_chart_repository)" \
+    --version "$(terraform output -raw n8n_chart_version)" \
+    --namespace "$(terraform output -raw n8n_namespace)" --values -
+```
+
+Install the chart from the `n8n_chart_repository` output at the
+`n8n_chart_version` output. The values are written for that version, and the
+module's worker-pool and n8n-3.x checks only cover that version.
+
+| Setting | Value | Why it is fixed |
+| --- | --- | --- |
+| Release name | `n8n` | Service and Deployment names in this page derive from it. |
+| Namespace | The `n8n_namespace` output | The workload identity's federated credential binds this namespace. |
+| ServiceAccount | Set by the values: `n8n`, or `n8n-enterprise-pull` when `n8n_image_pull_secrets` is set | The same federated credential binds this name. With `n8n_image_pull_secrets` set you create this ServiceAccount yourself. |
+
+The values file needs care:
+
+- **It is marked sensitive.** `n8n_otel_exporter_otlp_headers_secret_ref` and
+  `n8n_log_streaming_destinations_secret_ref` name Secrets but carry no
+  literal, but any literal credential you put into `n8n_extra_env` does
+  render into it. Check it before you commit it to a Git repository that
+  Argo CD or Flux reads.
+- **It follows the chart's values schema.** The content is valid for
+  `n8n_chart_version` and changes when that version changes.
+- **Read it after apply.** It embeds endpoints that are unknown at plan
+  time.
+
+## KEDA and the AGIC rewrite
+
+Install KEDA before n8n: the values set `keda.enabled`, so the chart renders
+a worker `ScaledObject` that references a `TriggerAuthentication` by name.
+Apply the module's exact manifest so the name matches:
+
+```bash
+terraform output -raw n8n_keda_trigger_authentication_manifest | kubectl apply -f -
+```
+
+The chart's worker `ScaledObject` also needs KEDA to be able to read Secrets
+in the n8n namespace, which is the KEDA chart's default.
+
+Application Gateway v2 appends the client's port to each `X-Forwarded-For`
+entry. With `create_ingress = true` (the default, still in effect in this
+mode) the module would normally apply an AGIC `AzureApplicationGatewayRewrite`
+that strips it; apply the same manifest yourself so `n8n_proxy_hops > 1`
+still resolves the right client (see AGENTS.md delta 3 and
+[`docs/ingress-options.md`](./ingress-options.md)):
+
+```bash
+terraform output -raw n8n_appgw_rewrite_manifest | kubectl apply -f -
+```
+
+Reference both manifests from your own Ingress annotations the same way the
+module does: `appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource`
+pointing at the rewrite's name.
+
+## Secrets the operator creates
+
+Create these in the namespace from the `n8n_namespace` output before
+installing n8n. The Helm values hold only the names and keys.
+
+| Secret | Key | Content | Needed when |
+| --- | --- | --- | --- |
+| `n8n-license-secret` | `license-key` | Your n8n license key | Neither license reference input is set |
+| The name in `n8n_license_key_secret_ref` | Its `key` | Your n8n license key | `n8n_license_key_secret_ref` is set |
+| The name in `n8n_license_cert_secret_ref` | Its `key` | Your base64-encoded offline license certificate, read as `N8N_LICENSE_CERT` | `n8n_license_cert_secret_ref` is set |
+| `n8n-encryption-secret` | `N8N_ENCRYPTION_KEY` | A key you generate, 64 hexadecimal characters, for example with `openssl rand -hex 32` | `n8n_encryption_key_secret_ref` is not set |
+| `n8n-task-runners-secret` | `N8N_RUNNERS_AUTH_TOKEN` | A random token you generate | Always (the module never generates one in this mode) |
+| `n8n-db-secret` | `password` | The `postgres_admin_password` output | `postgres_password_secret_ref` is not set |
+| `n8n-redis-secret` | `password` | The `redis_primary_access_key` output | `redis_password_secret_ref` is not set |
+| `n8n-ca-bundle-secret` | `ca.crt` | The PEM you passed as `n8n_extra_ca_pem` | `n8n_extra_ca_pem` is set |
+| The name in `n8n_otel_exporter_otlp_headers_secret_ref` | Its `key` | Your OTLP headers | `n8n_otel_exporter_otlp_headers_secret_ref` is set |
+| The name in `n8n_log_streaming_destinations_secret_ref` | Its `key` | Your log-streaming destinations | `n8n_log_streaming_destinations_secret_ref` is set |
+
+No `n8n-env-secret` appears in this mode's list: on the default path it
+carries every other credential-bearing environment variable, but in this
+mode there is nothing left for it to hold once license key, encryption key,
+Blob credentials, OTLP headers, and log-streaming destinations are all
+either rejected as literals or moved to a `*_secret_ref`.
+
+Generate the encryption key only once, and **back it up before creating the
+Secret**: n8n encrypts every stored credential with it, and a key generated
+again on a retry no longer matches. With `n8n_image_pull_secrets` set, the
+values tell the chart not to create a ServiceAccount: create
+`n8n-enterprise-pull` yourself and attach the pull Secrets to it.
+
+## Objects outside the chart
+
+Beside the release, the default path creates objects the chart does not
+render with these values:
+
+| Object | What the module would create | Source |
+| --- | --- | --- |
+| Webhook autoscaler | A `HorizontalPodAutoscaler` named `n8n-webhook-processor`, CPU-based, between `n8n_webhook_hpa_min_replicas` and `n8n_webhook_hpa_max_replicas` | [`scaling.tf`](../scaling.tf) |
+| Webhook disruption budget | A `PodDisruptionBudget` with `maxUnavailable: 1` selecting the webhook-processor pods | [`n8n.tf`](../n8n.tf) |
+| Worker disruption budget | The same, selecting worker pods | [`n8n.tf`](../n8n.tf) |
+| Ingress | One AGIC Ingress routing the webhook path prefixes to `n8n_webhook_service_name` and everything else to `n8n_service_name`, both on `n8n_service_port` | [`n8n.tf`](../n8n.tf), [`locals.tf`](../locals.tf) |
+
+For the Ingress, use `n8n_service_name`, `n8n_webhook_service_name`,
+`n8n_service_port`, `n8n_webhook_path_prefixes`, and
+`n8n_test_webhook_path_prefixes` so it cannot drift from what n8n serves.
+See [`docs/ingress-options.md`](./ingress-options.md) for the full routing
+contract (path-prefix ordering, session affinity, `N8N_PROXY_HOPS`) that
+your Ingress must reproduce, since the module cannot enforce it on an object
+it does not create.
+
+The Application Gateway and the DNS A-records still exist in this mode
+(design decision 2): your Ingress attaches to the same gateway through the
+AGIC addon, and `n8n_domain` already resolves to it.
+
+## Teardown
+
+Remove the cluster side first, while the controllers are running:
+
+1. Stop Argo CD or Flux from recreating what you delete.
+2. Delete your Ingress and uninstall n8n.
+3. Delete the KEDA `TriggerAuthentication` and uninstall KEDA.
+4. Run `terraform destroy`.
+
+Terraform does not know about anything an operator-installed controller
+created outside its own resources; the Application Gateway, DNS records, and
+every Azure resource are destroyed normally since they stayed
+module-managed throughout.
+
+## What is and is not verified
+
+The module's tests replace every provider with a mock. They show which
+resources the module plans and what the values contain
+(`tests/infrastructure-only.tftest.hcl`).
+
+Leaving the `kubernetes`, `helm`, and `kubectl` providers unconfigured was
+checked in an isolated configuration at this repository's locked provider
+versions, no provider block and no kubeconfig: with every resource of those
+providers at `count = 0`, `terraform plan` and `terraform apply` both
+succeed (task 6 in `openspec/changes/add-infrastructure-only-mode/`).
+
+A live deployment of `examples/infrastructure-only` against a real AKS
+cluster, including the operator steps above end to end, is tracked
+separately (task 9 of the same change) and is not required for the mode's
+code to be complete. Repeat that verification in a test environment of your
+own, with your tooling, before you rely on this mode in production.

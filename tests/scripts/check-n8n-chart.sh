@@ -147,7 +147,7 @@ export_values() {
   jq -er --arg run "$run" '
     select(.type == "test_plan" and ."@testrun" == $run)
     | .test_plan.resource_changes[]
-    | select(.address == "helm_release.n8n")
+    | select(.address == "helm_release.n8n" or .address == "helm_release.n8n[0]")
     | .change.after.values[0]
   ' "$tmp/terraform-test.jsonl" > "$out"
 }

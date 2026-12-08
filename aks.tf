@@ -468,7 +468,7 @@ resource "azurerm_role_assignment" "aks_cluster_subnet_network_contributor" {
 # create could still leave KEDA or n8n Pending after both the warm-up
 # window and those resources' own wait timeouts have elapsed.
 resource "time_sleep" "aks_api_warmup" {
-  count = var.create_aks ? 1 : 0
+  count = var.create_aks && var.create_kubernetes_resources ? 1 : 0
 
   create_duration = "${var.aks_api_warmup_seconds}s"
 

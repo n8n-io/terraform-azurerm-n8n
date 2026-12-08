@@ -165,7 +165,7 @@ output "azure_blob_endpoint" {
 }
 
 output "n8n_encryption_key" {
-  description = "Effective n8n encryption key that wraps every credential stored in n8n's database — the caller-supplied `var.n8n_encryption_key` when set, otherwise the module-generated key. Explicitly null when `n8n_encryption_key_secret_ref` selects a caller-managed Kubernetes Secret instead, because Terraform never reads that Secret's value. Back this up to a password manager immediately after the first apply — losing it makes existing credentials unrecoverable on any future deployment."
+  description = "Effective n8n encryption key that wraps every credential stored in n8n's database — the caller-supplied `var.n8n_encryption_key` when set, otherwise the module-generated key. Explicitly null when `n8n_encryption_key_secret_ref` selects a caller-managed Kubernetes Secret instead, because Terraform never reads that Secret's value. Also null when create_kubernetes_resources = false: the module generates no key in that mode and rejects var.n8n_encryption_key, so the cluster operator puts the key into the Secret the n8n_helm_values output names (n8n-encryption-secret, or the one n8n_encryption_key_secret_ref names) and backs it up from there. Back this up to a password manager immediately after the first apply — losing it makes existing credentials unrecoverable on any future deployment."
   value       = local.n8n_encryption_key
   sensitive   = true
 }
@@ -173,7 +173,7 @@ output "n8n_encryption_key" {
 # ── n8n workload and service discovery ───────────────────────────────────
 
 output "n8n_namespace" {
-  description = "Kubernetes namespace containing the n8n workload — the module-created namespace when create_namespace = true (the default), or the caller-supplied existing namespace name when create_namespace = false."
+  description = "Kubernetes namespace containing the n8n workload — the module-created namespace when create_namespace = true (the default) and create_kubernetes_resources = true, or the intended namespace name otherwise (the caller-supplied existing namespace when create_namespace = false, or the one the cluster operator must create in infrastructure-only mode)."
   # On the create_namespace = true path this deliberately reads the resource
   # attribute rather than the plan-time-constant local, so a caller's own
   # kubernetes_* resources referencing this output (e.g. the caller-managed
@@ -183,17 +183,62 @@ output "n8n_namespace" {
   # apply and they fail with `namespaces "n8n" not found`. The value is the
   # same string either way; only the graph edge differs. Mirrors the AWS
   # sibling's `namespace` output.
-  value = var.create_namespace ? kubernetes_namespace.n8n[0].metadata[0].name : local.n8n_namespace
+  value = (var.create_kubernetes_resources && var.create_namespace) ? kubernetes_namespace.n8n[0].metadata[0].name : local.n8n_namespace
+}
+
+output "n8n_helm_values" {
+  description = "Values for the n8n Helm chart, as one YAML string: exactly what the module passes to its own n8n release. Meant for infrastructure-only mode (create_kubernetes_resources = false), where a cluster operator installs the chart: after terraform apply, pipe it to helm with `helm upgrade --install n8n <n8n_chart_repository output> --version <n8n_chart_version output> --namespace <n8n_namespace output> --values <(terraform output -raw n8n_helm_values)`, or write it to a file only you can read (e.g. one from `mktemp`). The release name (n8n) and namespace are fixed. In that mode the values name the Kubernetes Secrets the operator must create first (docs/infrastructure-only.md), rather than carrying those Secrets' contents. They can still carry credentials — the value is marked sensitive because, for example, a literal credential placed in n8n_extra_env would render into it — so do not commit the file to Git without checking it. The content follows the chart's values schema and changes with n8n_chart_version; it is not part of this module's compatibility promise beyond being valid for that chart version. Byte-identical to the stored Helm values on the default path (create_kubernetes_resources = true)."
+  value       = local.n8n_helm_values
+  sensitive   = true
+
+  # helm_release.n8n carries both rules below on the default path. With
+  # create_kubernetes_resources = false the release has no instance and its
+  # preconditions never run, so the output owns them there. Applied in that
+  # mode only, so each path has one owner for each error. Keep this list in
+  # step with the release's lifecycle block in n8n.tf.
+  precondition {
+    condition     = var.create_kubernetes_resources ? true : (length(var.n8n_worker_pools) > 0 ? local.n8n_chart_renders_worker_pools : true)
+    error_message = local.n8n_worker_pools_chart_error
+  }
+
+  precondition {
+    condition = var.create_kubernetes_resources ? true : (
+      local.n8n_image_version_parts == null ? true : tonumber(local.n8n_image_version_parts[0]) >= 3
+    )
+    error_message = local.n8n_image_needs_n8n_3_error
+  }
+}
+
+output "n8n_chart_repository" {
+  description = "Repository of the n8n Helm chart: the n8n_chart_repository input, which the module's own n8n release installs from. In infrastructure-only mode (create_kubernetes_resources = false), the repository the cluster operator installs the chart from, together with n8n_chart_version and n8n_helm_values."
+  value       = var.n8n_chart_repository
+}
+
+output "n8n_chart_version" {
+  description = "Version of the n8n Helm chart: the n8n_chart_version input, which the module's own n8n release installs. In infrastructure-only mode (create_kubernetes_resources = false), the version the cluster operator installs: n8n_helm_values is written for it, and the module's worker-pool and n8n-3.x checks only cover it."
+  value       = var.n8n_chart_version
+}
+
+output "n8n_keda_trigger_authentication_manifest" {
+  description = "KEDA TriggerAuthentication manifest, as one YAML string, that the module applies as kubectl_manifest.keda_trigger_authentication. Meant for infrastructure-only mode (create_kubernetes_resources = false), where that resource has no instance: apply this manifest yourself (`kubectl apply -f <(terraform output -raw n8n_keda_trigger_authentication_manifest)`) after installing KEDA and before installing n8n from n8n_helm_values, since the chart-rendered worker ScaledObject references it by name. Points at the Redis Secret name and key n8n_helm_values also names — the operator creates both. Not sensitive: it contains only a Secret name and key, never a credential value."
+  value       = local.keda_trigger_authentication_yaml
+}
+
+output "n8n_appgw_rewrite_manifest" {
+  description = "AGIC AzureApplicationGatewayRewrite manifest, as one YAML string, that the module applies as kubectl_manifest.appgw_rewrite_xff whenever create_ingress = true. Meant for infrastructure-only mode (create_kubernetes_resources = false), where that resource has no instance even though the Application Gateway and AGIC addon still exist: apply this manifest yourself (`kubectl apply -f <(terraform output -raw n8n_appgw_rewrite_manifest)`) alongside your own Ingress, or n8n_proxy_hops > 1 breaks and n8n's per-IP rate limiter sees `IP:port` instead of the client address (AGENTS.md delta 3). Null when create_ingress = false, since AGIC then has no rewrite rule set to attach it to."
+  value       = var.create_ingress ? local.appgw_rewrite_xff_yaml : null
 }
 
 output "n8n_helm_release_name" {
-  description = "Name of the n8n Helm release."
-  value       = helm_release.n8n.name
+  description = "Name of the n8n Helm release. A plan-known constant (\"n8n\") in both modes, since it is independent of whether the release exists."
+  value       = "n8n"
+
+  depends_on = [helm_release.n8n]
 }
 
 output "n8n_helm_release_revision" {
-  description = "Revision number of the most recent successful n8n Helm install or upgrade."
-  value       = helm_release.n8n.metadata.revision
+  description = "Revision number of the most recent successful n8n Helm install or upgrade. Null when create_kubernetes_resources = false: there is no module-managed release to report a revision for."
+  value       = try(helm_release.n8n[0].metadata.revision, null)
 }
 
 output "n8n_image_tag" {
@@ -206,13 +251,17 @@ output "n8n_image_tag" {
 }
 
 output "n8n_service_name" {
-  description = "Name of the chart-rendered ClusterIP Service for n8n main pods. Point caller-owned editor and API ingress routes at this service."
-  value       = "${helm_release.n8n.name}-main"
+  description = "Name of the chart-rendered ClusterIP Service for n8n main pods. Point caller-owned editor and API ingress routes at this service. A plan-known constant (\"n8n-main\") in both modes."
+  value       = "n8n-main"
+
+  depends_on = [helm_release.n8n]
 }
 
 output "n8n_webhook_service_name" {
-  description = "Name of the chart-rendered ClusterIP Service for dedicated webhook-processor pods."
-  value       = "${helm_release.n8n.name}-webhook-processor"
+  description = "Name of the chart-rendered ClusterIP Service for dedicated webhook-processor pods. A plan-known constant (\"n8n-webhook-processor\") in both modes."
+  value       = "n8n-webhook-processor"
+
+  depends_on = [helm_release.n8n]
 }
 
 output "n8n_service_port" {

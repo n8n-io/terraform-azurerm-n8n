@@ -80,6 +80,7 @@ jobs:
             "examples/customer-managed-redis",
             "examples/customer-managed-storage",
             "examples/customer-managed-everything",
+            "examples/infrastructure-only",
           ]
     steps:
       - uses: actions/checkout@v4
@@ -119,6 +120,7 @@ jobs:
             "examples/customer-managed-redis",
             "examples/customer-managed-storage",
             "examples/customer-managed-everything",
+            "examples/infrastructure-only",
           ]
     steps:
       - uses: actions/checkout@v4
@@ -179,6 +181,7 @@ jobs:
             "examples/customer-managed-redis",
             "examples/customer-managed-storage",
             "examples/customer-managed-everything",
+            "examples/infrastructure-only",
           ]
     steps:
       - uses: actions/checkout@v4
@@ -334,6 +337,7 @@ jobs:
             "examples/customer-managed-redis",
             "examples/customer-managed-storage",
             "examples/customer-managed-everything",
+            "examples/infrastructure-only",
           ]
     # All targets share the single .tflint.hcl at the module root. tflint
     # reads TFLINT_CONFIG_FILE before falling back to ./.tflint.hcl, so each

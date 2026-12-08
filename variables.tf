@@ -1151,6 +1151,11 @@ variable "azure_blob_connection_string" {
     condition     = var.azure_blob_connection_string == null ? true : trimspace(var.azure_blob_connection_string) != ""
     error_message = "azure_blob_connection_string must be null or a non-empty connection string."
   }
+
+  validation {
+    condition     = var.create_kubernetes_resources ? true : var.azure_blob_connection_string == null
+    error_message = "azure_blob_connection_string must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, and automatic workload-identity authentication already works there, so the value would be stored in Terraform state and used by nothing."
+  }
 }
 
 variable "azure_blob_account_key" {
@@ -1167,6 +1172,11 @@ variable "azure_blob_account_key" {
   validation {
     condition     = var.azure_blob_account_key == null ? true : var.azure_blob_connection_string == null
     error_message = "Set at most one of azure_blob_account_key or azure_blob_connection_string. Leave both null to use managed identity and DefaultAzureCredential."
+  }
+
+  validation {
+    condition     = var.create_kubernetes_resources ? true : var.azure_blob_account_key == null
+    error_message = "azure_blob_account_key must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, and automatic workload-identity authentication already works there, so the value would be stored in Terraform state and used by nothing."
   }
 }
 
@@ -1885,6 +1895,59 @@ variable "n8n_otel_exporter_otlp_headers" {
     condition     = var.n8n_otel_exporter_otlp_headers == null ? true : trimspace(var.n8n_otel_exporter_otlp_headers) != ""
     error_message = "n8n_otel_exporter_otlp_headers must be null or a non-empty comma-separated key=value string."
   }
+
+  validation {
+    condition     = var.create_kubernetes_resources ? true : var.n8n_otel_exporter_otlp_headers == null
+    error_message = "n8n_otel_exporter_otlp_headers must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the value would be stored in Terraform state and used by nothing. Use n8n_otel_exporter_otlp_headers_secret_ref to name a Secret you create yourself instead."
+  }
+}
+
+variable "n8n_otel_exporter_otlp_headers_secret_ref" {
+  description = <<-EOT
+    Existing Kubernetes Secret name and key, in the n8n namespace, holding the
+    OTLP header string (same format as n8n_otel_exporter_otlp_headers, e.g.
+    "authorization=Bearer <token>"). Rendered into env.shared as a
+    secretKeyRef reference for N8N_OTEL_EXPORTER_OTLP_HEADERS, which chart 2.0
+    places in each n8n container's explicit env list rather than the env
+    ConfigMap, so the value never enters Terraform state or the Helm release
+    through this input. Mutually exclusive with n8n_otel_exporter_otlp_headers.
+    The module does not verify that the Secret exists or carries the key: a
+    missing key surfaces only as a pod stuck in CreateContainerConfigError.
+    Accepted whether or not create_kubernetes_resources is true, and required
+    in practice when it is false, since the literal input is rejected there.
+    Ignored when n8n_otel_enabled is false.
+  EOT
+
+  type = object({
+    name = string
+    key  = optional(string, "headers")
+  })
+  default = null
+
+  validation {
+    condition     = var.n8n_otel_exporter_otlp_headers_secret_ref == null ? true : var.n8n_otel_exporter_otlp_headers == null
+    error_message = "Set at most one of n8n_otel_exporter_otlp_headers and n8n_otel_exporter_otlp_headers_secret_ref: both map to N8N_OTEL_EXPORTER_OTLP_HEADERS."
+  }
+
+  validation {
+    condition = (
+      var.n8n_otel_exporter_otlp_headers_secret_ref == null ? true :
+      can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.n8n_otel_exporter_otlp_headers_secret_ref.name))
+      && length(var.n8n_otel_exporter_otlp_headers_secret_ref.name) <= 253
+    )
+    error_message = "n8n_otel_exporter_otlp_headers_secret_ref.name must be a DNS-1123 subdomain of 253 characters or fewer, which is what Kubernetes requires of a Secret name: lowercase alphanumerics, hyphens and dots, starting and ending with an alphanumeric (e.g. \"n8n-otel-headers\")."
+  }
+
+  validation {
+    condition = (
+      var.n8n_otel_exporter_otlp_headers_secret_ref == null ? true :
+      can(regex("^[-._a-zA-Z0-9]+$", var.n8n_otel_exporter_otlp_headers_secret_ref.key))
+      && length(var.n8n_otel_exporter_otlp_headers_secret_ref.key) <= 253
+      && !contains([".", ".."], var.n8n_otel_exporter_otlp_headers_secret_ref.key)
+      && !startswith(var.n8n_otel_exporter_otlp_headers_secret_ref.key, "..")
+    )
+    error_message = "n8n_otel_exporter_otlp_headers_secret_ref.key must be a valid Secret key of 253 characters or fewer: alphanumerics, '-', '_' and '.' only, and not \".\", \"..\" or a name starting with \"..\"."
+  }
 }
 
 variable "n8n_otel_exporter_service_name" {
@@ -2040,6 +2103,65 @@ variable "n8n_log_streaming_destinations" {
       )
     ])
     error_message = "Every circuitBreaker must use a positive whole maxFailures and a whole failureWindow of at least 100 milliseconds."
+  }
+
+  validation {
+    condition     = var.create_kubernetes_resources ? true : length(var.n8n_log_streaming_destinations) == 0
+    error_message = "n8n_log_streaming_destinations must be empty when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the destinations would be stored in Terraform state and used by nothing. Use n8n_log_streaming_destinations_secret_ref to name a Secret you create yourself instead."
+  }
+
+  validation {
+    condition     = length(var.n8n_log_streaming_destinations) == 0 ? true : var.n8n_log_streaming_destinations_secret_ref == null
+    error_message = "Set at most one of a non-empty n8n_log_streaming_destinations and n8n_log_streaming_destinations_secret_ref: both map to N8N_LOG_STREAMING_DESTINATIONS."
+  }
+}
+
+variable "n8n_log_streaming_destinations_secret_ref" {
+  description = <<-EOT
+    Existing Kubernetes Secret name and key, in the n8n namespace, holding the
+    JSON-encoded log-streaming destinations (same shape n8n_log_streaming_destinations
+    would encode). Rendered into env.shared as a secretKeyRef reference for
+    N8N_LOG_STREAMING_DESTINATIONS, so the value never enters Terraform state
+    or the Helm release through this input. Mutually exclusive with a
+    non-empty n8n_log_streaming_destinations. The module does not verify that
+    the Secret exists or carries the key: a missing key surfaces only as a
+    pod stuck in CreateContainerConfigError. Required when
+    create_kubernetes_resources = false and n8n_log_streaming_managed_by_env
+    is true, since n8n's Log Streaming UI otherwise goes read-only with no
+    destinations and the module has no literal to fall back to in that mode.
+    Accepted whether or not create_kubernetes_resources is true. Ignored when
+    n8n_log_streaming_managed_by_env is false.
+  EOT
+
+  type = object({
+    name = string
+    key  = optional(string, "destinations")
+  })
+  default = null
+
+  validation {
+    condition = (
+      var.n8n_log_streaming_destinations_secret_ref == null ? true :
+      can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.n8n_log_streaming_destinations_secret_ref.name))
+      && length(var.n8n_log_streaming_destinations_secret_ref.name) <= 253
+    )
+    error_message = "n8n_log_streaming_destinations_secret_ref.name must be a DNS-1123 subdomain of 253 characters or fewer, which is what Kubernetes requires of a Secret name: lowercase alphanumerics, hyphens and dots, starting and ending with an alphanumeric (e.g. \"n8n-log-streaming\")."
+  }
+
+  validation {
+    condition = (
+      var.n8n_log_streaming_destinations_secret_ref == null ? true :
+      can(regex("^[-._a-zA-Z0-9]+$", var.n8n_log_streaming_destinations_secret_ref.key))
+      && length(var.n8n_log_streaming_destinations_secret_ref.key) <= 253
+      && !contains([".", ".."], var.n8n_log_streaming_destinations_secret_ref.key)
+      && !startswith(var.n8n_log_streaming_destinations_secret_ref.key, "..")
+    )
+    error_message = "n8n_log_streaming_destinations_secret_ref.key must be a valid Secret key of 253 characters or fewer: alphanumerics, '-', '_' and '.' only, and not \".\", \"..\" or a name starting with \"..\"."
+  }
+
+  validation {
+    condition     = (!var.create_kubernetes_resources && var.n8n_log_streaming_managed_by_env) ? var.n8n_log_streaming_destinations_secret_ref != null : true
+    error_message = "n8n_log_streaming_destinations_secret_ref is required when create_kubernetes_resources = false and n8n_log_streaming_managed_by_env = true: n8n's Log Streaming UI goes read-only with no destinations to manage, and the module has no literal to fall back to in that mode."
   }
 }
 
@@ -3737,21 +3859,37 @@ variable "aks_kms_cluster_identity_enabled" {
 }
 
 variable "n8n_license_key" {
-  description = "n8n Enterprise license activation key. Get one at https://n8n.io/pricing. Leave null when n8n_license_key_secret_ref selects a caller-managed Kubernetes Secret holding the key instead, or when n8n_license_cert_secret_ref selects a caller-managed Secret holding an offline N8N_LICENSE_CERT certificate for air-gapped or egress-restricted clusters that cannot reach n8n's license server — exactly one of the three must be set. Marked sensitive — keep out of plan output and Git history; supply via environment variable (TF_VAR_n8n_license_key) or a secret-managed terraform.tfvars. The placeholder sentinel `REPLACE_ME_WITH_YOUR_N8N_LICENSE_KEY` is rejected by the validation block below."
+  description = "n8n Enterprise license activation key. Get one at https://n8n.io/pricing. Must be null when create_kubernetes_resources = false. Otherwise leave null when n8n_license_key_secret_ref selects a caller-managed Kubernetes Secret holding the key instead, or when n8n_license_cert_secret_ref selects a caller-managed Secret holding an offline N8N_LICENSE_CERT certificate for air-gapped or egress-restricted clusters that cannot reach n8n's license server — exactly one of the three must be set. Marked sensitive — keep out of plan output and Git history; supply via environment variable (TF_VAR_n8n_license_key) or a secret-managed terraform.tfvars. The placeholder sentinel `REPLACE_ME_WITH_YOUR_N8N_LICENSE_KEY` is rejected by the validation block below."
   type        = string
   default     = null
   sensitive   = true
 
+  # In infrastructure-only mode the operator owns the license Secret, so no
+  # input is needed: with neither reference set, the Helm values name the
+  # module's fixed n8n-license-secret for the operator to create. The literal
+  # n8n_license_key is rejected there by its own validation below, so only
+  # the two references are counted.
   validation {
-    condition = length([
-      for v in [var.n8n_license_key, var.n8n_license_key_secret_ref, var.n8n_license_cert_secret_ref] : v if v != null
-    ]) == 1
-    error_message = "Set exactly one of n8n_license_key, n8n_license_key_secret_ref, or n8n_license_cert_secret_ref."
+    condition = var.create_kubernetes_resources ? (
+      length([
+        for v in [var.n8n_license_key, var.n8n_license_key_secret_ref, var.n8n_license_cert_secret_ref] : v if v != null
+      ]) == 1
+      ) : (
+      length([
+        for v in [var.n8n_license_key_secret_ref, var.n8n_license_cert_secret_ref] : v if v != null
+      ]) <= 1
+    )
+    error_message = "Set exactly one of n8n_license_key, n8n_license_key_secret_ref, or n8n_license_cert_secret_ref. When create_kubernetes_resources = false, set at most one of n8n_license_key_secret_ref and n8n_license_cert_secret_ref instead."
   }
 
   validation {
     condition     = var.n8n_license_key == null || (length(var.n8n_license_key) > 0 && var.n8n_license_key != "REPLACE_ME_WITH_YOUR_N8N_LICENSE_KEY")
     error_message = "n8n_license_key must be set to a real license key — the placeholder value from terraform.tfvars.example is not accepted. Get a key at https://n8n.io/pricing."
+  }
+
+  validation {
+    condition     = var.create_kubernetes_resources ? true : var.n8n_license_key == null
+    error_message = "n8n_license_key must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the key would be stored in Terraform state and used by nothing. Create the Secret n8n-license-secret with the key license-key yourself, or name your own Secret with n8n_license_key_secret_ref or n8n_license_cert_secret_ref. See docs/infrastructure-only.md."
   }
 }
 
@@ -3769,6 +3907,11 @@ variable "n8n_encryption_key" {
   validation {
     condition     = !(var.n8n_encryption_key != null && var.n8n_encryption_key_secret_ref != null)
     error_message = "Set at most one of n8n_encryption_key or n8n_encryption_key_secret_ref."
+  }
+
+  validation {
+    condition     = var.create_kubernetes_resources ? true : var.n8n_encryption_key == null
+    error_message = "n8n_encryption_key must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the key would be stored in Terraform state and used by nothing. Put the key into the Secret n8n-encryption-secret under N8N_ENCRYPTION_KEY yourself, or name your own Secret with n8n_encryption_key_secret_ref. When restoring a database, it must be the key that database's credentials were encrypted under. See docs/infrastructure-only.md."
   }
 }
 
@@ -3956,6 +4099,13 @@ variable "create_namespace" {
   nullable    = false
 }
 
+variable "create_kubernetes_resources" {
+  description = "When true (the default), the module creates everything it always has inside the cluster. Set to false for infrastructure-only mode: the module then makes no call to the Kubernetes API and creates no kubernetes_*, helm_release, or kubectl_manifest resource, so a cluster operator installs the controllers and n8n with tooling of their own (Helm, Argo CD, Flux). Skipped in that mode: the n8n namespace, every Secret, the ServiceAccount, the n8n Helm release, the post-install settle gate, both PodDisruptionBudgets, the webhook HorizontalPodAutoscaler, the KEDA TriggerAuthentication and AGIC X-Forwarded-For rewrite manifests, the in-cluster Ingress, the Redis exporter, the module.controllers KEDA installation, and the AKS API warm-up gate (nothing left in that mode needs the API to be ready). It overrides install_keda, create_namespace, n8n_webhook_hpa_enabled, n8n_webhook_pdb_enabled, n8n_worker_pdb_enabled, and redis_exporter_enabled without a warning, whatever they are set to. The Application Gateway, its public IP, WAF policy, and the DNS A records stay governed by create_ingress exactly as today — they are Azure resources this module owns independently of any Kubernetes object, so the operator's own Ingress has a stable, module-created frontend to attach to; only the in-cluster Ingress and the AGIC rewrite manifest go. AKS, PostgreSQL, Redis, Blob storage, identities, the federated credential, and role assignments are unaffected and keep following the inputs that already control them. The n8n_helm_values output (plus n8n_chart_repository and n8n_chart_version) carries the chart values the operator installs with, as release n8n in the n8n_namespace output; n8n_keda_trigger_authentication_manifest and n8n_appgw_rewrite_manifest carry the two CRD-backed manifests the operator applies themselves. The operator owns every application Secret: the module generates no encryption key or task-runner token, and n8n_license_key, n8n_encryption_key, azure_blob_connection_string, azure_blob_account_key, and the literal n8n_otel_exporter_otlp_headers and n8n_log_streaming_destinations must be null/empty — use the matching *_secret_ref input instead. The kubernetes, helm, and kubectl providers need no configuration in this mode (no provider block at all works) because nothing in the root ever calls them. For new deployments only: setting this to false on a running deployment makes Terraform uninstall n8n and KEDA and delete the namespace and the Secrets it created, with everything in that namespace, and does not hand anything over. Back up the n8n encryption key outside the cluster first. See docs/infrastructure-only.md for the Secrets, ServiceAccounts, and other objects the operator creates, and for the teardown order."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
 variable "n8n_namespace" {
   description = "Name of the Kubernetes namespace n8n's Secrets, ServiceAccount, and Helm release live in. The module creates this namespace when create_namespace = true (the default); when create_namespace = false, it must already exist and this value is used as-is."
   type        = string
@@ -3988,14 +4138,14 @@ variable "keda_namespace" {
 }
 
 variable "existing_keda_prerequisites_confirmed" {
-  description = "Attestation required when install_keda = false, confirming that KEDA and its CRDs (including TriggerAuthentication) are already installed and ready in keda_namespace, either by a direct caller of modules/controllers ordered with depends_on or by another process. Terraform cannot verify CRD readiness at plan time — setting this to true is the caller's assertion that it is met. Ignored when install_keda = true."
+  description = "Attestation required when install_keda = false and create_kubernetes_resources = true, confirming that KEDA and its CRDs (including TriggerAuthentication) are already installed and ready in keda_namespace, either by a direct caller of modules/controllers ordered with depends_on or by another process. Terraform cannot verify CRD readiness at plan time — setting this to true is the caller's assertion that it is met. Ignored when install_keda = true or create_kubernetes_resources = false: in infrastructure-only mode the operator owns KEDA by construction, so this attestation is moot."
   type        = bool
   default     = false
   nullable    = false
 
   validation {
-    condition     = var.install_keda || var.existing_keda_prerequisites_confirmed
-    error_message = "existing_keda_prerequisites_confirmed must be true when install_keda = false."
+    condition     = (var.install_keda || !var.create_kubernetes_resources) || var.existing_keda_prerequisites_confirmed
+    error_message = "existing_keda_prerequisites_confirmed must be true when install_keda = false and create_kubernetes_resources = true."
   }
 }
 

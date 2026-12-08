@@ -120,12 +120,15 @@ locals {
   # Namespace names and chart-rendered service coordinates stay centralized so
   # Kubernetes resources, KEDA manifests, outputs, and caller-owned ingress can
   # share one contract.
-  n8n_namespace                = var.n8n_namespace
-  keda_namespace               = var.keda_namespace
-  n8n_redis_secret_name        = "n8n-redis-secret"
-  n8n_task_runners_secret_name = "n8n-task-runners-secret"
-  n8n_redis_keda_auth_name     = "n8n-redis-keda-auth"
-  n8n_service_port             = 5678
+  n8n_namespace                      = var.n8n_namespace
+  keda_namespace                     = var.keda_namespace
+  n8n_db_secret_name                 = "n8n-db-secret"
+  n8n_redis_secret_name              = "n8n-redis-secret"
+  n8n_license_secret_default_name    = "n8n-license-secret"
+  n8n_encryption_secret_default_name = "n8n-encryption-secret"
+  n8n_task_runners_secret_name       = "n8n-task-runners-secret"
+  n8n_redis_keda_auth_name           = "n8n-redis-keda-auth"
+  n8n_service_port                   = 5678
 
   # ── Main topology selection ──────────────────────────────────────────────
   # n8n_main_hpa_min_replicas is the only topology selector (design.md
@@ -875,7 +878,11 @@ locals {
   # verbatim. None of these ever read a caller-managed Secret's value. Unused
   # (both null) when n8n_license_uses_cert is true — the cert path never
   # renders license.existingSecret.
-  n8n_license_secret_name = local.n8n_license_key_uses_secret_ref ? var.n8n_license_key_secret_ref.name : try(kubernetes_secret.n8n_license[0].metadata[0].name, null)
+  # In infrastructure-only mode (create_kubernetes_resources = false) with no
+  # reference set, the module creates no Secret, so this falls back to the
+  # fixed name the default path always uses — the operator creates it
+  # themselves (docs/infrastructure-only.md).
+  n8n_license_secret_name = local.n8n_license_key_uses_secret_ref ? var.n8n_license_key_secret_ref.name : (var.create_kubernetes_resources ? try(kubernetes_secret.n8n_license[0].metadata[0].name, null) : local.n8n_license_secret_default_name)
   n8n_license_secret_key  = local.n8n_license_key_uses_secret_ref ? var.n8n_license_key_secret_ref.key : "license-key"
 
   # Offline license activation (N8N_LICENSE_CERT, issue #24): rendered through
@@ -895,13 +902,39 @@ locals {
     }
   } : {}
 
-  n8n_encryption_secret_name = local.n8n_encryption_key_uses_secret_ref ? var.n8n_encryption_key_secret_ref.name : try(kubernetes_secret.n8n_encryption_key[0].metadata[0].name, null)
+  n8n_encryption_secret_name = local.n8n_encryption_key_uses_secret_ref ? var.n8n_encryption_key_secret_ref.name : (var.create_kubernetes_resources ? try(kubernetes_secret.n8n_encryption_key[0].metadata[0].name, null) : local.n8n_encryption_secret_default_name)
 
-  postgres_password_secret_name = local.postgres_password_uses_secret_ref ? var.postgres_password_secret_ref.name : try(kubernetes_secret.n8n_db[0].metadata[0].name, null)
+  postgres_password_secret_name = local.postgres_password_uses_secret_ref ? var.postgres_password_secret_ref.name : (var.create_kubernetes_resources ? try(kubernetes_secret.n8n_db[0].metadata[0].name, null) : local.n8n_db_secret_name)
   postgres_password_secret_key  = local.postgres_password_uses_secret_ref ? var.postgres_password_secret_ref.key : "password"
 
-  redis_password_secret_name = local.redis_password_uses_secret_ref ? var.redis_password_secret_ref.name : try(kubernetes_secret.n8n_redis[0].metadata[0].name, null)
+  redis_password_secret_name = local.redis_password_uses_secret_ref ? var.redis_password_secret_ref.name : (var.create_kubernetes_resources ? try(kubernetes_secret.n8n_redis[0].metadata[0].name, null) : local.n8n_redis_secret_name)
   redis_password_secret_key  = local.redis_password_uses_secret_ref ? var.redis_password_secret_ref.key : "password"
+
+  # Credential-bearing environment reaching n8n through a caller-owned Secret
+  # instead of the module-owned n8n-env-secret (local.n8n_secret_env_refs
+  # above). Non-optional, unlike that map: Terraform never clears a key here
+  # before the Helm release (there is no module-owned Secret to rewrite), so
+  # there is no partial-rollout reason to tolerate a missing key — an
+  # operator typo should fail loudly instead of starting a pod without the
+  # variable. Accepted and rendered in both modes; design.md decision 5.
+  n8n_caller_secret_env_refs = merge(
+    (var.n8n_otel_enabled && var.n8n_otel_exporter_otlp_headers_secret_ref != null) ? {
+      N8N_OTEL_EXPORTER_OTLP_HEADERS = {
+        secretKeyRef = {
+          name = var.n8n_otel_exporter_otlp_headers_secret_ref.name
+          key  = var.n8n_otel_exporter_otlp_headers_secret_ref.key
+        }
+      }
+    } : {},
+    (var.n8n_log_streaming_managed_by_env && var.n8n_log_streaming_destinations_secret_ref != null) ? {
+      N8N_LOG_STREAMING_DESTINATIONS = {
+        secretKeyRef = {
+          name = var.n8n_log_streaming_destinations_secret_ref.name
+          key  = var.n8n_log_streaming_destinations_secret_ref.key
+        }
+      }
+    } : {},
+  )
 }
 
 # ── Ignored-input diagnostics ────────────────────────────────────────────────

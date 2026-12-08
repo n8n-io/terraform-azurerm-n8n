@@ -9,7 +9,10 @@
 # n8n_encryption_key_secret_ref selects a caller-managed Secret instead —
 # Terraform then has no key value to generate a fallback for.
 resource "random_password" "n8n_encryption_key" {
-  count = (var.n8n_encryption_key == null && !local.n8n_encryption_key_uses_secret_ref) ? 1 : 0
+  # Not generated in infrastructure-only mode (create_kubernetes_resources =
+  # false): the operator owns the key there, and a generated one would sit in
+  # state with nothing reading it.
+  count = (var.create_kubernetes_resources && var.n8n_encryption_key == null && !local.n8n_encryption_key_uses_secret_ref) ? 1 : 0
 
   length           = 48
   special          = true
@@ -21,11 +24,20 @@ locals {
   # Consumed by the encryption Secret below and the n8n_encryption_key output.
   # Explicitly null when n8n_encryption_key_secret_ref is set: the module
   # never reads the caller-managed Secret's value, so there is no effective
-  # key value to expose.
-  n8n_encryption_key = local.n8n_encryption_key_uses_secret_ref ? null : coalesce(var.n8n_encryption_key, try(random_password.n8n_encryption_key[0].result, null))
+  # key value to expose. Also null in infrastructure-only mode, where the
+  # module neither generates nor accepts a key (its own validation rejects
+  # var.n8n_encryption_key there); guarded ahead of the coalesce(), which
+  # errors rather than returning null when every argument is null.
+  n8n_encryption_key = !var.create_kubernetes_resources ? null : (
+    local.n8n_encryption_key_uses_secret_ref ? null : coalesce(var.n8n_encryption_key, try(random_password.n8n_encryption_key[0].result, null))
+  )
 }
 
 resource "random_password" "n8n_task_runners_token" {
+  # Not generated in infrastructure-only mode: the operator creates the
+  # n8n-task-runners-secret Secret with a token of their own.
+  count = var.create_kubernetes_resources ? 1 : 0
+
   length  = 48
   special = false
 }
@@ -39,7 +51,7 @@ resource "random_password" "n8n_task_runners_token" {
 # n8n_namespace output (outputs.tf), which reads this resource on the
 # module-managed path so caller-owned Secrets gain a dependency edge on it.
 resource "kubernetes_namespace" "n8n" {
-  count = var.create_namespace ? 1 : 0
+  count = var.create_kubernetes_resources && var.create_namespace ? 1 : 0
 
   metadata {
     name = local.n8n_namespace
@@ -62,7 +74,7 @@ resource "kubernetes_namespace" "n8n" {
 # distinct-ServiceAccount path because the chart's key carries no workload-
 # identity annotation, so adopting it would need this same override anyway.
 resource "kubernetes_service_account_v1" "n8n" {
-  count = local.n8n_manages_service_account ? 1 : 0
+  count = var.create_kubernetes_resources && local.n8n_manages_service_account ? 1 : 0
 
   metadata {
     name      = local.n8n_service_account_name
@@ -95,7 +107,7 @@ resource "kubernetes_service_account_v1" "n8n" {
 # the ref on the managed path otherwise, and reject reusing this Secret's
 # name on the write-only path, since the same apply destroys it.
 resource "kubernetes_secret" "n8n_db" {
-  count = local.postgres_password_uses_secret_ref ? 0 : 1
+  count = var.create_kubernetes_resources && !local.postgres_password_uses_secret_ref ? 1 : 0
 
   metadata {
     name      = "n8n-db-secret"
@@ -118,7 +130,7 @@ resource "kubernetes_secret" "n8n_db" {
 # resource, holding only the username; local.redis_password_secret_name
 # (locals.tf) points the password reference at the caller's Secret instead.
 resource "kubernetes_secret" "n8n_redis" {
-  count = (local.redis_username_present || !local.redis_password_uses_secret_ref) ? 1 : 0
+  count = var.create_kubernetes_resources && (local.redis_username_present || !local.redis_password_uses_secret_ref) ? 1 : 0
 
   metadata {
     name      = local.n8n_redis_secret_name
@@ -140,7 +152,7 @@ resource "kubernetes_secret" "n8n_redis" {
 # N8N_LICENSE_CERT path (rendered through config.extraEnv instead — see
 # local.n8n_license_cert_env).
 resource "kubernetes_secret" "n8n_license" {
-  count = (local.n8n_license_key_uses_secret_ref || local.n8n_license_uses_cert) ? 0 : 1
+  count = var.create_kubernetes_resources && !(local.n8n_license_key_uses_secret_ref || local.n8n_license_uses_cert) ? 1 : 0
 
   metadata {
     name      = "n8n-license-secret"
@@ -170,7 +182,7 @@ resource "kubernetes_secret" "n8n_license" {
 # once rolling back to a chart 1.x release is no longer supported; see
 # docs/upgrading-n8n.md.
 resource "kubernetes_secret" "n8n_encryption_key" {
-  count = local.n8n_encryption_key_uses_secret_ref ? 0 : 1
+  count = var.create_kubernetes_resources && !local.n8n_encryption_key_uses_secret_ref ? 1 : 0
 
   metadata {
     name      = "n8n-encryption-secret"
@@ -188,13 +200,15 @@ resource "kubernetes_secret" "n8n_encryption_key" {
 }
 
 resource "kubernetes_secret" "n8n_task_runners" {
+  count = var.create_kubernetes_resources ? 1 : 0
+
   metadata {
     name      = local.n8n_task_runners_secret_name
     namespace = local.n8n_namespace
   }
 
   data = {
-    N8N_RUNNERS_AUTH_TOKEN = random_password.n8n_task_runners_token.result
+    N8N_RUNNERS_AUTH_TOKEN = random_password.n8n_task_runners_token[0].result
   }
 
   depends_on = [kubernetes_namespace.n8n]
@@ -217,6 +231,8 @@ resource "kubernetes_secret" "n8n_task_runners" {
 # before the Helm release, so a removed key must not stop a pod that still
 # runs the previous template from starting.
 resource "kubernetes_secret_v1" "n8n_env" {
+  count = var.create_kubernetes_resources ? 1 : 0
+
   metadata {
     name      = local.n8n_env_secret_name
     namespace = local.n8n_namespace
@@ -229,7 +245,7 @@ resource "kubernetes_secret_v1" "n8n_env" {
 
 # Caller-supplied extra CA (n8n_extra_ca_pem). Public certificates only.
 resource "kubernetes_secret_v1" "n8n_ca_bundle" {
-  count = local.n8n_extra_ca_enabled ? 1 : 0
+  count = var.create_kubernetes_resources && local.n8n_extra_ca_enabled ? 1 : 0
 
   metadata {
     name      = local.n8n_extra_ca_secret_name
@@ -253,35 +269,19 @@ resource "kubernetes_secret_v1" "n8n_ca_bundle" {
   depends_on = [kubernetes_namespace.n8n]
 }
 
-# ── Helm release ──────────────────────────────────────────────────────────────
+# ── Helm values ───────────────────────────────────────────────────────────────
+# The values helm_release.n8n receives, as one YAML string. A local rather
+# than inline in the release so the n8n_helm_values output can return the
+# same string: with create_kubernetes_resources = false there is no release,
+# and a cluster operator installs the chart with these values instead. Both
+# readers take this one expression, so they cannot drift apart.
+#
 # The chart is pinned to 2.0.0 (see var.n8n_chart_version and
 # docs/upgrading-n8n.md for the move from 1.16.0). The application and task-runner images share one n8n
 # version, n8n_image_tag when set, else the chart's appVersion, so storage and
-# runner protocol changes cannot drift between pod families. Explicit
-# multiMain.setup, wait, and timeout settings preserve the migration-leader
-# and rollback safeguards from the former workload tier. atomic
-# (var.n8n_helm_atomic, default false) is opt-in: Helm's own rollback
-# restores Kubernetes objects but never the database, so an automatic
-# rollback after a one-way migration such as n8n 3.0's can start an older
-# n8n on a schema it cannot run on. With atomic off, a failed install or
-# upgrade fails the apply and leaves the release for the caller to fix
-# forward or roll back by hand (docs/upgrading-n8n.md#rolling-back;
-# docs/troubleshooting.md for the hashicorp/helm 3.3.0 failed-first-install
-# recovery). cleanup_on_fail stays off unconditionally: it runs before any
-# rollback and would delete objects the updated Deployments already
-# reference, which an atomic rollback removes anyway.
-resource "helm_release" "n8n" {
-  name            = "n8n"
-  repository      = var.n8n_chart_repository
-  chart           = "n8n"
-  version         = var.n8n_chart_version
-  namespace       = local.n8n_namespace
-  wait            = true
-  timeout         = var.n8n_helm_timeout
-  atomic          = var.n8n_helm_atomic
-  cleanup_on_fail = false
-
-  values = [yamlencode(merge({
+# runner protocol changes cannot drift between pod families.
+locals {
+  n8n_helm_values = yamlencode(merge({
     image = merge(
       var.n8n_image_tag == null ? {} : { tag = var.n8n_image_tag },
       var.n8n_image_repository == null ? {} : { repository = var.n8n_image_repository },
@@ -587,6 +587,7 @@ resource "helm_release" "n8n" {
         # the chart's env ConfigMaps. Each name is present exactly when the
         # literal used to be.
         local.n8n_secret_env_refs,
+        local.n8n_caller_secret_env_refs,
         # Offline license activation (issue #24). Empty unless
         # n8n_license_cert_secret_ref is set; see local.n8n_license_cert_env.
         local.n8n_license_cert_env,
@@ -761,7 +762,7 @@ resource "helm_release" "n8n" {
         var.n8n_task_runner_image_repository == null ? {} : { repository = var.n8n_task_runner_image_repository },
       )
       authToken = {
-        existingSecret    = kubernetes_secret.n8n_task_runners.metadata[0].name
+        existingSecret    = var.create_kubernetes_resources ? kubernetes_secret.n8n_task_runners[0].metadata[0].name : local.n8n_task_runners_secret_name
         existingSecretKey = "N8N_RUNNERS_AUTH_TOKEN"
       }
       launcher = {
@@ -835,7 +836,39 @@ resource "helm_release" "n8n" {
     # preview. Merged only when non-empty so a default deployment renders
     # byte-identical values and sees no Helm diff.
     length(local.n8n_pod_annotations) > 0 ? { podAnnotations = local.n8n_pod_annotations } : {},
-  ))]
+  ))
+}
+
+# ── Helm release ──────────────────────────────────────────────────────────────
+# Skipped in infrastructure-only mode (create_kubernetes_resources = false):
+# see local.n8n_helm_values above and the n8n_helm_values output, which
+# mirrors both preconditions below so the operator sees the same errors.
+# Explicit multiMain.setup, wait, and timeout settings preserve the
+# migration-leader and rollback safeguards from the former workload tier.
+# atomic (var.n8n_helm_atomic, default false) is opt-in: Helm's own rollback
+# restores Kubernetes objects but never the database, so an automatic
+# rollback after a one-way migration such as n8n 3.0's can start an older
+# n8n on a schema it cannot run on. With atomic off, a failed install or
+# upgrade fails the apply and leaves the release for the caller to fix
+# forward or roll back by hand (docs/upgrading-n8n.md#rolling-back;
+# docs/troubleshooting.md for the hashicorp/helm 3.3.0 failed-first-install
+# recovery). cleanup_on_fail stays off unconditionally: it runs before any
+# rollback and would delete objects the updated Deployments already
+# reference, which an atomic rollback removes anyway.
+resource "helm_release" "n8n" {
+  count = var.create_kubernetes_resources ? 1 : 0
+
+  name            = "n8n"
+  repository      = var.n8n_chart_repository
+  chart           = "n8n"
+  version         = var.n8n_chart_version
+  namespace       = local.n8n_namespace
+  wait            = true
+  timeout         = var.n8n_helm_timeout
+  atomic          = var.n8n_helm_atomic
+  cleanup_on_fail = false
+
+  values = [local.n8n_helm_values]
 
   lifecycle {
     # A hard stop rather than a check: a chart that predates
@@ -1079,6 +1112,8 @@ check "image_pull_secrets_need_a_custom_image" {
 
 # ── Helm-release settle gate ──────────────────────────────────────────────────
 resource "time_sleep" "n8n_helm_settle" {
+  count = var.create_kubernetes_resources ? 1 : 0
+
   create_duration = "${var.n8n_helm_post_install_settle_seconds}s"
 
   depends_on = [helm_release.n8n]
@@ -1093,7 +1128,7 @@ resource "time_sleep" "n8n_helm_settle" {
 # upgrades and autoscaler scale-downs. Referencing helm_release.n8n.name orders
 # each budget after the release on create and before it on destroy.
 resource "kubernetes_pod_disruption_budget_v1" "n8n_webhook" {
-  count = var.n8n_webhook_pdb_enabled ? 1 : 0
+  count = var.create_kubernetes_resources && var.n8n_webhook_pdb_enabled ? 1 : 0
 
   metadata {
     name      = "n8n-webhook-processor"
@@ -1107,14 +1142,14 @@ resource "kubernetes_pod_disruption_budget_v1" "n8n_webhook" {
       match_labels = {
         "app.kubernetes.io/name"      = "n8n"
         "app.kubernetes.io/component" = "webhook-processor"
-        "app.kubernetes.io/instance"  = helm_release.n8n.name
+        "app.kubernetes.io/instance"  = helm_release.n8n[0].name
       }
     }
   }
 }
 
 resource "kubernetes_pod_disruption_budget_v1" "n8n_worker" {
-  count = var.n8n_worker_pdb_enabled ? 1 : 0
+  count = var.create_kubernetes_resources && var.n8n_worker_pdb_enabled ? 1 : 0
 
   metadata {
     name      = "n8n-worker"
@@ -1128,7 +1163,7 @@ resource "kubernetes_pod_disruption_budget_v1" "n8n_worker" {
       match_labels = {
         "app.kubernetes.io/name"      = "n8n"
         "app.kubernetes.io/component" = "worker"
-        "app.kubernetes.io/instance"  = helm_release.n8n.name
+        "app.kubernetes.io/instance"  = helm_release.n8n[0].name
       }
     }
   }

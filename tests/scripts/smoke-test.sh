@@ -161,6 +161,16 @@ SCALE_WAIT_SECS="${SCALE_WAIT_SECS:-240}"
 # (a custom n8n_task_runner_image_repository / n8n_task_runner_image_tag).
 SMOKE_SKIP_PYTHON="${SMOKE_SKIP_PYTHON:-false}"
 
+# Set to "true" when the cluster has no module-installed KEDA or Ingress —
+# create_kubernetes_resources = false (docs/infrastructure-only.md): the
+# module installs neither module.controllers' KEDA release nor
+# kubernetes_ingress_v1.n8n, so the operator's own TriggerAuthentication CR
+# name/namespace and Ingress object are not guaranteed to match the module's
+# conventions. The webhook-route-ownership check already skips gracefully
+# when no "n8n-ingress" object exists; this flag additionally turns the
+# KEDA TriggerAuthentication presence check from a hard failure into a skip.
+SMOKE_SKIP_OPERATOR_INSTALLED_CONTROLLERS="${SMOKE_SKIP_OPERATOR_INSTALLED_CONTROLLERS:-false}"
+
 # Curl timeout used by the non-load-test reachability checks.
 CURL_TIMEOUT=10
 
@@ -643,6 +653,23 @@ check_leader_key() {
   fi
 }
 
+# ── KEDA TriggerAuthentication status ────────────────────────────────────────
+# Returns one of "skip", "fail-crd", "fail-cr", "pass" without printing
+# anything, so both the main flow and the self-test below share one source
+# of truth. Defined here for the same self-test reason as detect_topology()
+# above.
+keda_trigger_authentication_status() {
+  if [[ "$SMOKE_SKIP_OPERATOR_INSTALLED_CONTROLLERS" == true ]]; then
+    echo "skip"
+  elif ! kubectl get crd triggerauthentications.keda.sh &>/dev/null; then
+    echo "fail-crd"
+  elif ! kubectl get triggerauthentication n8n-redis-keda-auth -n "$NAMESPACE" &>/dev/null; then
+    echo "fail-cr"
+  else
+    echo "pass"
+  fi
+}
+
 # ── Self-test (offline, no Azure credentials) ─────────────────────────────────
 # `SMOKE_TEST_SELF_TEST=1 ./smoke-test.sh` exercises detect_topology(),
 # check_deployment(), check_leader_key(), and convert_entra_kubeconfig() against recorded/synthetic kubectl fixtures for
@@ -1028,6 +1055,32 @@ KUBECONFIG_FIXTURES
   rm -f "$kubeconfig_fixture"
   unset -f kubelogin
 
+  echo ""
+  echo "== Self-test: KEDA TriggerAuthentication status (infrastructure-only mode) =="
+  kubectl() {
+    case "$*" in
+      "get crd triggerauthentications.keda.sh")
+        [[ "$KEDA_CRD_FIXTURE" == "present" ]]
+        return $?
+        ;;
+      "get triggerauthentication n8n-redis-keda-auth -n n8n")
+        [[ "$KEDA_CR_FIXTURE" == "present" ]]
+        return $?
+        ;;
+    esac
+    return 1
+  }
+  while IFS='|' read -r fixture_name SMOKE_SKIP_OPERATOR_INSTALLED_CONTROLLERS KEDA_CRD_FIXTURE KEDA_CR_FIXTURE expected; do
+    assert_eq "$fixture_name" "$expected" "$(keda_trigger_authentication_status)"
+  done <<'KEDA_TRIGGER_AUTH_FIXTURES'
+skip flag set|true|present|present|skip
+default mode, CRD missing|false|absent|absent|fail-crd
+default mode, CR missing|false|present|absent|fail-cr
+default mode, present|false|present|present|pass
+KEDA_TRIGGER_AUTH_FIXTURES
+  unset -f kubectl
+  SMOKE_SKIP_OPERATOR_INSTALLED_CONTROLLERS=false
+
   echo "Self-test summary: $PASS passed, $FAIL failed (includes expected failures), $WARN warned"
   if [[ "$self_test_failures" -gt 0 ]]; then
     echo "SELF-TEST RESULT: FAIL"
@@ -1345,15 +1398,23 @@ fi
 
 header "KEDA TriggerAuthentication"
 
-if ! kubectl get crd triggerauthentications.keda.sh &>/dev/null; then
-  fail "TriggerAuthentication CRD missing — KEDA helm release likely failed"
-  info "Check: kubectl -n keda get pods (expect keda-operator + keda-metrics-apiserver Ready)"
-elif ! kubectl get triggerauthentication n8n-redis-keda-auth -n "$NAMESPACE" &>/dev/null; then
-  fail "TriggerAuthentication 'n8n-redis-keda-auth' missing in namespace '$NAMESPACE'"
-  info "Check: kubectl -n $NAMESPACE describe scaledobject (KEDA reports the missing auth ref)"
-else
-  pass "TriggerAuthentication 'n8n-redis-keda-auth' present in namespace '$NAMESPACE'"
-fi
+case "$(keda_trigger_authentication_status)" in
+  skip)
+    skip "KEDA TriggerAuthentication (SMOKE_SKIP_OPERATOR_INSTALLED_CONTROLLERS=true)"
+    info "create_kubernetes_resources = false: verify your own TriggerAuthentication manually"
+    ;;
+  fail-crd)
+    fail "TriggerAuthentication CRD missing — KEDA helm release likely failed"
+    info "Check: kubectl -n keda get pods (expect keda-operator + keda-metrics-apiserver Ready)"
+    ;;
+  fail-cr)
+    fail "TriggerAuthentication 'n8n-redis-keda-auth' missing in namespace '$NAMESPACE'"
+    info "Check: kubectl -n $NAMESPACE describe scaledobject (KEDA reports the missing auth ref)"
+    ;;
+  *)
+    pass "TriggerAuthentication 'n8n-redis-keda-auth' present in namespace '$NAMESPACE'"
+    ;;
+esac
 
 # ── Autoscaler configuration ──────────────────────────────────────────────────
 
