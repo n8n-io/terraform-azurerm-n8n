@@ -110,7 +110,7 @@ resource "kubernetes_secret" "n8n_db" {
   count = var.create_kubernetes_resources && !local.postgres_password_uses_secret_ref ? 1 : 0
 
   metadata {
-    name      = "n8n-db-secret"
+    name      = local.n8n_db_secret_name
     namespace = local.n8n_namespace
   }
 
@@ -155,7 +155,7 @@ resource "kubernetes_secret" "n8n_license" {
   count = var.create_kubernetes_resources && !(local.n8n_license_key_uses_secret_ref || local.n8n_license_uses_cert) ? 1 : 0
 
   metadata {
-    name      = "n8n-license-secret"
+    name      = local.n8n_license_secret_default_name
     namespace = local.n8n_namespace
   }
 
@@ -185,7 +185,7 @@ resource "kubernetes_secret" "n8n_encryption_key" {
   count = var.create_kubernetes_resources && !local.n8n_encryption_key_uses_secret_ref ? 1 : 0
 
   metadata {
-    name      = "n8n-encryption-secret"
+    name      = local.n8n_encryption_secret_default_name
     namespace = local.n8n_namespace
   }
 
@@ -221,7 +221,8 @@ resource "kubernetes_secret" "n8n_task_runners" {
 # renders into each container's env list, never a ConfigMap. The payload still
 # enters Terraform state, as it did before through the Helm values.
 #
-# Always created, empty when none of those inputs is in effect, for two
+# Created whenever the module manages Kubernetes resources, empty when none
+# of those inputs is in effect, for two
 # reasons. A count would depend on whether a sensitive input is null, which is
 # unknown at plan time when a caller wires in a credential another resource
 # creates in the same apply. And a Secret that disappears when the last input

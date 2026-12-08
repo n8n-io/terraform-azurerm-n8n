@@ -141,7 +141,7 @@ module's worker-pool and n8n-3.x checks only cover that version.
 | --- | --- | --- |
 | Release name | `n8n` | Service and Deployment names in this page derive from it. |
 | Namespace | The `n8n_namespace` output | The workload identity's federated credential binds this namespace. |
-| ServiceAccount | Set by the values: `n8n`, or `n8n-enterprise-pull` when `n8n_image_pull_secrets` is set | The same federated credential binds this name. With `n8n_image_pull_secrets` set you create this ServiceAccount yourself. |
+| ServiceAccount | Set by the values: `n8n-enterprise`, or `n8n-enterprise-pull` when `n8n_image_pull_secrets` is set | The same federated credential binds this name. With `n8n_image_pull_secrets` set you create this ServiceAccount yourself. |
 
 The values file needs care:
 
@@ -196,7 +196,7 @@ installing n8n. The Helm values hold only the names and keys.
 | `n8n-encryption-secret` | `N8N_ENCRYPTION_KEY` | A key you generate, 64 hexadecimal characters, for example with `openssl rand -hex 32` | `n8n_encryption_key_secret_ref` is not set |
 | `n8n-task-runners-secret` | `N8N_RUNNERS_AUTH_TOKEN` | A random token you generate | Always (the module never generates one in this mode) |
 | `n8n-db-secret` | `password` | The `postgres_admin_password` output | `postgres_password_secret_ref` is not set |
-| `n8n-redis-secret` | `password` | The `redis_primary_access_key` output | `redis_password_secret_ref` is not set |
+| `n8n-redis-secret` | `password` (omit when `redis_password_secret_ref` is set), and `username` | The `redis_primary_access_key` output for `password` (`redis_external_password` on external Redis), and `redis_external_username` for `username` | `redis_password_secret_ref` is not set, or `redis_external_username` is set |
 | `n8n-ca-bundle-secret` | `ca.crt` | The PEM you passed as `n8n_extra_ca_pem` | `n8n_extra_ca_pem` is set |
 | The name in `n8n_otel_exporter_otlp_headers_secret_ref` | Its `key` | Your OTLP headers | `n8n_otel_exporter_otlp_headers_secret_ref` is set |
 | The name in `n8n_log_streaming_destinations_secret_ref` | Its `key` | Your log-streaming destinations | `n8n_log_streaming_destinations_secret_ref` is set |

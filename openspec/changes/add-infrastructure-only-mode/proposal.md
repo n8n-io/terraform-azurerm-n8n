@@ -78,7 +78,7 @@ its own lock file, `scripts/check-example-parity.sh`, the CI matrices,
 `openspec/init.sh`, `tests/scripts/smoke-test.sh`, README, `docs/`,
 `AGENTS.md`, and `CHANGELOG.md`.
 
-Minor-only per the repo's stability classification: four-to-seven resource
+Minor-only per the repo's stability classification: six resource
 addresses gain a `count`, covered by `moved` blocks; no existing default,
 input, or output changes. Turning the toggle off on a running deployment makes
 Terraform uninstall n8n and delete the namespace and Secrets it created; there

@@ -1913,9 +1913,10 @@ variable "n8n_otel_exporter_otlp_headers_secret_ref" {
     through this input. Mutually exclusive with n8n_otel_exporter_otlp_headers.
     The module does not verify that the Secret exists or carries the key: a
     missing key surfaces only as a pod stuck in CreateContainerConfigError.
-    Accepted whether or not create_kubernetes_resources is true, and required
-    in practice when it is false, since the literal input is rejected there.
-    Ignored when n8n_otel_enabled is false.
+    Accepted whether or not create_kubernetes_resources is true. Needed only
+    when n8n_otel_enabled is true and the OTLP collector requires headers;
+    when it is needed and create_kubernetes_resources is false, this is the
+    only way to supply them, since the literal input is rejected there.
   EOT
 
   type = object({

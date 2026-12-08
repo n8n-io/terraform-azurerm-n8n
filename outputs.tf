@@ -187,9 +187,11 @@ output "n8n_namespace" {
 }
 
 output "n8n_helm_values" {
-  description = "Values for the n8n Helm chart, as one YAML string: exactly what the module passes to its own n8n release. Meant for infrastructure-only mode (create_kubernetes_resources = false), where a cluster operator installs the chart: after terraform apply, pipe it to helm with `helm upgrade --install n8n <n8n_chart_repository output> --version <n8n_chart_version output> --namespace <n8n_namespace output> --values <(terraform output -raw n8n_helm_values)`, or write it to a file only you can read (e.g. one from `mktemp`). The release name (n8n) and namespace are fixed. In that mode the values name the Kubernetes Secrets the operator must create first (docs/infrastructure-only.md), rather than carrying those Secrets' contents. They can still carry credentials — the value is marked sensitive because, for example, a literal credential placed in n8n_extra_env would render into it — so do not commit the file to Git without checking it. The content follows the chart's values schema and changes with n8n_chart_version; it is not part of this module's compatibility promise beyond being valid for that chart version. Byte-identical to the stored Helm values on the default path (create_kubernetes_resources = true)."
+  description = "Values for the n8n Helm chart, as one YAML string: exactly what the module passes to its own n8n release. Meant for infrastructure-only mode (create_kubernetes_resources = false), where a cluster operator installs the chart: after terraform apply, pipe it to helm with `helm upgrade --install n8n <n8n_chart_repository output> --version <n8n_chart_version output> --namespace <n8n_namespace output> --values <(terraform output -raw n8n_helm_values)`, or write it to a file only you can read (e.g. one from `mktemp`). The release name (n8n) is fixed; the namespace comes from the n8n_namespace output (n8n_namespace, default \"n8n\"). In that mode the values name the Kubernetes Secrets the operator must create first (docs/infrastructure-only.md), rather than carrying those Secrets' contents. They can still carry credentials — the value is marked sensitive because, for example, a literal credential placed in n8n_extra_env would render into it — so do not commit the file to Git without checking it. The content follows the chart's values schema and changes with n8n_chart_version; it is not part of this module's compatibility promise beyond being valid for that chart version. Byte-identical to the stored Helm values on the default path (create_kubernetes_resources = true)."
   value       = local.n8n_helm_values
   sensitive   = true
+
+  depends_on = [helm_release.n8n]
 
   # helm_release.n8n carries both rules below on the default path. With
   # create_kubernetes_resources = false the release has no instance and its
@@ -212,11 +214,15 @@ output "n8n_helm_values" {
 output "n8n_chart_repository" {
   description = "Repository of the n8n Helm chart: the n8n_chart_repository input, which the module's own n8n release installs from. In infrastructure-only mode (create_kubernetes_resources = false), the repository the cluster operator installs the chart from, together with n8n_chart_version and n8n_helm_values."
   value       = var.n8n_chart_repository
+
+  depends_on = [helm_release.n8n]
 }
 
 output "n8n_chart_version" {
   description = "Version of the n8n Helm chart: the n8n_chart_version input, which the module's own n8n release installs. In infrastructure-only mode (create_kubernetes_resources = false), the version the cluster operator installs: n8n_helm_values is written for it, and the module's worker-pool and n8n-3.x checks only cover it."
   value       = var.n8n_chart_version
+
+  depends_on = [helm_release.n8n]
 }
 
 output "n8n_keda_trigger_authentication_manifest" {

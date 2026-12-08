@@ -81,6 +81,8 @@ tooling.
    `ScaledObject` references:
 
    ```bash
+   helm repo add kedacore https://kedacore.github.io/charts
+   helm repo update
    helm upgrade --install keda kedacore/keda --namespace keda --create-namespace
 
    NS=$(terraform output -raw n8n_namespace)
@@ -139,11 +141,12 @@ tooling.
    encryption key no longer matches the one already stored. When every
    Secret exists, delete the directory with `rm -rf "$SECRETS_DIR"`. See
    [Secrets the operator creates](../../docs/infrastructure-only.md#secrets-the-operator-creates)
-   for the full table, including the OTLP headers and log-streaming
+   for the full table, including the CA bundle Secret (when
+   `n8n_extra_ca_pem` is set), the OTLP headers, and the log-streaming
    destinations references.
 
-4. Install n8n. The release name `n8n` and the namespace are fixed, because
-   the workload identity's federated credential is bound to them:
+4. Install n8n. The release name `n8n` is fixed, because the workload
+   identity's federated credential is bound to it and to the namespace:
 
    ```bash
    CHART_REPOSITORY=$(terraform output -raw n8n_chart_repository)

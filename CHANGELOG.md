@@ -21,10 +21,10 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   the Application Gateway, WAF policy, DNS records, and every identity stay
   module-managed — unlike AWS, Azure does not skip its Ingress-fronting
   Azure resource in this mode, only the in-cluster Ingress object and the
-  AGIC rewrite custom resource. New sensitive outputs `n8n_helm_values`,
-  `n8n_chart_repository`, `n8n_chart_version`,
-  `n8n_keda_trigger_authentication_manifest`, and
-  `n8n_appgw_rewrite_manifest` give the operator everything the module would
+  AGIC rewrite custom resource. New outputs include sensitive
+  `n8n_helm_values` and non-sensitive `n8n_chart_repository`,
+  `n8n_chart_version`, `n8n_keda_trigger_authentication_manifest`, and
+  `n8n_appgw_rewrite_manifest`; they give the operator everything the module would
   otherwise have applied itself. The module generates no encryption key or
   task-runner token in this mode and rejects a literal
   `n8n_license_key`/`n8n_encryption_key`/`azure_blob_connection_string`/

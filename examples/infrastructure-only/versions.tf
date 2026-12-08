@@ -14,8 +14,9 @@ terraform {
     # configures none of the three below: with create_kubernetes_resources =
     # false every kubernetes_*, helm_release, and kubectl_manifest resource
     # has zero instances, so Terraform never needs a working provider
-    # configuration for any of them. See tests/infrastructure-only.tftest.hcl
-    # section 6 (the unconfigured-provider proof) in the repository root.
+    # configuration for any of them. The unconfigured-provider proof is a
+    # manual check, not a committed test — see task 6 in
+    # openspec/changes/add-infrastructure-only-mode/ (repository root).
     kubernetes = {
       source  = "hashicorp/kubernetes"
       version = "~> 3.0"

@@ -1560,7 +1560,7 @@ terraform-docs examples/infrastructure-only
 ```
 
 `./openspec/init.sh` runs the offline subset of this loop (fmt, init, validate,
-test) across the root, all three submodules, and all nine examples in one
+test) across the root, all three submodules, and all ten examples in one
 command — safe to run repeatedly, no Azure credentials required.
 
 `task ci` (see `Taskfile.yml`) runs the full local loop across every CI
