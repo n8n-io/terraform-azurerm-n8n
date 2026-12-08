@@ -160,6 +160,15 @@ resource "kubernetes_secret" "n8n_license" {
 # referenced Secret; N8N_HOST, N8N_PORT and N8N_PROTOCOL are no longer read
 # from it (decision 0012). Public URLs come from editor.url/webhook.url
 # below, and N8N_PORT is chart-set from service.port.
+#
+# The three keys are still written, with their chart 1.x values, for one
+# release (same as terraform-aws-n8n). Chart 1.x pods read them through
+# non-optional secretKeyRefs, so without them any 1.x pod that starts while
+# upgrading (the old ReplicaSet replacing an evicted pod mid-rollout, an
+# n8n_helm_atomic rollback, or a manual helm rollback to the 1.x revision)
+# stays in CreateContainerConfigError. Chart 2.0 ignores them. Remove them
+# once rolling back to a chart 1.x release is no longer supported; see
+# docs/upgrading-n8n.md.
 resource "kubernetes_secret" "n8n_encryption_key" {
   count = local.n8n_encryption_key_uses_secret_ref ? 0 : 1
 
@@ -170,6 +179,9 @@ resource "kubernetes_secret" "n8n_encryption_key" {
 
   data = {
     N8N_ENCRYPTION_KEY = local.n8n_encryption_key
+    N8N_HOST           = var.n8n_domain
+    N8N_PORT           = tostring(local.n8n_service_port)
+    N8N_PROTOCOL       = "http"
   }
 
   depends_on = [kubernetes_namespace.n8n]
@@ -242,8 +254,8 @@ resource "kubernetes_secret_v1" "n8n_ca_bundle" {
 }
 
 # ── Helm release ──────────────────────────────────────────────────────────────
-# The chart is pinned to 1.16.0 (see var.n8n_chart_version for the delta
-# since 1.11.0). The application and task-runner images share one n8n
+# The chart is pinned to 2.0.0 (see var.n8n_chart_version and
+# docs/upgrading-n8n.md for the move from 1.16.0). The application and task-runner images share one n8n
 # version, n8n_image_tag when set, else the chart's appVersion, so storage and
 # runner protocol changes cannot drift between pod families. Explicit
 # multiMain.setup, wait, and timeout settings preserve the migration-leader
@@ -844,17 +856,15 @@ resource "helm_release" "n8n" {
     # 2.0.0 configures task runners the way n8n 3.x expects (N8N_RUNNERS_MODE
     # from the launcher, no runner token on main), and an n8n 2.x main then
     # stops at startup with a missing runner token, so the release never
-    # becomes ready. n8n_chart_version requires chart major 2 for every
-    # numbered release, so this applies there; a prerelease chart (the
-    # 1.11.0-based worker-pools preview, see
-    # local.n8n_chart_version_is_prerelease above) predates chart 2.0's
-    # n8n-3.x requirement entirely and is exempt, same as its chart-major
-    # exemption in variables.tf. Only a readable version is checked
-    # (local.n8n_image_version_parts); a null n8n_image_tag is never
+    # becomes ready. n8n_chart_version accepts only chart major 2 or higher,
+    # prereleases included (variables.tf), so this applies to every accepted
+    # chart, a 2.x worker-pools preview build too; there is no prerelease
+    # exemption, matching terraform-aws-n8n. Only a readable version is
+    # checked (local.n8n_image_version_parts); a null n8n_image_tag is never
     # checked, because the chart's own n8n 3.x appVersion applies, and a tag
     # with no parseable version cannot be judged.
     precondition {
-      condition = local.n8n_chart_version_is_prerelease || local.n8n_image_version_parts == null ? true : (
+      condition = local.n8n_image_version_parts == null ? true : (
         tonumber(local.n8n_image_version_parts[0]) >= 3
       )
       error_message = local.n8n_image_needs_n8n_3_error

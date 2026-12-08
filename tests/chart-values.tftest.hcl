@@ -251,7 +251,7 @@ run "worker_pools" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools = [
       { name = "gpu", min_replicas = 0, max_replicas = 3, concurrency = 2 },
     ]
@@ -265,7 +265,7 @@ run "worker_pools_authenticated" {
 
   variables {
     n8n_chart_version       = "2.0.0-preview.workerpools.1"
-    n8n_image_tag           = "2.39.0"
+    n8n_image_tag           = "3.4.1"
     redis_external_username = "n8n-queue"
     redis_external_password = "not-a-real-password"
     n8n_worker_pools = [

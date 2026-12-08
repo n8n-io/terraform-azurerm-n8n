@@ -3355,7 +3355,7 @@ run "connection_budget_counts_worker_pools" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools = [
       { name = "gpu", min_replicas = 1, max_replicas = 4 },
       { name = "secteam", min_replicas = 1, max_replicas = 3 },
@@ -4228,8 +4228,18 @@ run "controllers_and_base_n8n_release_in_plan" {
   }
 
   assert {
-    condition     = length(nonsensitive(keys(kubernetes_secret.n8n_encryption_key[0].data))) == 1 && contains(nonsensitive(keys(kubernetes_secret.n8n_encryption_key[0].data)), "N8N_ENCRYPTION_KEY")
-    error_message = "The chart's secretRefs.env reads only N8N_ENCRYPTION_KEY as of chart 2.0; the Secret must carry no other key."
+    condition = (
+      toset(nonsensitive(keys(kubernetes_secret.n8n_encryption_key[0].data))) == toset(["N8N_ENCRYPTION_KEY", "N8N_HOST", "N8N_PORT", "N8N_PROTOCOL"]) &&
+      nonsensitive(kubernetes_secret.n8n_encryption_key[0].data["N8N_HOST"]) == var.n8n_domain &&
+      nonsensitive(kubernetes_secret.n8n_encryption_key[0].data["N8N_PORT"]) == "5678" &&
+      nonsensitive(kubernetes_secret.n8n_encryption_key[0].data["N8N_PROTOCOL"]) == "http"
+    )
+    error_message = "Chart 2.0 reads only N8N_ENCRYPTION_KEY, but the Secret must keep N8N_HOST, N8N_PORT and N8N_PROTOCOL with their chart 1.x values for one release, so chart 1.x pods that start during the upgrade or after a rollback can still resolve them."
+  }
+
+  assert {
+    condition     = kubernetes_secret_v1.n8n_env.metadata[0].name == "n8n-env-secret" && length(try(nonsensitive(kubernetes_secret_v1.n8n_env.data), {})) == 0 && length(local.n8n_secret_env_names) == 0 && !contains(keys(local.n8n_pod_annotations), "checksum/env-secret")
+    error_message = "With no credential-bearing environment input set, n8n-env-secret must still exist (so its presence never depends on an apply-time value) but hold no keys, and no checksum/env-secret annotation may render."
   }
 
   assert {
@@ -4535,7 +4545,7 @@ run "worker_pools_reject_proxy_hops_name" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools = [{
       name      = "gpu"
       extra_env = [{ name = "N8N_PROXY_HOPS", value = "2" }]
@@ -6057,7 +6067,7 @@ run "credentials_overwrite_secret_ref_rejects_pool_overwrite_env_conflict" {
       name = "n8n-credentials-overwrite"
     }
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools = [
       {
         name      = "gpu"
@@ -6859,12 +6869,13 @@ run "database_only_modes_grant_no_blob_role" {
 run "renders_legacy_webhook_url_for_pre_2_30_images" {
   command = plan
 
+  # This pins an n8n version below 3.0, which chart 2.x cannot run, so the
+  # image-version precondition on helm_release.n8n fails the plan as well
+  # (no prerelease exemption, matching terraform-aws-n8n). The asserts here
+  # still pin the version logic itself.
+  expect_failures = [helm_release.n8n]
+
   variables {
-    # local.n8n_needs_legacy_webhook_url_env only reads n8n_image_tag, not
-    # the chart version, but the chart-2.x precondition on helm_release.n8n
-    # requires n8n 3.x for any numbered chart, so a pre-2.30 image needs the
-    # prerelease exemption (worker-pools.tf's preview chart) to plan at all.
-    n8n_chart_version               = "2.0.0-preview.workerpools.1"
     n8n_binary_data_storage_mode    = "database"
     n8n_execution_data_storage_mode = "database"
     n8n_image_tag                   = "2.29.9-custom"
@@ -6886,11 +6897,14 @@ run "renders_legacy_webhook_url_for_pre_2_30_images" {
 run "omits_legacy_webhook_url_from_2_30_0" {
   command = plan
 
+  # This pins an n8n version below 3.0, which chart 2.x cannot run, so the
+  # image-version precondition on helm_release.n8n fails the plan as well
+  # (no prerelease exemption, matching terraform-aws-n8n). The asserts here
+  # still pin the version logic itself.
+  expect_failures = [helm_release.n8n]
+
   variables {
-    # See renders_legacy_webhook_url_for_pre_2_30_images above for why a
-    # pre-3.0 n8n_image_tag needs the prerelease exemption to plan at all.
-    n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.30.0"
+    n8n_image_tag = "2.30.0"
   }
 
   assert {
@@ -7011,16 +7025,6 @@ run "observability_controls_render_on_all_pods" {
 
   assert {
     condition = (
-      issensitive(var.n8n_otel_exporter_otlp_headers) &&
-      issensitive(var.n8n_log_streaming_destinations) &&
-      length(nonsensitive(local.n8n_log_streaming_destinations)) == 3 &&
-      !contains(keys(nonsensitive(local.n8n_log_streaming_destinations)[0]), "dsn")
-    )
-    error_message = "Observability credentials must remain sensitive and absent optional destination fields must be removed before JSON encoding."
-  }
-
-  assert {
-    condition = (
       yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_OTEL_EXPORTER_OTLP_HEADERS"] == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_OTEL_EXPORTER_OTLP_HEADERS", optional = true } } &&
       yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_LOG_STREAMING_DESTINATIONS"] == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_LOG_STREAMING_DESTINATIONS", optional = true } } &&
       toset(nonsensitive(keys(kubernetes_secret_v1.n8n_env.data))) == toset(["N8N_OTEL_EXPORTER_OTLP_HEADERS", "N8N_LOG_STREAMING_DESTINATIONS"]) &&
@@ -7031,6 +7035,16 @@ run "observability_controls_render_on_all_pods" {
       !strcontains(nonsensitive(helm_release.n8n.values[0]), "sentry.example.com")
     )
     error_message = "OTLP headers and log-streaming destinations can carry credentials: they must reach env.shared only as secretKeyRefs to n8n-env-secret, which holds the values, and never appear as literals in the Helm values (chart 2.0 writes literals into ConfigMaps)."
+  }
+
+  assert {
+    condition = (
+      issensitive(var.n8n_otel_exporter_otlp_headers) &&
+      issensitive(var.n8n_log_streaming_destinations) &&
+      length(nonsensitive(local.n8n_log_streaming_destinations)) == 3 &&
+      !contains(keys(nonsensitive(local.n8n_log_streaming_destinations)[0]), "dsn")
+    )
+    error_message = "Observability credentials must remain sensitive and absent optional destination fields must be removed before JSON encoding."
   }
 
   assert {
@@ -11757,7 +11771,7 @@ run "worker_pools_map_each_pool_to_its_own_queue" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     # Pools count against the node pool budget like any other autoscaler, so
     # the capacity check warns when their ceilings outgrow it. These runs are
     # about the mapping, not the sizing, so give them room rather than let an
@@ -11799,7 +11813,7 @@ run "worker_pools_inherit_module_wide_worker_sizing" {
 
   variables {
     n8n_chart_version  = "2.0.0-preview.workerpools.1"
-    n8n_image_tag      = "2.39.0"
+    n8n_image_tag      = "3.4.1"
     aks_node_count_max = 20
 
     n8n_worker_pools = [{ name = "gpu" }]
@@ -11822,7 +11836,7 @@ run "worker_pools_per_pool_sizing_overrides_the_module_default" {
 
   variables {
     n8n_chart_version  = "2.0.0-preview.workerpools.1"
-    n8n_image_tag      = "2.39.0"
+    n8n_image_tag      = "3.4.1"
     aks_node_count_max = 20
 
     n8n_worker_pools = [{
@@ -11855,7 +11869,7 @@ run "worker_pools_carry_their_own_keda_bounds" {
 
   variables {
     n8n_chart_version  = "2.0.0-preview.workerpools.1"
-    n8n_image_tag      = "2.39.0"
+    n8n_image_tag      = "3.4.1"
     aks_node_count_max = 20
 
     n8n_worker_pools = [
@@ -11883,7 +11897,7 @@ run "worker_pools_min_replicas_accepts_zero" {
 
   variables {
     n8n_chart_version  = "2.0.0-preview.workerpools.1"
-    n8n_image_tag      = "2.39.0"
+    n8n_image_tag      = "3.4.1"
     aks_node_count_max = 20
 
     n8n_worker_pools = [{ name = "itop", min_replicas = 0, max_replicas = 3 }]
@@ -11900,7 +11914,7 @@ run "worker_pools_extra_env_reaches_only_that_pool" {
 
   variables {
     n8n_chart_version  = "2.0.0-preview.workerpools.1"
-    n8n_image_tag      = "2.39.0"
+    n8n_image_tag      = "3.4.1"
     aks_node_count_max = 20
 
     n8n_worker_pools = [
@@ -11927,7 +11941,7 @@ run "worker_pools_reject_an_uppercase_name" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "ITop" }]
   }
 
@@ -11939,7 +11953,7 @@ run "worker_pools_reject_an_underscore_in_a_name" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "sec_team" }]
   }
 
@@ -11951,7 +11965,7 @@ run "worker_pools_reject_an_overlong_name" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "p${join("", [for i in range(63) : "a"])}" }]
   }
 
@@ -11966,7 +11980,7 @@ run "worker_pools_reject_the_name_default" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "default" }]
   }
 
@@ -11978,7 +11992,7 @@ run "worker_pools_reject_duplicate_names" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu" }, { name = "gpu" }]
   }
 
@@ -11990,7 +12004,7 @@ run "worker_pools_reject_min_replicas_above_max_replicas" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu", min_replicas = 6, max_replicas = 2 }]
   }
 
@@ -12002,7 +12016,7 @@ run "worker_pools_reject_a_fractional_replica_bound" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu", min_replicas = 1.5 }]
   }
 
@@ -12014,7 +12028,7 @@ run "worker_pools_reject_max_replicas_of_zero" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu", min_replicas = 0, max_replicas = 0 }]
   }
 
@@ -12026,7 +12040,7 @@ run "worker_pools_reject_concurrency_below_one" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu", concurrency = 0 }]
   }
 
@@ -12040,7 +12054,7 @@ run "worker_pools_reject_extra_env_overriding_the_pool_name" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools = [{
       name      = "gpu"
       extra_env = [{ name = "N8N_WORKER_POOL_NAME", value = "somewhere-else" }]
@@ -12098,7 +12112,7 @@ run "worker_pools_reject_deprecated_binary_data_modes" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools = [{
       name      = "gpu"
       extra_env = [{ name = "N8N_AVAILABLE_BINARY_DATA_MODES", value = "filesystem,s3" }]
@@ -12113,7 +12127,7 @@ run "worker_pools_reject_extra_env_overriding_a_module_managed_variable" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools = [{
       name      = "gpu"
       extra_env = [{ name = "N8N_ENCRYPTION_KEY", value = "nope" }]
@@ -12131,7 +12145,7 @@ run "worker_pools_reject_extra_env_setting_graceful_shutdown_timeout" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools = [{
       name      = "gpu"
       extra_env = [{ name = "N8N_GRACEFUL_SHUTDOWN_TIMEOUT", value = "120" }]
@@ -12160,7 +12174,7 @@ run "capacity_model_counts_each_pool_at_its_ceiling" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
 
     # Room for the pools, so this pins the arithmetic rather than tripping the
     # advisory the arithmetic feeds.
@@ -12271,7 +12285,7 @@ run "worker_pools_reject_a_cpu_quantity_the_capacity_model_cannot_read" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu", cpu_request = "1Ki" }]
   }
 
@@ -12283,7 +12297,7 @@ run "worker_pools_reject_a_memory_quantity_the_capacity_model_cannot_read" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu", memory_request = "2GB" }]
   }
 
@@ -12297,7 +12311,7 @@ run "module_wide_cpu_request_rejects_an_unparseable_quantity_a_pool_would_inheri
 
   variables {
     n8n_chart_version      = "2.0.0-preview.workerpools.1"
-    n8n_image_tag          = "2.39.0"
+    n8n_image_tag          = "3.4.1"
     n8n_worker_cpu_request = "not-a-quantity"
     n8n_worker_pools       = [{ name = "gpu" }]
   }
@@ -12319,7 +12333,7 @@ run "worker_pools_reuse_the_default_worker_keda_authentication" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
 
     # create_redis defaults to true, and the module-managed Azure Managed
     # Redis instance is always TLS-enabled and always has a generated access
@@ -12358,7 +12372,7 @@ run "worker_pools_render_enable_tls_false_and_no_auth_ref_without_tls" {
 
   variables {
     n8n_chart_version          = "2.0.0-preview.workerpools.1"
-    n8n_image_tag              = "2.39.0"
+    n8n_image_tag              = "3.4.1"
     create_redis               = false
     redis_external_host        = "external-redis.example.com"
     redis_external_tls_enabled = false
@@ -12385,7 +12399,7 @@ run "worker_pools_keep_redis_username_out_of_scaler_metadata" {
 
   variables {
     n8n_chart_version          = "2.0.0-preview.workerpools.1"
-    n8n_image_tag              = "2.39.0"
+    n8n_image_tag              = "3.4.1"
     create_database            = false
     postgres_external_host     = "postgres.external.example.com"
     postgres_external_username = "n8n_app"
@@ -12445,7 +12459,7 @@ run "worker_pools_reject_a_trailing_hyphen_in_a_name" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu-" }]
   }
 
@@ -12457,7 +12471,7 @@ run "worker_pools_reject_a_name_longer_than_the_chart_allows" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     # 44 characters: n8n-worker-<name> would be 55, one over KEDA's ScaledObject
     # cap, so the chart would fail the render at apply.
     n8n_worker_pools = [{ name = "aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeee" }]
@@ -12471,7 +12485,7 @@ run "worker_pools_accept_a_name_at_the_chart_ceiling" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     # Exactly 43 characters, both ends alphanumeric: n8n-worker-<name> lands
     # on KEDA's 54-character cap exactly.
     n8n_worker_pools = [{ name = "aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeee" }]
@@ -12490,7 +12504,7 @@ run "worker_pools_reject_a_blank_extra_env_name" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu", extra_env = [{ name = "  ", value = "x" }] }]
   }
 
@@ -12506,7 +12520,7 @@ run "worker_pools_reject_a_whitespace_padded_extra_env_name" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools = [{
       name      = "gpu"
       extra_env = [{ name = " N8N_ENCRYPTION_KEY ", value = "x" }]
@@ -12521,7 +12535,7 @@ run "worker_pools_reject_duplicate_extra_env_names_within_a_pool" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools = [{
       name = "gpu"
       # Deliberately not a module-managed name: with one of those this run
@@ -12545,7 +12559,7 @@ run "worker_pools_reject_a_non_identifier_extra_env_name" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu", extra_env = [{ name = "2FA_MODE", value = "x" }] }]
   }
 
@@ -12557,7 +12571,7 @@ run "worker_pools_accept_a_conventional_extra_env_name" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools = [{
       name      = "gpu"
       extra_env = [{ name = "GPU_DEVICE_ORDER", value = "0" }]
@@ -12588,7 +12602,7 @@ run "worker_pools_fail_the_plan_when_the_default_chart_predates_them" {
     # No n8n_chart_version: the module default, which is a numbered release
     # (2.0.0 at the time of writing) and so never passes the guard, whatever
     # the number is.
-    n8n_image_tag    = "2.39.0"
+    n8n_image_tag    = "3.4.1"
     n8n_worker_pools = [{ name = "gpu" }]
   }
 
@@ -12629,7 +12643,7 @@ run "worker_pools_reject_any_numbered_release_no_matter_how_high" {
 
   variables {
     n8n_chart_version = "2.0.0"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu" }]
   }
 
@@ -12651,7 +12665,7 @@ run "worker_pools_reject_build_metadata_without_a_prerelease_segment" {
 
   variables {
     n8n_chart_version = "1.11.0+build.5"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu" }]
   }
 
@@ -12666,7 +12680,7 @@ run "worker_pools_accept_a_prerelease_chart_without_comparing_it" {
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools  = [{ name = "gpu" }]
   }
 
@@ -12744,6 +12758,12 @@ run "worker_pools_reject_a_null_image_tag_on_the_preview_chart" {
 
 run "worker_pools_accept_the_first_n8n_release_that_ships_them" {
   command = plan
+
+  # This pins an n8n version below 3.0, which chart 2.x cannot run, so the
+  # image-version precondition on helm_release.n8n fails the plan as well
+  # (no prerelease exemption, matching terraform-aws-n8n). The asserts here
+  # still pin the version logic itself.
+  expect_failures = [helm_release.n8n]
 
   variables {
     n8n_chart_version = "2.0.0-preview.workerpools.1"
@@ -12905,11 +12925,14 @@ run "explicit_image_tag_renders_on_both_images" {
 run "explicit_image_tag_below_2_30_keeps_legacy_webhook_url" {
   command = plan
 
+  # This pins an n8n version below 3.0, which chart 2.x cannot run, so the
+  # image-version precondition on helm_release.n8n fails the plan as well
+  # (no prerelease exemption, matching terraform-aws-n8n). The asserts here
+  # still pin the version logic itself.
+  expect_failures = [helm_release.n8n]
+
   variables {
-    # See renders_legacy_webhook_url_for_pre_2_30_images for why a pre-3.0
-    # n8n_image_tag needs the prerelease exemption to plan at all.
-    n8n_chart_version = "2.0.0-preview.workerpools.1"
-    n8n_image_tag     = "2.29.0"
+    n8n_image_tag = "2.29.0"
   }
 
   assert {
@@ -13142,7 +13165,7 @@ run "extra_ca_rejects_node_extra_ca_certs_in_worker_pool_extra_env" {
 
   variables {
     n8n_extra_ca_pem                = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
-    n8n_image_tag                   = "2.39.0"
+    n8n_image_tag                   = "3.4.1"
     n8n_worker_pools_chart_verified = true
     n8n_worker_pools = [{
       name      = "gpu"
