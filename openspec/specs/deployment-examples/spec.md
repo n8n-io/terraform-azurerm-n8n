@@ -29,7 +29,7 @@ The repository SHALL include a `split-ingress` example with a public webhook-onl
 #### Scenario: Render independent advertised URLs
 - **WHEN** the split-ingress mocked test runs
 - **THEN** it SHALL assert that the module receives the admin domain as `n8n_domain` and the public webhook HTTPS address as `n8n_webhook_url`
-- **AND** existing assertions for the five production webhook prefixes and absence of a public catch-all SHALL remain intact
+- **AND** existing assertions for every production webhook prefix in `n8n_webhook_path_prefixes` and absence of a public catch-all SHALL remain intact
 
 ### Requirement: Runnable example contract
 Every example SHALL include provider constraints, provider wiring, variables, outputs, an example variable file, generated reference documentation, a platform lock file, and a mocked Terraform test.
