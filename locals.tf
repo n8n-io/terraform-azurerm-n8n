@@ -179,16 +179,23 @@ locals {
   n8n_image_known_current   = var.n8n_image_tag == null && local.n8n_chart_default_image_current
   n8n_image_version_unknown = var.n8n_image_tag == null && !local.n8n_chart_default_image_current
   n8n_image_version_parts   = var.n8n_image_tag == null ? null : try(regex("^([0-9]+)\\.([0-9]+)\\.", var.n8n_image_tag), null)
+  # Shared by the n8n-3.x precondition on helm_release.n8n, ported from
+  # terraform-aws-n8n #206.
+  n8n_image_needs_n8n_3_error = local.n8n_image_version_parts == null ? "" : "The pinned n8n image reads as version ${local.n8n_image_version_parts[0]}.${local.n8n_image_version_parts[1]} (from n8n_image_tag), but n8n chart 2.x needs n8n 3.x: it configures task runners the way n8n 3.x expects, and an n8n 2.x main stops at startup with a missing runner token. Set n8n_image_tag to an n8n 3.x version, or leave it null to use the chart's own version. Upgrading from n8n 2.x is one-way; see docs/upgrading-n8n.md."
   n8n_needs_legacy_webhook_url_env = local.n8n_image_version_parts != null ? (
     tonumber(local.n8n_image_version_parts[0]) < 2 || (
       tonumber(local.n8n_image_version_parts[0]) == 2 &&
       tonumber(local.n8n_image_version_parts[1]) < 30
     )
   ) : !local.n8n_image_known_current
-  n8n_webhook_url_env = concat(
-    [{ name = "N8N_WEBHOOK_URL", value = local.n8n_effective_webhook_url }],
-    local.n8n_needs_legacy_webhook_url_env ? [{ name = "WEBHOOK_URL", value = local.n8n_effective_webhook_url }] : [],
-  )
+  # N8N_WEBHOOK_URL itself is chart-set from webhook.url (n8n.tf, decision
+  # 0012) and is never rendered as a user env map entry. Only the
+  # deprecated WEBHOOK_URL alias, which the chart does not render, still
+  # needs an explicit env.shared entry, and only for images old enough to
+  # read nothing else.
+  n8n_legacy_webhook_url_env = local.n8n_needs_legacy_webhook_url_env ? [
+    { name = "WEBHOOK_URL", value = local.n8n_effective_webhook_url },
+  ] : []
 
   appgw_frontend_ip_configuration_name = "appgw-frontend-ip"
   appgw_rewrite_xff_name               = "n8n-strip-xff-port"
@@ -227,7 +234,10 @@ locals {
   # The chart creates the workload-identity service account by default. It does
   # not expose imagePullSecrets, so the module takes ownership only when callers
   # provide existing registry Secret names. A distinct name avoids colliding
-  # with the chart-owned account while one apply switches ownership.
+  # with the chart-owned account while one apply switches ownership. Chart 2.0
+  # adds a native top-level imagePullSecrets value (n8n-hosting#180), but it
+  # attaches to the chart's own ServiceAccount, not a workload-identity one, so
+  # this module keeps the distinct-ServiceAccount path.
   n8n_manages_service_account = length(var.n8n_image_pull_secrets) > 0
   n8n_service_account_name    = local.n8n_manages_service_account ? "n8n-enterprise-pull" : "n8n-enterprise"
 
@@ -335,6 +345,13 @@ locals {
     },
   ]
 
+  # DB_POSTGRESDB_SSL_ENABLED is chart-set from database.ssl.enabled as of
+  # chart 2.0 (n8n.tf sets that value to true whenever the effective
+  # ssl_mode is not "disable"). The n8n-io/n8n-hosting#175 bug this module
+  # used to work around with its own env entry — the chart rendering the
+  # wrong ConfigMap key, DB_POSTGRESDB_SSL, which n8n never read — is fixed
+  # upstream, so no workaround entry is needed here any more.
+
   # ── Extra CA bundle (n8n_extra_ca_pem) ──
   # Public certificates only, so a plain Kubernetes Secret is fine. Azure
   # Managed Redis chains to a public root, so there is no module CA to merge
@@ -356,32 +373,68 @@ locals {
   # with subPath, which never receives Secret updates, and Node reads the file
   # only at start, so a changed PEM reaches a pod only through a restart. The
   # hash (never the PEM) rolls the pods. Matches terraform-aws-n8n's
-  # checksum/extra-ca annotation. Empty by default so an untouched deployment
-  # renders byte-identical Helm values.
-  n8n_pod_annotations = local.n8n_extra_ca_enabled ? {
-    "checksum/extra-ca" = sha256(trimspace(var.n8n_extra_ca_pem))
-  } : {}
+  # checksum/extra-ca annotation. checksum/env-secret does the same for
+  # kubernetes_secret_v1.n8n_env: its values reach pods through secretKeyRef,
+  # which a running pod never re-reads, and the chart's own checksum/config
+  # annotation covers only its ConfigMaps, so without it a rotated account
+  # key or OTLP header would not roll the pods. Empty by default so an
+  # untouched deployment renders byte-identical Helm values.
+  n8n_pod_annotations = merge(
+    local.n8n_extra_ca_enabled ? {
+      "checksum/extra-ca" = sha256(trimspace(var.n8n_extra_ca_pem))
+    } : {},
+    length(local.n8n_secret_env_names) > 0 ? {
+      "checksum/env-secret" = sha256(jsonencode(local.n8n_secret_env_data))
+    } : {},
+  )
 
-  # n8n reads DB_POSTGRESDB_SSL_ENABLED. Charts before 1.15.0 render
-  # database.ssl.enabled into a ConfigMap key named DB_POSTGRESDB_SSL instead,
-  # which n8n does not read (n8n-io/n8n-hosting#175). n8n still built a TLS
-  # options object for require/allow/prefer, because the chart renders
-  # DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED=false for them, but
-  # verify-ca/verify-full without a CA connected in plaintext. On those charts
-  # the module sets the name itself whenever the effective ssl_mode is not
-  # "disable", the same condition as the chart's database.ssl.enabled
-  # (n8n.tf). From 1.15.0 the chart renders DB_POSTGRESDB_SSL_ENABLED itself
-  # from that value, so the module's entry is dropped there
-  # (local.n8n_chart_renders_postgres_ssl_enabled below) rather than give
-  # every container the name twice. DB_POSTGRESDB_SSL_ENABLED is
-  # deliberately absent from local.n8n_managed_env_names below: the "DB_"
-  # prefix already reserves it in n8n_extra_env.
-  n8n_postgres_ssl_enabled_env = local.postgres_connection.ssl_mode == "disable" || local.n8n_chart_renders_postgres_ssl_enabled ? [] : [
-    {
-      name  = "DB_POSTGRESDB_SSL_ENABLED"
-      value = "true"
-    },
-  ]
+  # ── Credential-bearing environment (kubernetes_secret_v1.n8n_env) ───────────
+  # Chart 2.0 writes every literal env map value into a ConfigMap
+  # (n8n-io/n8n-hosting charts/n8n/templates/_env.tpl, "Literals go in the
+  # ConfigMaps; references go in env"). These four values can carry
+  # credentials, so n8n.tf stores them in a module-owned Secret and sends
+  # env.shared a secretKeyRef for each. Each name is selected by exactly the
+  # condition that used to render its literal. The predicates read sensitive
+  # inputs, so each is unwrapped with nonsensitive(): only whether a value is
+  # set becomes visible, which the plan already shows through the Secret's
+  # count, never the value itself.
+  n8n_env_secret_name = "n8n-env-secret"
+
+  n8n_secret_env_names = compact([
+    local.n8n_azure_storage_enabled && nonsensitive(var.azure_blob_connection_string != null) ? "N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING" : "",
+    local.n8n_azure_storage_enabled && nonsensitive(var.azure_blob_connection_string == null && var.azure_blob_account_key != null) ? "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY" : "",
+    var.n8n_otel_enabled && nonsensitive(var.n8n_otel_exporter_otlp_headers != null) ? "N8N_OTEL_EXPORTER_OTLP_HEADERS" : "",
+    var.n8n_log_streaming_managed_by_env && nonsensitive(length(var.n8n_log_streaming_destinations) > 0) ? "N8N_LOG_STREAMING_DESTINATIONS" : "",
+  ])
+
+  # Only the selected names are read, so a null candidate never reaches the
+  # Secret. Empty when nothing is selected; kubernetes_secret_v1.n8n_env
+  # exists either way (n8n.tf).
+  n8n_secret_env_data = {
+    for name in local.n8n_secret_env_names : name => {
+      N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING = local.azure_blob_connection.connection_string
+      N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY       = local.azure_blob_connection.account_key
+      N8N_OTEL_EXPORTER_OTLP_HEADERS               = var.n8n_otel_exporter_otlp_headers
+      N8N_LOG_STREAMING_DESTINATIONS               = jsonencode(local.n8n_log_streaming_destinations)
+    }[name]
+  }
+
+  # optional = true: Terraform rewrites the Secret before the Helm release, so
+  # when an input is cleared, its key is gone before the Deployment drops the
+  # reference. A pod that still starts from the previous template (mid-rollout
+  # replacement, or a Helm rollback) then runs without that variable instead
+  # of failing with CreateContainerConfigError. The Secret itself always
+  # exists, and n8n.tf creates it before the release, so on the paths that
+  # set a value the key is always present.
+  n8n_secret_env_refs = {
+    for name in local.n8n_secret_env_names : name => {
+      secretKeyRef = {
+        name     = local.n8n_env_secret_name
+        key      = name
+        optional = true
+      }
+    }
+  }
 
   # The CA bundle reaches n8n through the chart's own database.ssl.ca value
   # (n8n.tf), which the chart renders into its ConfigMap as
@@ -513,30 +566,10 @@ locals {
   # (e.g. a trailing slash) is treated as a mirror, which is the safe side.
   n8n_chart_is_upstream = var.n8n_chart_repository == local.n8n_default_chart_repository
 
-  # True only when the pinned chart is known to render
-  # DB_POSTGRESDB_SSL_ENABLED from database.ssl.enabled: a numbered release
-  # (no prerelease suffix) at 1.15.0 or newer from the upstream repository
-  # (n8n-io/n8n-hosting#175). 1.14.0 and every earlier chart, including the
-  # 1.11.0-based worker-pools preview, render DB_POSTGRESDB_SSL instead. A
-  # mirror's chart and a prerelease cannot be verified, and the safe error
-  # there is a duplicate entry carrying the same "true", not a TLS connection
-  # silently left off, so local.n8n_postgres_ssl_enabled_env keeps the
-  # module's own entry whenever this is false. major.minor is compared as
-  # numbers on n8n_chart_version_core, the version core with any prerelease
-  # suffix stripped, which local.n8n_worker_keda_pause_supported (scaling.tf)
-  # compares too.
+  # major.minor is compared as numbers on n8n_chart_version_core, the version
+  # core with any prerelease suffix stripped, which
+  # local.n8n_worker_keda_pause_supported (scaling.tf) compares too.
   n8n_chart_version_core = split(".", split("-", var.n8n_chart_version)[0])
-  n8n_chart_renders_postgres_ssl_enabled = (
-    local.n8n_chart_is_upstream &&
-    !strcontains(var.n8n_chart_version, "-") &&
-    (
-      tonumber(local.n8n_chart_version_core[0]) > 1 ||
-      (
-        tonumber(local.n8n_chart_version_core[0]) == 1 &&
-        tonumber(local.n8n_chart_version_core[1]) >= 15
-      )
-    )
-  )
 
   # True when the chart's own image default is a concrete n8n version at or
   # above every floor this module checks (2.19, 2.29, 2.30, 2.39): an upstream,
@@ -578,12 +611,23 @@ locals {
   # local of the same name.
   image_repository_regex = "^(?:(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|\\[[0-9A-Fa-f:]+\\])(?::[0-9]+)?/)?[a-z0-9]+(?:(?:__|[._]|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:__|[._]|-+)[a-z0-9]+)*)*$"
 
-  # The chart appends config.extraEnv after its own environment variables, and
-  # Kubernetes resolves duplicates last-wins. Reserve every current module and
-  # chart-owned connection, identity, storage, license, runner, and topology
-  # name so the arbitrary environment escape hatch cannot replace them.
+  # Chart 2.0 renders the escape-hatch inputs below into env.shared/env.worker
+  # maps (n8n.tf, decision 0012) and fails the render itself if a key there
+  # collides with one the chart, or this module through a dedicated values
+  # key, already sets. This plan-time guard catches the same collisions
+  # earlier, with a clearer Terraform-native error before any Helm template
+  # render. Reserve every current module- and chart-owned connection,
+  # identity, storage, license, runner, and topology name so the arbitrary
+  # environment escape hatch cannot replace them. N8N_HOST and N8N_PROTOCOL
+  # are deliberately absent: chart 2.0 never sets either (editor.url and
+  # webhook.url cover URL building, and N8N_PORT covers the port), so a
+  # caller may set them in n8n_extra_env if some other integration still
+  # needs them (see UPGRADING.md's guidance on the chart's own repository).
   n8n_managed_env_names = [
     "EXECUTIONS_MODE",
+    # Chart 2.0 computes this from its own chart metadata (n8n-hosting#250);
+    # ported from terraform-aws-n8n #206's reserved-names review follow-up.
+    "N8N_DEPLOYMENT_ARTIFACT",
     "N8N_COMMUNITY_PACKAGES_PREVENT_LOADING",
     "N8N_COMMUNITY_PACKAGES_REGISTRY",
     "N8N_CONCURRENCY_PRODUCTION_LIMIT",
@@ -595,7 +639,6 @@ locals {
     "N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS",
     "N8N_EXECUTION_DATA_STORAGE_MODE",
     "N8N_GRACEFUL_SHUTDOWN_TIMEOUT",
-    "N8N_HOST",
     "N8N_LICENSE_ACTIVATION_KEY",
     "N8N_LICENSE_DETACH_FLOATING_ON_SHUTDOWN",
     "N8N_LOG_LEVEL",
@@ -604,7 +647,6 @@ locals {
     "N8N_NATIVE_PYTHON_RUNNER",
     "N8N_PERSONALIZATION_ENABLED",
     "N8N_PORT",
-    "N8N_PROTOCOL",
     "N8N_PROXY_HOPS",
     "N8N_REINSTALL_MISSING_PACKAGES",
     "N8N_TEMPLATES_ENABLED",
@@ -614,7 +656,7 @@ locals {
     "TZ",
     # Owned by var.n8n_worker_pools. N8N_WORKER_POOLS_ENABLED is emitted only
     # when pools are declared, and N8N_WORKER_POOL_NAME is set per worker group
-    # by the chart. Reached through config.extraEnv (all pods), an override here
+    # by the chart. Reached through env.shared (all pods), an override here
     # would either turn the feature on with no pool to route to, or put every
     # worker, main and webhook pod into one pool at once, which is not a
     # topology the feature has.
@@ -803,23 +845,21 @@ locals {
   n8n_license_secret_key  = local.n8n_license_key_uses_secret_ref ? var.n8n_license_key_secret_ref.key : "license-key"
 
   # Offline license activation (N8N_LICENSE_CERT, issue #24): rendered through
-  # the shared config.extraEnv list (n8n.tf) rather than the chart's
-  # license.existingSecret block. The pinned chart's license helper
-  # (n8n.licenseEnv) only ever maps license.existingSecret to
-  # N8N_LICENSE_ACTIVATION_KEY — it has no cert equivalent — so the
-  # certificate Secret is wired in as an ordinary config.extraEnv entry with
-  # a secretKeyRef, the same mechanism the chart itself uses for that env var.
-  n8n_license_cert_env = local.n8n_license_uses_cert ? [
-    {
-      name = "N8N_LICENSE_CERT"
-      valueFrom = {
-        secretKeyRef = {
-          name = var.n8n_license_cert_secret_ref.name
-          key  = var.n8n_license_cert_secret_ref.key
-        }
+  # env.shared (n8n.tf) rather than the chart's license.existingSecret block.
+  # The chart's license helper only ever maps license.existingSecret to
+  # N8N_LICENSE_ACTIVATION_KEY — it has no cert equivalent — but chart 2.0
+  # accepts a {secretKeyRef} reference as an env.shared value and renders it
+  # into each container's explicit env list (the same mechanism it uses for
+  # N8N_LICENSE_ACTIVATION_KEY), never the ConfigMap. Ported from
+  # terraform-aws-n8n #206 (merged from its main during that chart-2.0 PR).
+  n8n_license_cert_env = local.n8n_license_uses_cert ? {
+    N8N_LICENSE_CERT = {
+      secretKeyRef = {
+        name = var.n8n_license_cert_secret_ref.name
+        key  = var.n8n_license_cert_secret_ref.key
       }
-    },
-  ] : []
+    }
+  } : {}
 
   n8n_encryption_secret_name = local.n8n_encryption_key_uses_secret_ref ? var.n8n_encryption_key_secret_ref.name : try(kubernetes_secret.n8n_encryption_key[0].metadata[0].name, null)
 

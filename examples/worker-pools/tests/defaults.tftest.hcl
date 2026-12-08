@@ -29,7 +29,7 @@ variables {
   # preview build of n8n-io/n8n-hosting#189, and the module's precondition on
   # helm_release.n8n takes a prerelease at the caller's word rather than
   # comparing it against a release that does not exist yet.
-  n8n_chart_version = "1.11.0-preview.workerpools.1"
+  n8n_chart_version = "2.0.0-preview.workerpools.1"
 }
 
 # Every run below overrides the self-signed certificate's computed secret_id
@@ -237,7 +237,7 @@ run "chart_version_accepts_a_prerelease_build" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.3"
+    n8n_chart_version = "2.0.0-preview.workerpools.3"
   }
 
   override_resource {

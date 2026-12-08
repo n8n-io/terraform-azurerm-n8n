@@ -208,7 +208,7 @@ variable "n8n_chart_repository" {
 }
 
 variable "n8n_chart_version" {
-  description = "n8n Helm chart version to deploy, passed to the module's n8n_chart_version. Required by this example because the module default predates queueMode.workerGroups and would render no pools once local.worker_pools is wired in. Pin the first release that carries the feature once it exists, or a prerelease build (e.g. 1.11.0-preview.workerpools.1, published via n8n-io/n8n-hosting's Preview chart GitHub Action) in the meantime."
+  description = "n8n Helm chart version to deploy, passed to the module's n8n_chart_version. Required by this example because the module default predates queueMode.workerGroups and would render no pools once local.worker_pools is wired in. No chart carries the feature on chart major 2 or higher today; see examples/worker-pools/README.md. Pin the first release that does, or a prerelease build tagged preview.* (e.g. 2.0.0-preview.workerpools.1, published via n8n-io/n8n-hosting's Preview chart GitHub Action) once one exists. An existing n8n_worker_pools deployment cannot upgrade its module pin past 0.2.0 until then -- n8n_chart_version's chart-major-2 requirement is unconditional, so the 0.2.0-era 1.11.0-based preview chart now fails plan outright on this module version."
   type        = string
   nullable    = false
 
@@ -222,21 +222,21 @@ variable "n8n_chart_version" {
     # precondition. A looser regex here would let a value pass this example's
     # validation and still fail one level up.
     condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(-.+)?$", var.n8n_chart_version))
-    error_message = "n8n_chart_version must be an exact SemVer version such as \"1.11.0\" or \"1.11.0-preview.workerpools.1\". Helm resolves chart versions literally here, so a range (\">= 1.10\", \"~1.10.0\"), a leading \"v\", or a bare \"+buildmetadata\" suffix with no hyphen is not accepted."
+    error_message = "n8n_chart_version must be an exact SemVer version such as \"2.0.0\" or \"2.0.0-preview.workerpools.1\". Helm resolves chart versions literally here, so a range (\">= 2.0\", \"~2.0.0\"), a leading \"v\", or a bare \"+buildmetadata\" suffix with no hyphen is not accepted."
   }
 }
 
 variable "n8n_worker_pools_chart_verified" {
-  description = "Passed to the module's n8n_worker_pools_chart_verified. Leave false for the documented path, a prerelease build such as 1.11.0-preview.workerpools.1, which the module accepts from the version string alone. Set true only when n8n_chart_version is a numbered build of the feature branch you have confirmed renders queueMode.workerGroups; the module takes that at your word and never re-checks it."
+  description = "Passed to the module's n8n_worker_pools_chart_verified. Leave false for the documented path, a prerelease build tagged preview.* such as 2.0.0-preview.workerpools.1, which the module accepts from the version string alone. Set true only when n8n_chart_version is a numbered build of the feature branch you have confirmed renders queueMode.workerGroups; the module takes that at your word and never re-checks it."
   type        = bool
   default     = false
   nullable    = false
 }
 
 variable "n8n_image_tag" {
-  description = "Pinned n8n application version, passed to the module's n8n_image_tag. Defaults to 2.39.0, the first n8n release that reads N8N_WORKER_POOLS_ENABLED and N8N_WORKER_POOL_NAME; an older image accepts both and silently ignores them once local.worker_pools is wired in, so the pods come up healthy with the feature doing nothing. The root module's default (null) resolves to the floating stable tag on the preview chart, which the plan cannot verify against that floor, which is why this example pins its own default rather than leaving the module default in place."
+  description = "Pinned n8n application version, passed to the module's n8n_image_tag. The floor for N8N_WORKER_POOLS_ENABLED and N8N_WORKER_POOL_NAME is 2.39.0 (an older image accepts both and silently ignores them once local.worker_pools is wired in, so the pods come up healthy with the feature doing nothing), but the default below, 3.4.1, is chosen above that floor to also satisfy chart 2.0's own n8n-3.x requirement (helm_release.n8n's precondition in the root module). The root module's own default (null) resolves to the floating stable tag on the preview chart, which the plan cannot verify against either floor, which is why this example pins its own default rather than leaving the module default in place."
   type        = string
-  default     = "2.39.0"
+  default     = "3.4.1"
   nullable    = false
 
   validation {

@@ -77,7 +77,7 @@ run "multi_main" {
   command = plan
 
   assert {
-    condition = { for env in yamldecode(helm_release.n8n.values[0]).webhookProcessor.extraEnv : env.name => env.value } == {
+    condition = yamldecode(helm_release.n8n.values[0]).env.webhookProcessor == {
       EXECUTIONS_DATA_SAVE_ON_SUCCESS        = "all"
       EXECUTIONS_DATA_SAVE_ON_ERROR          = "all"
       EXECUTIONS_DATA_SAVE_ON_PROGRESS       = "false"
@@ -138,7 +138,7 @@ run "save_policy" {
   }
 
   assert {
-    condition = { for env in yamldecode(helm_release.n8n.values[0]).webhookProcessor.extraEnv : env.name => env.value } == {
+    condition = yamldecode(helm_release.n8n.values[0]).env.webhookProcessor == {
       EXECUTIONS_DATA_SAVE_ON_SUCCESS        = "none"
       EXECUTIONS_DATA_SAVE_ON_ERROR          = "all"
       EXECUTIONS_DATA_SAVE_ON_PROGRESS       = "true"
@@ -159,7 +159,7 @@ run "save_policy_inverse" {
   }
 
   assert {
-    condition = { for env in yamldecode(helm_release.n8n.values[0]).webhookProcessor.extraEnv : env.name => env.value } == {
+    condition = yamldecode(helm_release.n8n.values[0]).env.webhookProcessor == {
       EXECUTIONS_DATA_SAVE_ON_SUCCESS        = "all"
       EXECUTIONS_DATA_SAVE_ON_ERROR          = "none"
       EXECUTIONS_DATA_SAVE_ON_PROGRESS       = "false"
@@ -225,9 +225,9 @@ run "split_url" {
 }
 
 # Worker-only environment (port-aws-050-enhancements section 2). The chart
-# renders queueMode.workerExtraEnv on the worker container only, so
-# check-n8n-chart.sh asserts both presence on deployment-worker and absence on
-# deployment-main and deployment-webhook-processor.
+# renders env.worker on the worker container only, so check-n8n-chart.sh
+# asserts both presence on deployment-worker and absence on deployment-main
+# and deployment-webhook-processor.
 run "worker_extra_env" {
   command = plan
 
@@ -250,8 +250,8 @@ run "worker_pools" {
   command = plan
 
   variables {
-    n8n_chart_version = "1.11.0-preview.workerpools.1"
-    n8n_image_tag     = "2.39.0"
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
+    n8n_image_tag     = "3.4.1"
     n8n_worker_pools = [
       { name = "gpu", min_replicas = 0, max_replicas = 3, concurrency = 2 },
     ]
@@ -264,8 +264,8 @@ run "worker_pools_authenticated" {
   command = plan
 
   variables {
-    n8n_chart_version       = "1.11.0-preview.workerpools.1"
-    n8n_image_tag           = "2.39.0"
+    n8n_chart_version       = "2.0.0-preview.workerpools.1"
+    n8n_image_tag           = "3.4.1"
     redis_external_username = "n8n-queue"
     redis_external_password = "not-a-real-password"
     n8n_worker_pools = [
@@ -285,5 +285,105 @@ run "license_cert" {
   variables {
     n8n_license_key_secret_ref  = null
     n8n_license_cert_secret_ref = { name = "test-license-cert", key = "cert" }
+  }
+}
+
+# Helm atomic rollback, task-runner timeout, and execution pruning (issue
+# #97, parity with terraform-aws-n8n #224). atomic defaults false
+# (helm_release.n8n's atomic/cleanup_on_fail are plan-known top-level
+# arguments, asserted directly rather than through the rendered values);
+# n8n_task_runner_timeout defaults null (env.shared/env.taskRunner both
+# omit N8N_RUNNERS_TASK_TIMEOUT); n8n_pruning_enabled defaults true.
+run "helm_atomic_is_off_by_default" {
+  command = plan
+
+  assert {
+    condition     = helm_release.n8n.atomic == false && helm_release.n8n.cleanup_on_fail == false
+    error_message = "helm_release.n8n must default to atomic = false and cleanup_on_fail = false."
+  }
+
+  assert {
+    condition     = helm_release.n8n.wait == true
+    error_message = "helm_release.n8n must still wait for the rollout, so a failed upgrade fails the apply instead of silently succeeding."
+  }
+
+  assert {
+    condition = (
+      !contains(keys(yamldecode(helm_release.n8n.values[0]).env.shared), "N8N_RUNNERS_TASK_TIMEOUT")
+      && yamldecode(helm_release.n8n.values[0]).env.taskRunner == {}
+    )
+    error_message = "With n8n_task_runner_timeout unset, N8N_RUNNERS_TASK_TIMEOUT must be in neither env.shared nor env.taskRunner, so n8n's own default applies."
+  }
+
+  assert {
+    condition = (
+      yamldecode(helm_release.n8n.values[0]).executions.pruning.enabled == true
+      && yamldecode(helm_release.n8n.values[0]).executions.pruning.maxAge == 336
+      && yamldecode(helm_release.n8n.values[0]).executions.pruning.maxCount == 10000
+    )
+    error_message = "Pruning must default to on, with n8n_pruning_max_age = 336 and n8n_pruning_max_count = 10000."
+  }
+}
+
+run "helm_atomic_true_turns_on_atomic_only" {
+  command = plan
+
+  variables {
+    n8n_helm_atomic = true
+  }
+
+  assert {
+    condition     = helm_release.n8n.atomic == true && helm_release.n8n.cleanup_on_fail == false
+    error_message = "n8n_helm_atomic = true must set atomic on helm_release.n8n and leave cleanup_on_fail off."
+  }
+}
+
+run "runner_timeout_and_pruning" {
+  command = plan
+
+  variables {
+    n8n_task_runner_timeout = 900
+    n8n_pruning_enabled     = false
+  }
+
+  assert {
+    condition = (
+      yamldecode(helm_release.n8n.values[0]).env.shared["N8N_RUNNERS_TASK_TIMEOUT"] == "900"
+      && yamldecode(helm_release.n8n.values[0]).env.taskRunner["N8N_RUNNERS_TASK_TIMEOUT"] == "900"
+    )
+    error_message = "n8n_task_runner_timeout must reach both env.shared (every n8n container) and env.taskRunner (the runner sidecar)."
+  }
+
+  assert {
+    condition     = yamldecode(helm_release.n8n.values[0]).executions.pruning.enabled == false
+    error_message = "n8n_pruning_enabled = false must reach executions.pruning.enabled."
+  }
+}
+
+# Credential-bearing environment (kubernetes_secret_v1.n8n_env). Chart 2.0
+# writes every literal env map value into a ConfigMap, so the account key,
+# OTLP headers and log-streaming destinations reach env.shared only as
+# secretKeyRef references. Each input carries a distinct marker string that
+# check-n8n-chart.sh asserts appears nowhere in the rendered chart, while the
+# three Deployments carry a secretKeyRef entry for each name.
+run "secret_env" {
+  command = plan
+
+  variables {
+    azure_blob_account_key           = "chart-check-marker-account-key"
+    n8n_otel_enabled                 = true
+    n8n_otel_exporter_otlp_headers   = "authorization=Bearer chart-check-marker-otlp"
+    n8n_log_streaming_managed_by_env = true
+    n8n_log_streaming_destinations = [
+      { type = "sentry", dsn = "https://chart-check-marker-dsn@sentry.example.invalid/1" },
+    ]
+  }
+
+  assert {
+    condition = (
+      toset(local.n8n_secret_env_names) == toset(["N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY", "N8N_OTEL_EXPORTER_OTLP_HEADERS", "N8N_LOG_STREAMING_DESTINATIONS"]) &&
+      !strcontains(nonsensitive(helm_release.n8n.values[0]), "chart-check-marker")
+    )
+    error_message = "The account key, OTLP headers and log-streaming destinations must reach the Helm values only as secretKeyRef references, never as literals."
   }
 }

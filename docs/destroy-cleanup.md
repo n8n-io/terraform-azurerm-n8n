@@ -45,7 +45,7 @@ terraform destroy
 The full module dependency graph drives the teardown order:
 
 1. `kubernetes_ingress_v1.n8n` is deleted; AGIC reconciles the Application Gateway to remove the listener / backend pool.
-2. `helm_release.n8n` uninstalls. The chart's `wait = true, atomic = true, cleanup_on_fail = true` settings drive an orderly pod scale-down inside the release.
+2. `helm_release.n8n` uninstalls. The chart's `wait = true` setting drives an orderly pod scale-down inside the release (`atomic`/`cleanup_on_fail` only affect an install or upgrade, not an uninstall).
 3. The `kubernetes_secret.n8n_*` Secrets, the AKS workload-identity federated credential, and KEDA's `TriggerAuthentication` are removed.
 4. `kubernetes_namespace.n8n` is removed (its `delete` timeout is 5 minutes — see [`n8n.tf`](../n8n.tf) — to absorb any namespace-finalizer cleanup that lingers).
 5. `module.controllers`' Helm release, then its Kubernetes namespace (skipped entirely when `install_keda = false` selected an externally managed KEDA installation).

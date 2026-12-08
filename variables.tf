@@ -881,7 +881,7 @@ variable "azure_blob_container_name" {
 }
 
 variable "azure_blob_connection_string" {
-  description = "Optional Azure Blob connection string compatibility credential. Leave null (the default) to use AKS workload identity and DefaultAzureCredential. Mutually exclusive with azure_blob_account_key. Marked sensitive, but it still resides in Terraform state and is rendered into every n8n pod environment while an Azure storage mode is active or retained."
+  description = "Optional Azure Blob connection string compatibility credential. Leave null (the default) to use AKS workload identity and DefaultAzureCredential. Mutually exclusive with azure_blob_account_key. Marked sensitive, but it still resides in Terraform state. While an Azure storage mode is active or retained, the module stores it in the module-owned Kubernetes Secret n8n-env-secret and every n8n pod reads it from there through a secretKeyRef, so it never lands in the chart's env ConfigMaps."
   type        = string
   default     = null
   sensitive   = true
@@ -893,7 +893,7 @@ variable "azure_blob_connection_string" {
 }
 
 variable "azure_blob_account_key" {
-  description = "Optional Azure Storage account key compatibility credential. Leave null (the default) to use AKS workload identity and DefaultAzureCredential. Mutually exclusive with azure_blob_connection_string. Marked sensitive, but it still resides in Terraform state and is rendered into every n8n pod environment while an Azure storage mode is active or retained."
+  description = "Optional Azure Storage account key compatibility credential. Leave null (the default) to use AKS workload identity and DefaultAzureCredential. Mutually exclusive with azure_blob_connection_string. Marked sensitive, but it still resides in Terraform state. While an Azure storage mode is active or retained, the module stores it in the module-owned Kubernetes Secret n8n-env-secret and every n8n pod reads it from there through a secretKeyRef, so it never lands in the chart's env ConfigMaps."
   type        = string
   default     = null
   sensitive   = true
@@ -1156,7 +1156,7 @@ variable "ingress_annotations" {
 }
 
 variable "n8n_proxy_hops" {
-  description = "Number of trusted reverse-proxy hops in front of n8n, rendered as N8N_PROXY_HOPS on every n8n pod (main, worker, webhook processor) via config.extraEnv. n8n passes it to Express's trust proxy setting, which uses it to pick the client IP out of X-Forwarded-For; any value of 1 or more also makes n8n honor X-Forwarded-Proto. Count every proxy on the client's path that adds an X-Forwarded-For entry (HTTP proxies such as Application Gateway, Application Gateway for Containers, Azure Front Door, or an in-cluster ingress controller do; a layer 4 Azure Load Balancer does not), whatever create_ingress is set to: an Application Gateway alone (the module's own, or a caller-owned one) is 1, so the default fits it; Azure Front Door in front of the Application Gateway is 2. Too low a value attributes every request to the nearest extra proxy's IP. A value above 1 is only safe when the inner proxy accepts traffic from the outer one alone (e.g. an Application Gateway restricted to Front Door): otherwise a client that reaches the inner proxy directly can forge its IP through X-Forwarded-For. At any value of 1 or more, the same holds for anything that bypasses the declared proxy chain, such as an in-cluster caller reaching the n8n Services directly. Set 0 only when nothing proxies HTTP traffic to n8n. Reserved in n8n_managed_env_names, so n8n_extra_env, n8n_worker_extra_env and n8n_worker_pools[*].extra_env cannot set it. See docs/ingress-options.md."
+  description = "Number of trusted reverse-proxy hops in front of n8n, rendered as N8N_PROXY_HOPS on every n8n pod (main, worker, webhook processor) via env.shared. n8n passes it to Express's trust proxy setting, which uses it to pick the client IP out of X-Forwarded-For; any value of 1 or more also makes n8n honor X-Forwarded-Proto. Count every proxy on the client's path that adds an X-Forwarded-For entry (HTTP proxies such as Application Gateway, Application Gateway for Containers, Azure Front Door, or an in-cluster ingress controller do; a layer 4 Azure Load Balancer does not), whatever create_ingress is set to: an Application Gateway alone (the module's own, or a caller-owned one) is 1, so the default fits it; Azure Front Door in front of the Application Gateway is 2. Too low a value attributes every request to the nearest extra proxy's IP. A value above 1 is only safe when the inner proxy accepts traffic from the outer one alone (e.g. an Application Gateway restricted to Front Door): otherwise a client that reaches the inner proxy directly can forge its IP through X-Forwarded-For. At any value of 1 or more, the same holds for anything that bypasses the declared proxy chain, such as an in-cluster caller reaching the n8n Services directly. Set 0 only when nothing proxies HTTP traffic to n8n. Reserved in n8n_managed_env_names, so n8n_extra_env, n8n_worker_extra_env and n8n_worker_pools[*].extra_env cannot set it. See docs/ingress-options.md."
   type        = number
   default     = 1
   nullable    = false
@@ -1331,18 +1331,49 @@ variable "keda_chart_version" {
 }
 
 variable "n8n_chart_version" {
-  description = "n8n Helm chart version, fetched from n8n_chart_repository (default oci://ghcr.io/n8n-io/n8n-helm-chart). The version-dependent behavior below describes the upstream charts; a mirror must serve this exact version. The default 1.16.0 matches the pin of terraform-aws-n8n #201. Functional changes since 1.11.0 that reach this module: the worker Deployment no longer renders spec.replicas once KEDA owns it (chart #201; this module always enables KEDA for workers, so the ScaledObject is the sole owner, and the first upgrade from an older chart resets the worker count to 1, terminating any surplus worker pods, until the HPA restores the floor), main pods lose the task-runner sidecar in queue mode because n8n offloads manual executions to workers (chart #179), and keda.worker.pause / pausedReplicaCount are usable (added in chart 1.12.0 by #177, reliable only from 1.13.0; see n8n_worker_keda_pause). With n8n_image_tag null (the default) the chart's appVersion is the running n8n version (2.43.5 for 1.16.0), so a chart bump is also an n8n upgrade across its database migrations. Inert here: the webhook-processor KEDA pause (this module scales webhook processors with its own HPA in scaling.tf, not the chart's ScaledObject), and 1.14.0's WEBHOOK_URL to N8N_WEBHOOK_URL rename (chart #184), S3-only N8N_AVAILABLE_BINARY_DATA_MODES removal (chart #185), and aggregated values-validation errors (chart #209): this module sets neither webhook.url nor ingress nor s3 and renders its own N8N_WEBHOOK_URL. 1.15.0 renders database.ssl.enabled as DB_POSTGRESDB_SSL_ENABLED, the name n8n reads, instead of DB_POSTGRESDB_SSL (chart #175); on the upstream repository at a numbered 1.15.0 or newer the module stops setting DB_POSTGRESDB_SSL_ENABLED itself so no container carries it twice, and keeps setting it for older charts, prereleases, and mirrors while PostgreSQL TLS is on (effective ssl_mode other than disable; with disable neither the chart nor the module sets it). 1.15.0's new extraObjects and database.ssl.existingSecret values (chart #219, #222) are not exposed. 1.16.0 stops rendering the main PodDisruptionBudget while main runs one replica (chart #228), so single-main (n8n_main_hpa_min_replicas = 1) loses its minAvailable 0 budget, which permitted every eviction anyway, and adds a liveness probe on the worker task-runner sidecar against the launcher's /healthz on port 5680 (chart #223). Its new render-time guards (more than one main requires multiMain.enabled and license.enabled, chart #229) always pass here, because the module derives multiMain.enabled from n8n_main_hpa_min_replicas, clamps the single-main HPA to 1, and always enables the license. 1.16.0's editor.url, hostAliases, image digests, per-role securityContext, N8N_ENCRYPTION_KEY_FILE, persistence annotations, and taskRunners.probes values (chart #243, #167, #240, #236, #183, #223) are not exposed; the module keeps rendering its own N8N_EDITOR_BASE_URL."
+  description = "n8n Helm chart version to deploy, fetched from n8n_chart_repository (default oci://ghcr.io/n8n-io/n8n-helm-chart). Must be an exact version, not a constraint: the Helm provider resolves this literally. The module requires chart 2.x: it passes n8n's environment through the chart 2.0 env.shared / env.worker / env.webhookProcessor maps, which a 1.x chart silently ignores in favor of its own pre-2.0 config.extraEnv, so every env.*-sourced setting this module sends -- log level, proxy/runtime tuning, binary-storage mode, n8n_extra_env itself -- never reaches n8n, even though database, Redis, and the encryption-key Secret (sent through separate chart keys, unaffected by this change) still would. The default, 2.0.0, is the stable chart (appVersion 3.4.1, n8n 3.x) verified by this module; a mirror must serve this exact version. See docs/upgrading-n8n.md for the chart 1.16.0 to 2.0.0 migration."
   type        = string
-  default     = "1.16.0"
+  default     = "2.0.0"
 
   validation {
-    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(-.+)?$", var.n8n_chart_version))
-    error_message = "n8n_chart_version must be a semantic version such as 1.10.0 or 1.10.0-rc1."
+    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$", var.n8n_chart_version))
+    error_message = "n8n_chart_version must be an exact SemVer 2 version such as \"2.0.0\" or \"2.1.0-rc.1\". Helm resolves chart versions literally here, so a range (\">= 2.0\", \"~2.0.0\"), a leading \"v\", or a floating tag is not accepted."
+  }
+
+  validation {
+    # Guarded by the SemVer-format validation above: an unparsable version
+    # already failed that one, so this one stays silent on it rather than
+    # crashing on tonumber() below. The major component sits before the
+    # first dot regardless of any "-prerelease" or "+build" suffix, so no
+    # stripping is needed to read it. No prerelease is exempt from this
+    # check (ported from terraform-aws-n8n #206's identical fix):
+    # worker-pools.tf's own chart-support check
+    # (local.n8n_chart_renders_worker_pools) separately trusts a prerelease
+    # tag at the caller's word for queueMode.workerGroups support, but that
+    # chart must also satisfy this major check. The chart 1.x-based
+    # worker-pools preview this used to exempt automatically,
+    # 1.11.0-preview.workerpools.1, predates decision 0012's env maps
+    # entirely, so a caller who combined it with n8n_worker_pools got a
+    # release that applied clean and rendered n8n with no database, Redis,
+    # encryption key, or any other configuration at all.
+    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$", var.n8n_chart_version)) ? tonumber(split(".", var.n8n_chart_version)[0]) >= 2 : true
+    error_message = "n8n_chart_version must be chart major 2 or higher. The module passes n8n's environment through chart 2.0's env.shared / env.worker / env.webhookProcessor maps (see helm_release.n8n), which a chart 1.x silently ignores in favor of its own pre-2.0 config.extraEnv list, so every env.*-sourced setting this module sends never reaches n8n, even though database, Redis, and the encryption-key Secret (sent through separate chart keys, unaffected by this change) still would."
+  }
+
+  validation {
+    # Ported from terraform-aws-n8n #206: the chart 2.0.0 release candidates
+    # do not take the values this module sends for 2.0.0 (serviceAccount/S3
+    # and runner-settings differences specific to AWS do not apply here, but
+    # both candidates also ship an n8n 2.x appVersion whose main process
+    # cannot start under 2.0.0's runner settings). Later release candidates
+    # are not covered by this rule.
+    condition     = !can(regex("^2\\.0\\.0-rc\\.", var.n8n_chart_version))
+    error_message = "n8n_chart_version 2.0.0-rc.N is a release candidate this module no longer supports: the module's values target the stable 2.0.0, which the candidates do not render correctly. Use \"2.0.0\" or later."
   }
 }
 
 variable "n8n_chart_repository" {
-  description = "Helm chart repository for the n8n chart. Defaults to the public upstream (oci://ghcr.io/n8n-io/n8n-helm-chart). Terraform's Helm provider fetches the chart from wherever `terraform apply` runs, not from inside the AKS cluster, so point this at a private mirror, e.g. an ACR OCI repository, when the machine running Terraform (not the cluster) has no egress to ghcr.io. This does not affect runtime container images pulled by the cluster's nodes; use n8n_image_repository (and n8n_task_runner_image_repository) to mirror those separately. The mirror must serve the exact chart version named by n8n_chart_version; this module does not verify that a mirrored repository actually carries it. Authenticate the Terraform runner to a private OCI mirror outside this module, through the registries attribute of the caller's helm provider configuration; never embed credentials in this URL, which is stored in plans and state and is rejected when it carries user:password@ userinfo. Basic-auth https:// chart repositories are not supported. Any value other than the exact default counts as a mirror whose chart this module cannot verify: check.graceful_shutdown_fits_grace_period and check.worker_keda_pause_requires_a_supported_chart (n8n.tf) are skipped, the advisory capacity model keeps the task-runner sidecar allowance on main pods regardless of n8n_chart_version, and while PostgreSQL TLS is on (effective ssl_mode other than disable) the module keeps its own DB_POSTGRESDB_SSL_ENABLED entry in config.extraEnv even at 1.15.0 or newer, so a mirrored chart that also renders the name gives each n8n container two entries with the same value (see docs/upgrading-n8n.md)."
+  description = "Helm chart repository for the n8n chart. Defaults to the public upstream (oci://ghcr.io/n8n-io/n8n-helm-chart). Terraform's Helm provider fetches the chart from wherever `terraform apply` runs, not from inside the AKS cluster, so point this at a private mirror, e.g. an ACR OCI repository, when the machine running Terraform (not the cluster) has no egress to ghcr.io. This does not affect runtime container images pulled by the cluster's nodes; use n8n_image_repository (and n8n_task_runner_image_repository) to mirror those separately. The mirror must serve the exact chart version named by n8n_chart_version; this module does not verify that a mirrored repository actually carries it. Authenticate the Terraform runner to a private OCI mirror outside this module, through the registries attribute of the caller's helm provider configuration; never embed credentials in this URL, which is stored in plans and state and is rejected when it carries user:password@ userinfo. Basic-auth https:// chart repositories are not supported. Any value other than the exact default counts as a mirror whose chart this module cannot verify: check.graceful_shutdown_fits_grace_period and check.worker_keda_pause_requires_a_supported_chart (n8n.tf) are skipped, and the advisory capacity model keeps the task-runner sidecar allowance on main pods regardless of n8n_chart_version."
   type        = string
   default     = "oci://ghcr.io/n8n-io/n8n-helm-chart"
   nullable    = false
@@ -1370,8 +1401,17 @@ variable "n8n_helm_timeout" {
   }
 }
 
+variable "n8n_helm_atomic" {
+  description = "Whether a failed n8n Helm install or upgrade rolls itself back. Sets atomic on helm_release.n8n; cleanup_on_fail is always false, because it runs before any rollback and deletes objects the updated Deployments already reference, which the rollback removes anyway. Defaults to false, consistent with the n8n chart's own upgrade guide, which rolls back by hand after a database restore: a failed install or upgrade then fails the apply and leaves the release as it is, for you to inspect and then fix forward or roll back by hand (see docs/upgrading-n8n.md#rolling-back). An automatic rollback restores the previous Kubernetes objects but never the database, so once a migration such as n8n 3.0's has run, rolling back can start an older n8n against a schema it cannot run on. On hashicorp/helm 3.3.0 (this module's pin), a failed first install with this false is not saved to Terraform state (hashicorp/terraform-provider-helm#1886); see docs/troubleshooting.md for the recovery, or set this true for a first install onto a new database to avoid it. Controller releases (modules/controllers' keda_helm_atomic) are unaffected and stay atomic."
+  type        = bool
+  default     = false
+  nullable    = false
+
+  # no validation: a plain bool needs no additional constraint.
+}
+
 variable "n8n_image_tag" {
-  description = "n8n application image tag for the main, worker, and webhook-processor pods and, unless n8n_task_runner_image_tag is set, the task-runner sidecar, such as 2.43.5 or 2.43.5-custom. Null (the default) sends no image.tag, so the chart's own default applies. Upstream charts from 1.12.0 use their appVersion (2.43.5 for chart 1.16.0), a fixed version that moves only when n8n_chart_version moves. Charts before 1.12.0 and the 1.11.0-based worker-pools preview use the floating stable tag. Bumping n8n_chart_version therefore upgrades an unpinned application across n8n's database migrations. Pin this in production to upgrade n8n deliberately (docs/upgrading-n8n.md). Floors: Azure Blob modes need 2.29.0, n8n_log_streaming_managed_by_env needs 2.19.0, and n8n_worker_pools (early alpha) needs 2.39.0. They are validated against an explicit tag, and every upstream numbered chart from 1.12.0 meets them. With a null tag on any other chart, check.n8n_image_version_is_known warns instead, and n8n_worker_pools fails the plan until the tag is pinned."
+  description = "n8n application image tag for the main, worker, and webhook-processor pods and, unless n8n_task_runner_image_tag is set, the task-runner sidecar, such as 3.4.1 or 3.4.1-custom. Null (the default) sends no image.tag, so the chart's own default applies. Upstream charts use their appVersion (3.4.1 for chart 2.0.0), a fixed version that moves only when n8n_chart_version moves. Chart 2.x needs n8n 3.x: a readable tag below 3.0 fails the plan (precondition on helm_release.n8n). Bumping n8n_chart_version therefore upgrades an unpinned application across n8n's database migrations. Pin this in production to upgrade n8n deliberately (docs/upgrading-n8n.md). Feature floors below that (Azure Blob modes 2.29.0, n8n_log_streaming_managed_by_env 2.19.0, n8n_worker_pools 2.39.0) are still validated against an explicit tag, and every n8n 3.x release meets them. With a null tag on any other chart, check.n8n_image_version_is_known warns instead, and n8n_worker_pools fails the plan until the tag is pinned."
   type        = string
   default     = null
 
@@ -1575,7 +1615,7 @@ variable "n8n_otel_exporter_otlp_endpoint" {
 }
 
 variable "n8n_otel_exporter_otlp_headers" {
-  description = "Optional comma-separated key=value headers sent to the OTLP collector. Marked sensitive, but the literal remains in Terraform state and the pod environment because the chart's shared config.extraEnv contract does not support secretKeyRef. Ignored when n8n_otel_enabled is false."
+  description = "Optional comma-separated key=value headers sent to the OTLP collector. Marked sensitive, but the value still resides in Terraform state. The module stores it in the module-owned Kubernetes Secret n8n-env-secret and every n8n pod reads it from there through a secretKeyRef, so it never lands in the chart's env ConfigMaps. Ignored when n8n_otel_enabled is false."
   type        = string
   default     = null
   sensitive   = true
@@ -1637,7 +1677,7 @@ variable "n8n_log_streaming_managed_by_env" {
 }
 
 variable "n8n_log_streaming_destinations" {
-  description = "Typed webhook, syslog, or Sentry log-streaming destinations JSON-encoded into N8N_LOG_STREAMING_DESTINATIONS. Field names match n8n's environment-managed destination schema. Marked sensitive because headers, TLS material, and DSNs can carry credentials, but the rendered JSON remains in Terraform state and pod environments. Ignored when n8n_log_streaming_managed_by_env is false."
+  description = "Typed webhook, syslog, or Sentry log-streaming destinations JSON-encoded into N8N_LOG_STREAMING_DESTINATIONS. Field names match n8n's environment-managed destination schema. Marked sensitive because headers, TLS material, and DSNs can carry credentials, but the rendered JSON remains in Terraform state. The module stores it in the module-owned Kubernetes Secret n8n-env-secret and every n8n pod reads it from there through a secretKeyRef, so it never lands in the chart's env ConfigMaps. Ignored when n8n_log_streaming_managed_by_env is false."
   type = list(object({
     type                   = string
     label                  = optional(string)
@@ -2072,14 +2112,17 @@ variable "n8n_worker_keda_jobs_per_replica" {
   }
 }
 
+# Tombstone: read only by its own validation, which is the point. Delete this
+# variable, the ignore, and its test in the release after next.
+# tflint-ignore: terraform_unused_declarations
 variable "n8n_worker_concurrency" {
-  description = "Number of jobs each worker pod can process simultaneously."
+  description = "Removed after 0.1.0. Must stay null; kept for one release only so a configuration that still sets it fails with migration guidance instead of a bare \"Unsupported argument\" error. This module never sets queueMode.workerConcurrency; n8n takes each worker's concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT (env.worker) when it is set and ignores the --concurrency flag. Delete n8n_worker_concurrency. If it held a value you need workers to keep running at, set n8n_execution_concurrency_limit to that value instead (its default is 100, not -1/disabled, so every worker already receives a production limit unless you changed it)."
   type        = number
-  default     = 10
+  default     = null
 
   validation {
-    condition     = var.n8n_worker_concurrency >= 1 && var.n8n_worker_concurrency == floor(var.n8n_worker_concurrency)
-    error_message = "n8n_worker_concurrency must be a whole number of at least 1."
+    condition     = var.n8n_worker_concurrency == null
+    error_message = "n8n_worker_concurrency was removed after 0.1.0: this module never sets queueMode.workerConcurrency. Delete the argument. n8n takes each worker's concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT (n8n_execution_concurrency_limit) instead; set that input to the value you need if it differs from its current default (100)."
   }
 }
 
@@ -2177,7 +2220,7 @@ variable "n8n_execution_timeout_max" {
 }
 
 variable "n8n_execution_concurrency_limit" {
-  description = "Maximum concurrent production executions. Set to -1 to disable the limit."
+  description = "Maximum concurrent production executions, applied process-wide and, in queue mode, to each worker: n8n takes a worker's concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT (env.worker) when this is set, rather than a per-worker --concurrency flag (chart decision 0012; n8n_worker_concurrency, the former way to set that flag, is a removed tombstone). Chart 2.0.0 removed executions.concurrency.productionLimit, so this reaches workers only through env.worker, emitted whenever this is not -1. Set to -1 to disable the limit."
   type        = number
   default     = 100
 
@@ -2231,6 +2274,15 @@ variable "n8n_executions_data_save_manual_executions" {
   type        = bool
   default     = true
   nullable    = false
+}
+
+variable "n8n_pruning_enabled" {
+  description = "Whether n8n prunes old execution records. Maps to the chart's executions.pruning.enabled (EXECUTIONS_DATA_PRUNE). When true (the default), n8n deletes executions older than n8n_pruning_max_age or beyond n8n_pruning_max_count. Set to false to keep every execution, for example while an audit or migration needs the full history; the database then grows without bound. EXECUTIONS_DATA_PRUNE cannot be set through n8n_extra_env or n8n_worker_extra_env: the chart computes it from this value and fails the render on a duplicate, and the existing EXECUTIONS_ reserved-prefix guard (local.n8n_managed_env_prefixes) already catches it there."
+  type        = bool
+  default     = true
+  nullable    = false
+
+  # no validation: a plain bool needs no additional constraint.
 }
 
 variable "n8n_pruning_max_age" {
@@ -2432,12 +2484,30 @@ variable "n8n_task_runner_request_timeout" {
   }
 }
 
+variable "n8n_task_runner_timeout" {
+  description = "Seconds a Code node task may run in a task runner before n8n aborts it. Maps to N8N_RUNNERS_TASK_TIMEOUT, set in both env.shared (every n8n container) and env.taskRunner (the runner sidecar) while this is set, because n8n and the runner each apply the limit and env.shared does not reach the runner sidecar. Not to be confused with n8n_task_runner_request_timeout, which is how long n8n waits for a runner to *accept* a task rather than how long the task may then run. Defaults to null, which sends neither entry, so n8n's own default applies: 60 seconds on n8n 3.x, down from 300 on n8n 2.x, so a JavaScript Code node task that runs longer than a minute fails after an upgrade that moves to n8n 3.x. Set 300 to keep the n8n 2.x limit, or raise it for genuinely long-running tasks. Reserved in n8n_extra_env and n8n_worker_extra_env by the existing N8N_RUNNERS_ reserved-prefix guard (local.n8n_managed_env_prefixes)."
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.n8n_task_runner_timeout == null ? true : (var.n8n_task_runner_timeout > 0 && var.n8n_task_runner_timeout == floor(var.n8n_task_runner_timeout))
+    error_message = "n8n_task_runner_timeout must be null or a positive whole number of seconds."
+  }
+}
+
+# Chart 2.0.0 removed the value this used to set, so it is kept only to
+# reject false at plan time until it is removed.
+# tflint-ignore: terraform_unused_declarations
 variable "n8n_task_runner_python_enabled" {
-  description = "Enable the native Python task runner."
+  description = "DEPRECATED: has no effect, and only true is accepted. Chart 2.0.0 removed taskRunners.nativePythonRunner, and n8n 3.0 no longer reads N8N_NATIVE_PYTHON_RUNNER: the task runner image decides whether Python runs, and the default n8nio/runners image runs both JavaScript and Python. Setting this to false fails the plan, because the module can no longer turn Python off. To run without Python, set n8n_task_runner_image_repository and n8n_task_runner_image_tag to a runner image that does not include it. This input will be removed in a future release. Ported from terraform-aws-n8n #206."
   type        = bool
   default     = true
+  nullable    = false
 
-  # no validation: a plain bool needs no additional constraint.
+  validation {
+    condition     = var.n8n_task_runner_python_enabled
+    error_message = "n8n_task_runner_python_enabled = false is no longer supported: chart 2.0.0 removed taskRunners.nativePythonRunner, and the task runner image now decides whether Python runs. Remove the input (it defaults to true and has no effect), and use a runner image without Python through n8n_task_runner_image_repository and n8n_task_runner_image_tag if you need Python off."
+  }
 }
 
 variable "n8n_templates_enabled" {
@@ -2801,7 +2871,7 @@ variable "n8n_extra_env" {
 }
 
 variable "n8n_worker_extra_env" {
-  description = "Additional non-secret environment variables applied only to worker containers (chart queueMode.workerExtraEnv). Use for worker-specific tuning that must not affect main or webhook-processor pods; use n8n_extra_env for values that should apply everywhere. This reaches every worker, the chart's own unlabelled deployment and each n8n_worker_pools pool alike, because they render from one shared pod template; a pool's own extra_env is applied after this and wins on a repeated name. Set it here for tuning that should apply pool-wide, and on the pool for tuning that should not. Entries render in Helm values and Terraform state. Duplicate names and module or chart-reserved connection, identity, storage, license, runner, and topology names are rejected, including N8N_WORKER_POOL_NAME: pool membership is owned by n8n_worker_pools, which also builds the queue and the KEDA scaler that go with it. The deprecated names n8n_extra_env rejects (N8N_AVAILABLE_BINARY_DATA_MODES) are rejected here too."
+  description = "Additional non-secret environment variables applied only to worker containers (chart env.worker). Use for worker-specific tuning that must not affect main or webhook-processor pods; use n8n_extra_env for values that should apply everywhere. This reaches every worker, the chart's own unlabelled deployment and each n8n_worker_pools pool alike, because they render from one shared pod template; a pool's own extra_env is applied after this and wins on a repeated name. Set it here for tuning that should apply pool-wide, and on the pool for tuning that should not. Entries render in Helm values and Terraform state. Duplicate names and module or chart-reserved connection, identity, storage, license, runner, and topology names are rejected, including N8N_WORKER_POOL_NAME: pool membership is owned by n8n_worker_pools, which also builds the queue and the KEDA scaler that go with it. The deprecated names n8n_extra_env rejects (N8N_AVAILABLE_BINARY_DATA_MODES) are rejected here too."
   type = list(object({
     name  = string
     value = string
@@ -2836,20 +2906,33 @@ variable "n8n_worker_extra_env" {
 }
 
 # The upstream Helm chart renders exactly one worker Deployment and exposes
-# worker-only env solely through queueMode.workerExtraEnv, so it can express at
-# most a single pool. Anything beyond that has to be built outside the chart,
+# worker-only env solely through env.worker, so it can express at most a
+# single pool. Anything beyond that has to be built outside the chart,
 # which is what n8n_worker_pools does: one Deployment and one KEDA ScaledObject
 # per entry, alongside the chart's own unlabelled worker deployment.
 
 variable "n8n_worker_pools" {
-  description = "EARLY ALPHA, SUBJECT TO CHANGE WITHOUT NOTICE: tracks n8n's own worker pools feature and the chart support for it, both alpha upstream. Labelled worker pools to run beside the chart's own unlabelled worker deployment. Each entry becomes one queueMode.workerGroups entry in the Helm release, which renders one Deployment (identical to the chart's worker pods but carrying N8N_WORKER_POOL_NAME) and one KEDA ScaledObject watching that pool's own `jobs-<name>` queue, so a pool autoscales on its own backlog rather than the default queue's. Requires an n8n_chart_version whose chart supports queueMode.workerGroups: that feature (n8n-io/n8n-hosting#189) is merged to the chart's preview/worker-pools branch but not released to a numbered chart version, and an older chart accepts the key and renders nothing for it, so a precondition on the Helm release fails the plan for every numbered chart version (only a prerelease, taken at the caller's word, passes). Also requires n8n_image_tag 2.39.0 or later (validated on that variable; set it explicitly unless the chart is an upstream numbered release at 1.12.0 or later). Each pool's KEDA ScaledObject authenticates to Redis through the same TriggerAuthentication the default worker's scaler uses. An official preview build can be published from that branch's Preview chart GitHub Action (n8n-io/n8n-hosting#191) to oci://ghcr.io/n8n-io/n8n-helm-chart, n8n_chart_repository's default, at a version such as 1.11.0-preview.workerpools.1, which is what to pin in n8n_chart_version; a caller who cannot dispatch that Action, or whose Terraform runner has no egress to ghcr.io, can point n8n_chart_repository at their own mirror instead (this redirects only the chart download for `terraform apply`, not the runtime images the cluster's nodes pull; see n8n_image_repository for those). See examples/worker-pools/README.md for the exact command and a private-mirror fallback. A pool's extra_env is rejected at plan time for the same module-managed and deprecated names as n8n_worker_extra_env, and for N8N_WORKER_POOL_NAME, which the pool's name owns."
+  description = "EARLY ALPHA, SUBJECT TO CHANGE WITHOUT NOTICE: tracks n8n's own worker pools feature and the chart support for it, both alpha upstream. Labelled worker pools to run beside the chart's own unlabelled worker deployment. Each entry becomes one queueMode.workerGroups entry in the Helm release, which renders one Deployment (identical to the chart's worker pods but carrying N8N_WORKER_POOL_NAME) and one KEDA ScaledObject watching that pool's own `jobs-<name>` queue, so a pool autoscales on its own backlog rather than the default queue's. Requires an n8n_chart_version whose chart supports queueMode.workerGroups: that feature (n8n-io/n8n-hosting#189) is merged to the chart's preview/worker-pools branch but not released to a numbered chart version, and an older chart accepts the key and renders nothing for it, so a precondition on the Helm release fails the plan for every numbered chart version (only a prerelease, taken at the caller's word, passes). Also requires an n8n_image_tag of 2.39.0 or later (validated on that variable), and chart 2.x needs n8n 3.x anyway; set it explicitly, because a prerelease chart's default tag cannot be verified. Each pool's KEDA ScaledObject authenticates to Redis through the same TriggerAuthentication the default worker's scaler uses. An official preview build can be published from that branch's Preview chart GitHub Action (n8n-io/n8n-hosting#191) to oci://ghcr.io/n8n-io/n8n-helm-chart, n8n_chart_repository's default, at a chart 2.x prerelease version such as 2.0.0-preview.workerpools.1, which is what to pin in n8n_chart_version. No such build is published yet: the earlier 1.11.0-preview.workerpools.1 predates chart 2.0's env maps and n8n_chart_version rejects it; a caller who cannot dispatch that Action, or whose Terraform runner has no egress to ghcr.io, can point n8n_chart_repository at their own mirror instead (this redirects only the chart download for `terraform apply`, not the runtime images the cluster's nodes pull; see n8n_image_repository for those). See examples/worker-pools/README.md for the exact command and a private-mirror fallback. A pool's extra_env is rejected at plan time for the same module-managed and deprecated names as n8n_worker_extra_env, and for N8N_WORKER_POOL_NAME, which the pool's name owns."
   type = list(object({
     name         = string
     min_replicas = optional(number, 1)
     max_replicas = optional(number, 5)
 
+    # Per-pool override of the worker's --concurrency flag. The module never
+    # sets queueMode.workerConcurrency for the default worker, and
+    # n8n_worker_concurrency (the module-wide fallback this used to inherit)
+    # is a removed tombstone; null renders
+    # no --concurrency flag for this pool's workers, and n8n takes their
+    # concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT
+    # (n8n_execution_concurrency_limit) instead, same as the default worker.
+    # Kept as its own field rather than removed outright because
+    # queueMode.workerGroups does not exist in any released chart yet (see
+    # worker-pools.tf), so this module cannot verify whether that preview
+    # feature's own concurrency key carries the same
+    # conflicts-with-productionLimit rule the default worker's flag does.
+    concurrency = optional(number, null)
+
     # Null inherits the module-wide worker setting of the same name.
-    concurrency    = optional(number, null)
     cpu_request    = optional(string, null)
     cpu_limit      = optional(string, null)
     memory_request = optional(string, null)
@@ -2900,7 +2983,7 @@ variable "n8n_worker_pools" {
 
   validation {
     condition     = alltrue([for p in var.n8n_worker_pools : p.concurrency == null ? true : (p.concurrency == floor(p.concurrency) && p.concurrency >= 1)])
-    error_message = "n8n_worker_pools concurrency must be a whole number of concurrent jobs, 1 or greater, or null to inherit n8n_worker_concurrency."
+    error_message = "n8n_worker_pools concurrency must be a whole number of concurrent jobs, 1 or greater, or null to render no --concurrency flag for this pool's workers (n8n then takes concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT, same as the default worker)."
   }
 
   validation {
@@ -3158,7 +3241,7 @@ variable "n8n_extra_ca_pem" {
 # added in section 12; n8n runtime controls are added in section 7 onward.
 
 variable "n8n_domain" {
-  description = "Fully-qualified domain name n8n is served on (e.g. n8n.example.com). Must match the CN/SAN on the TLS certificate the App Gateway terminates with. The chart's Ingress object writes the matching `host:` rule and n8n's `N8N_HOST` from this value. n8n_domain is also always the canonical editor identity: it renders as `N8N_EDITOR_BASE_URL` and, unless n8n_webhook_url overrides it, as `N8N_WEBHOOK_URL` too."
+  description = "Fully-qualified domain name n8n is served on (e.g. n8n.example.com). Must match the CN/SAN on the TLS certificate the App Gateway terminates with. The module's own Ingress (ingress.tf) writes the matching `host:` rule. n8n_domain is also always the canonical editor identity: it renders as `N8N_EDITOR_BASE_URL` (chart-set from `editor.url`) and, unless n8n_webhook_url overrides it, as `N8N_WEBHOOK_URL` (chart-set from `webhook.url`) too."
   type        = string
 
   validation {
@@ -3168,7 +3251,7 @@ variable "n8n_domain" {
 }
 
 variable "n8n_webhook_url" {
-  description = "Optional override for the base URL n8n advertises as N8N_WEBHOOK_URL (port-aws-040-enhancements section 11 / design.md decision 8). Null retains https://<n8n_domain>, the same value used for N8N_EDITOR_BASE_URL. Set this only when webhook traffic is advertised on a different host, port, or base path than the editor UI — for example examples/split-ingress, where a public gateway terminates webhook traffic on a separate hostname from the private admin gateway. Must be an absolute HTTPS base URL with a host, no embedded credentials, whitespace, query string, or fragment, and a valid optional port (1-65535); a supplied path or trailing slash is preserved as-is. For an n8n_image_tag older than 2.30.0, which does not read N8N_WEBHOOK_URL, the module also renders the same value as the legacy WEBHOOK_URL. Editor identity (N8N_EDITOR_BASE_URL), N8N_HOST, and the internal service protocol/port are independent of this value. This input only changes what n8n advertises: it does not create a DNS record, certificate, listener, or additional route by itself — the caller remains responsible for routing the advertised host."
+  description = "Optional override for the base URL n8n advertises as N8N_WEBHOOK_URL (port-aws-040-enhancements section 11 / design.md decision 8). Null retains https://<n8n_domain>, the same value used for N8N_EDITOR_BASE_URL. Set this only when webhook traffic is advertised on a different host, port, or base path than the editor UI — for example examples/split-ingress, where a public gateway terminates webhook traffic on a separate hostname from the private admin gateway. Must be an absolute HTTPS base URL with a host, no embedded credentials, whitespace, query string, or fragment, and a valid optional port (1-65535); a supplied path or trailing slash is preserved as-is. For an n8n_image_tag older than 2.30.0, which does not read N8N_WEBHOOK_URL, the module also renders the same value as the legacy WEBHOOK_URL. Editor identity (N8N_EDITOR_BASE_URL) and the internal service port are independent of this value. This input only changes what n8n advertises: it does not create a DNS record, certificate, listener, or additional route by itself — the caller remains responsible for routing the advertised host."
   type        = string
   default     = null
 
@@ -3182,7 +3265,7 @@ variable "n8n_webhook_url" {
 }
 
 variable "n8n_additional_domains" {
-  description = "Additional fully-qualified hostnames routed by the module-managed Ingress. Names are normalized to lowercase and receive the same five webhook routes plus the main catch-all as n8n_domain. n8n_domain remains canonical for N8N_HOST and the editor URL, and supplies the default N8N_WEBHOOK_URL unless n8n_webhook_url overrides it. The supplied Key Vault certificate must cover every name."
+  description = "Additional fully-qualified hostnames routed by the module-managed Ingress. Names are normalized to lowercase and receive the same five webhook routes plus the main catch-all as n8n_domain. n8n_domain remains canonical for the editor URL, and supplies the default N8N_WEBHOOK_URL unless n8n_webhook_url overrides it. The supplied Key Vault certificate must cover every name."
   type        = list(string)
   default     = []
   nullable    = false
@@ -3689,7 +3772,7 @@ variable "n8n_license_key_secret_ref" {
 }
 
 variable "n8n_license_cert_secret_ref" {
-  description = "Existing Kubernetes Secret name and key holding a base64-encoded n8n Enterprise offline license certificate (N8N_LICENSE_CERT), for air-gapped or egress-restricted clusters that cannot reach n8n's license server to activate var.n8n_license_key. Mutually exclusive with n8n_license_key and n8n_license_key_secret_ref — exactly one of the three must be set. The module does not read the Secret's value; Terraform renders only the name and key into the shared config.extraEnv list as a secretKeyRef (n8n.tf), not into the chart's license.existingSecret block, which only ever maps to N8N_LICENSE_ACTIVATION_KEY. license.enabled still renders true on this path because the chart also gates N8N_MULTI_MAIN_SETUP_ENABLED on license.enabled, independent of which credential backs it."
+  description = "Existing Kubernetes Secret name and key holding a base64-encoded n8n Enterprise offline license certificate (N8N_LICENSE_CERT), for air-gapped or egress-restricted clusters that cannot reach n8n's license server to activate var.n8n_license_key. Mutually exclusive with n8n_license_key and n8n_license_key_secret_ref — exactly one of the three must be set. The module does not read the Secret's value; Terraform renders only the name and key into the shared env.shared map as a {secretKeyRef} value (n8n.tf, local.n8n_license_cert_env), not into the chart's license.existingSecret block, which only ever maps to N8N_LICENSE_ACTIVATION_KEY. license.enabled still renders true on this path because the chart also gates N8N_MULTI_MAIN_SETUP_ENABLED on license.enabled, independent of which credential backs it."
   type = object({
     name = string
     key  = string
@@ -3718,7 +3801,7 @@ variable "n8n_license_cert_secret_ref" {
 }
 
 variable "n8n_encryption_key_secret_ref" {
-  description = "Existing Kubernetes Secret carrying the n8n encryption key, for callers who manage this credential outside Terraform — for example a key backed up from another n8n installation. Mutually exclusive with n8n_encryption_key. Different in shape from n8n_license_key_secret_ref: the chart's secretRefs.existingSecret (n8n.tf) names one Secret that n8n reads FOUR keys from — N8N_ENCRYPTION_KEY, N8N_HOST, N8N_PORT, and N8N_PROTOCOL — so this replaces kubernetes_secret.n8n_encryption_key entirely, and your Secret must carry every one of them: N8N_HOST is var.n8n_domain, N8N_PORT is \"5678\", N8N_PROTOCOL is \"http\". key must be exactly \"N8N_ENCRYPTION_KEY\" — the chart hardcodes this key name and honors no override, unlike n8n_license_key_secret_ref's key. When set, the n8n_encryption_key output is null because Terraform does not know the value. The module does not read the Secret's value."
+  description = "Existing Kubernetes Secret carrying the n8n encryption key, for callers who manage this credential outside Terraform — for example a key backed up from another n8n installation. Mutually exclusive with n8n_encryption_key. The chart's secretRefs.existingSecret (n8n.tf) reads only N8N_ENCRYPTION_KEY from the named Secret (or N8N_ENCRYPTION_KEY_FILE, which this module does not use); N8N_HOST, N8N_PORT and N8N_PROTOCOL are no longer read from it as of chart 2.0, so this replaces kubernetes_secret.n8n_encryption_key with a Secret that needs only the one key — any other keys in it are ignored. When upgrading from chart 1.x, keep N8N_HOST, N8N_PORT and N8N_PROTOCOL in it until the upgrade is complete and rolling back to chart 1.x is no longer an option: chart 1.x pods that start during the rollout or after a rollback still read them (docs/upgrading-n8n.md). key must be exactly \"N8N_ENCRYPTION_KEY\" — the chart hardcodes this key name and honors no override, unlike n8n_license_key_secret_ref's key. When set, the n8n_encryption_key output is null because Terraform does not know the value. The module does not read the Secret's value."
   type = object({
     name = string
     key  = string

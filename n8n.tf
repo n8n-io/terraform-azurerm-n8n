@@ -56,7 +56,11 @@ resource "kubernetes_namespace" "n8n" {
 # When callers provide existing registry Secret names, Terraform creates a
 # distinct ServiceAccount that carries those references and the Azure workload
 # identity annotation. Secret contents remain caller-owned and never enter this
-# module's inputs or state through this contract.
+# module's inputs or state through this contract. Chart 2.0 adds a native
+# top-level imagePullSecrets value (n8n-hosting#180) that renders directly on
+# each pod spec using the chart's own ServiceAccount; this module keeps its
+# distinct-ServiceAccount path because the chart's key carries no workload-
+# identity annotation, so adopting it would need this same override anyway.
 resource "kubernetes_service_account_v1" "n8n" {
   count = local.n8n_manages_service_account ? 1 : 0
 
@@ -151,10 +155,20 @@ resource "kubernetes_secret" "n8n_license" {
 }
 
 # Gated to zero when n8n_encryption_key_secret_ref selects a caller-managed
-# Secret instead — the chart's secretRefs.existingSecret names one Secret for
-# all four of these keys, so there is no way to keep this Secret around for
-# N8N_HOST/N8N_PORT/N8N_PROTOCOL while pointing the encryption key at a
-# caller-supplied Secret; the caller's own Secret must carry all four.
+# Secret instead. Chart 2.0's secretRefs.env reads only N8N_ENCRYPTION_KEY
+# (or N8N_ENCRYPTION_KEY_FILE, which this module does not use) from the
+# referenced Secret; N8N_HOST, N8N_PORT and N8N_PROTOCOL are no longer read
+# from it (decision 0012). Public URLs come from editor.url/webhook.url
+# below, and N8N_PORT is chart-set from service.port.
+#
+# The three keys are still written, with their chart 1.x values, for one
+# release (same as terraform-aws-n8n). Chart 1.x pods read them through
+# non-optional secretKeyRefs, so without them any 1.x pod that starts while
+# upgrading (the old ReplicaSet replacing an evicted pod mid-rollout, an
+# n8n_helm_atomic rollback, or a manual helm rollback to the 1.x revision)
+# stays in CreateContainerConfigError. Chart 2.0 ignores them. Remove them
+# once rolling back to a chart 1.x release is no longer supported; see
+# docs/upgrading-n8n.md.
 resource "kubernetes_secret" "n8n_encryption_key" {
   count = local.n8n_encryption_key_uses_secret_ref ? 0 : 1
 
@@ -186,6 +200,33 @@ resource "kubernetes_secret" "n8n_task_runners" {
   depends_on = [kubernetes_namespace.n8n]
 }
 
+# Credential-bearing environment variables (local.n8n_secret_env_names). Chart
+# 2.0 writes every literal env.shared value into a ConfigMap, which anyone
+# with ConfigMap read access in the namespace can see. These values are
+# referenced from env.shared through secretKeyRef instead, which the chart
+# renders into each container's env list, never a ConfigMap. The payload still
+# enters Terraform state, as it did before through the Helm values.
+#
+# Always created, empty when none of those inputs is in effect, for two
+# reasons. A count would depend on whether a sensitive input is null, which is
+# unknown at plan time when a caller wires in a credential another resource
+# creates in the same apply. And a Secret that disappears when the last input
+# is cleared would leave the previous Helm revision referencing a Secret that
+# no longer exists. The references are optional (local.n8n_secret_env_refs)
+# for the same rollback reason at key level: Terraform updates this Secret
+# before the Helm release, so a removed key must not stop a pod that still
+# runs the previous template from starting.
+resource "kubernetes_secret_v1" "n8n_env" {
+  metadata {
+    name      = local.n8n_env_secret_name
+    namespace = local.n8n_namespace
+  }
+
+  data = local.n8n_secret_env_data
+
+  depends_on = [kubernetes_namespace.n8n]
+}
+
 # Caller-supplied extra CA (n8n_extra_ca_pem). Public certificates only.
 resource "kubernetes_secret_v1" "n8n_ca_bundle" {
   count = local.n8n_extra_ca_enabled ? 1 : 0
@@ -213,12 +254,22 @@ resource "kubernetes_secret_v1" "n8n_ca_bundle" {
 }
 
 # ── Helm release ──────────────────────────────────────────────────────────────
-# The chart is pinned to 1.16.0 (see var.n8n_chart_version for the delta
-# since 1.11.0). The application and task-runner images share one n8n
+# The chart is pinned to 2.0.0 (see var.n8n_chart_version and
+# docs/upgrading-n8n.md for the move from 1.16.0). The application and task-runner images share one n8n
 # version, n8n_image_tag when set, else the chart's appVersion, so storage and
-# runner protocol changes cannot drift between pod families. Explicit multiMain.setup, wait, atomic, cleanup, and timeout
-# settings preserve the migration-leader and rollback safeguards from the
-# former workload tier.
+# runner protocol changes cannot drift between pod families. Explicit
+# multiMain.setup, wait, and timeout settings preserve the migration-leader
+# and rollback safeguards from the former workload tier. atomic
+# (var.n8n_helm_atomic, default false) is opt-in: Helm's own rollback
+# restores Kubernetes objects but never the database, so an automatic
+# rollback after a one-way migration such as n8n 3.0's can start an older
+# n8n on a schema it cannot run on. With atomic off, a failed install or
+# upgrade fails the apply and leaves the release for the caller to fix
+# forward or roll back by hand (docs/upgrading-n8n.md#rolling-back;
+# docs/troubleshooting.md for the hashicorp/helm 3.3.0 failed-first-install
+# recovery). cleanup_on_fail stays off unconditionally: it runs before any
+# rollback and would delete objects the updated Deployments already
+# reference, which an atomic rollback removes anyway.
 resource "helm_release" "n8n" {
   name            = "n8n"
   repository      = var.n8n_chart_repository
@@ -227,8 +278,8 @@ resource "helm_release" "n8n" {
   namespace       = local.n8n_namespace
   wait            = true
   timeout         = var.n8n_helm_timeout
-  atomic          = true
-  cleanup_on_fail = true
+  atomic          = var.n8n_helm_atomic
+  cleanup_on_fail = false
 
   values = [yamlencode(merge({
     image = merge(
@@ -301,9 +352,13 @@ resource "helm_release" "n8n" {
       {
         enabled            = true
         workerReplicaCount = var.n8n_worker_keda_min_replicas
-        workerConcurrency  = var.n8n_worker_concurrency
+        # queueMode.workerConcurrency is deliberately never set.
+        # n8n_worker_concurrency (the former way to set it) is a removed
+        # tombstone (variables.tf): n8n takes a worker's concurrency from
+        # N8N_CONCURRENCY_PRODUCTION_LIMIT (env.worker, local.n8n_env_worker
+        # below) over the --concurrency flag anyway, so
+        # n8n_execution_concurrency_limit is the one input governing it now.
       },
-      length(var.n8n_worker_extra_env) > 0 ? { workerExtraEnv = var.n8n_worker_extra_env } : {},
       # One additional worker Deployment and ScaledObject per pool. Omitted
       # entirely on the default path. See worker-pools.tf.
       length(local.n8n_worker_groups) > 0 ? { workerGroups = local.n8n_worker_groups } : {},
@@ -313,29 +368,19 @@ resource "helm_release" "n8n" {
       enabled                                = true
       replicaCount                           = var.n8n_webhook_hpa_min_replicas
       disableProductionWebhooksOnMainProcess = true
-
-      # The chart renders executions.data only on main and worker pods
-      # (re-checked on 1.16.0: tests/scripts/check-n8n-chart.sh's duplicate
-      # detector fails if the chart ever adds them to webhook pods too).
-      # The webhook process also decides retention when a queued run finishes,
-      # so it must receive the same defaults. Keep these role-specific to avoid
-      # duplicating the chart-owned entries on main and worker containers.
-      extraEnv = [
-        { name = "EXECUTIONS_DATA_SAVE_ON_SUCCESS", value = var.n8n_executions_data_save_on_success },
-        { name = "EXECUTIONS_DATA_SAVE_ON_ERROR", value = var.n8n_executions_data_save_on_error },
-        { name = "EXECUTIONS_DATA_SAVE_ON_PROGRESS", value = tostring(var.n8n_executions_data_save_on_progress) },
-        { name = "EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS", value = tostring(var.n8n_executions_data_save_manual_executions) },
-      ]
     }
 
+    # useExternal no longer exists on chart 2.0.0 (confirmed via
+    # helm template against the published chart): database.type =
+    # "postgresdb" plus host already select the external database, the only
+    # mode this module ever sends.
     database = {
-      type        = "postgresdb"
-      useExternal = true
-      host        = local.postgres_connection.host
-      port        = local.postgres_connection.port
-      database    = local.postgres_connection.database
-      schema      = "public"
-      user        = local.postgres_connection.username
+      type     = "postgresdb"
+      host     = local.postgres_connection.host
+      port     = local.postgres_connection.port
+      database = local.postgres_connection.database
+      schema   = "public"
+      user     = local.postgres_connection.username
       # ca is set only while postgres_ssl_ca_pem is set and the mode verifies
       # the certificate (local.postgres_ssl_ca_values in locals.tf). The chart
       # renders it into its ConfigMap as DB_POSTGRESDB_SSL_CA (PEM content),
@@ -354,13 +399,15 @@ resource "helm_release" "n8n" {
       }
     }
 
+    # useExternal no longer exists on chart 2.0.0 (confirmed via helm
+    # template against the published chart): queue mode connects to
+    # redis.host directly, with nothing left to toggle.
     redis = merge({
-      enabled     = true
-      useExternal = true
-      host        = local.redis_connection.host
-      port        = local.redis_connection.port
-      username    = local.redis_connection.username == null ? "" : local.redis_connection.username
-      tls         = local.redis_connection.tls_enabled
+      enabled  = true
+      host     = local.redis_connection.host
+      port     = local.redis_connection.port
+      username = local.redis_connection.username == null ? "" : local.redis_connection.username
+      tls      = local.redis_connection.tls_enabled
       },
       local.redis_password_present ? {
         passwordSecret = {
@@ -419,9 +466,14 @@ resource "helm_release" "n8n" {
     }
 
     executions = {
-      timeout     = var.n8n_execution_timeout
-      timeoutMax  = var.n8n_execution_timeout_max
-      concurrency = { productionLimit = var.n8n_execution_concurrency_limit }
+      timeout    = var.n8n_execution_timeout
+      timeoutMax = var.n8n_execution_timeout_max
+      # No concurrency block: chart 2.0.0 stable removed
+      # executions.concurrency.productionLimit (it rendered in the earlier
+      # 2.0.0-rc.1/n8n-hosting#250 tree, but the stable release does not).
+      # The limit reaches workers as N8N_CONCURRENCY_PRODUCTION_LIMIT in
+      # env.worker instead (local.n8n_env_worker below), matching
+      # terraform-aws-n8n #206.
       data = {
         saveOnError          = var.n8n_executions_data_save_on_error
         saveOnSuccess        = var.n8n_executions_data_save_on_success
@@ -429,7 +481,7 @@ resource "helm_release" "n8n" {
         saveManualExecutions = var.n8n_executions_data_save_manual_executions
       }
       pruning = {
-        enabled            = true
+        enabled            = var.n8n_pruning_enabled
         maxAge             = var.n8n_pruning_max_age
         maxCount           = var.n8n_pruning_max_count
         hardDeleteBuffer   = 1
@@ -438,157 +490,212 @@ resource "helm_release" "n8n" {
       }
     }
 
+    # Public URLs are chart-set from editor.url/webhook.url as of chart 2.0
+    # (decision 0012); the chart's Secret no longer carries N8N_HOST or
+    # N8N_PROTOCOL to build a fallback from, and with no chart-managed
+    # ingress configured here (this module manages its own Ingress outside
+    # the chart) there is no other source for either URL. Editor identity
+    # always stays on n8n_domain; webhook base is independently overridable
+    # (local.n8n_effective_webhook_url, e.g. examples/split-ingress).
+    editor = {
+      url = local.n8n_editor_base_url
+    }
+
+    webhook = {
+      url = local.n8n_effective_webhook_url
+    }
+
     config = {
       timezone = var.n8n_timezone
-      extraEnv = concat(
-        [
-          { name = "N8N_LOG_LEVEL", value = var.n8n_log_level },
-          { name = "N8N_LOG_OUTPUT", value = var.n8n_log_output },
-          { name = "N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS", value = "true" },
-          { name = "N8N_EDITOR_BASE_URL", value = local.n8n_editor_base_url },
-        ],
-        # N8N_WEBHOOK_URL, plus the legacy WEBHOOK_URL for images older than
-        # n8n 2.30.0 (local.n8n_needs_legacy_webhook_url_env).
-        local.n8n_webhook_url_env,
-        [
-          { name = "N8N_PROXY_HOPS", value = tostring(var.n8n_proxy_hops) },
-          { name = "DB_POSTGRESDB_POOL_SIZE", value = tostring(local.postgres_connection.pool_size) },
-          { name = "N8N_RUNNERS_TASK_REQUEST_TIMEOUT", value = tostring(var.n8n_task_runner_request_timeout) },
-          { name = "N8N_LICENSE_DETACH_FLOATING_ON_SHUTDOWN", value = tostring(var.n8n_license_detach_floating_on_shutdown) },
-        ],
+    }
+
+    # Chart 2.0 delivers every non-secret environment variable as flat
+    # per-component maps rendered into ConfigMaps and loaded with envFrom
+    # (decision 0012), replacing the nine `extraEnv` lists chart 1.x used.
+    # `shared` reaches main, worker and webhook-processor pods; `worker` and
+    # `webhookProcessor` layer on top of it for that component alone. A key
+    # the chart itself sets from a value (N8N_PORT from service.port,
+    # N8N_EDITOR_BASE_URL from editor.url, N8N_WEBHOOK_URL from webhook.url,
+    # above) fails the render if it also appears in one of these maps, so
+    # this module never repeats a value it has already expressed through a
+    # dedicated chart key.
+    env = {
+      shared = merge(
+        {
+          N8N_LOG_LEVEL                         = var.n8n_log_level
+          N8N_LOG_OUTPUT                        = var.n8n_log_output
+          N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS = "true"
+        },
+        # N8N_WEBHOOK_URL itself is chart-set from webhook.url above. Only
+        # the deprecated WEBHOOK_URL alias — which the chart does not
+        # render, and which n8n reads only on images older than 2.30.0 —
+        # still needs an explicit entry here.
+        { for e in local.n8n_legacy_webhook_url_env : e.name => e.value },
+        {
+          N8N_PROXY_HOPS                          = tostring(var.n8n_proxy_hops)
+          DB_POSTGRESDB_POOL_SIZE                 = tostring(local.postgres_connection.pool_size)
+          N8N_RUNNERS_TASK_REQUEST_TIMEOUT        = tostring(var.n8n_task_runner_request_timeout)
+          N8N_LICENSE_DETACH_FLOATING_ON_SHUTDOWN = tostring(var.n8n_license_detach_floating_on_shutdown)
+        },
+        # Task-runner timeout (issue #97, parity with terraform-aws-n8n
+        # #224). Null (the default) sends neither this entry nor the
+        # env.taskRunner one below, so n8n's own default applies (60s on
+        # n8n 3.x). When set, the runner sidecar applies the limit too and
+        # env.shared does not reach it, so the same value is repeated in
+        # env.taskRunner.
+        var.n8n_task_runner_timeout == null ? {} : { N8N_RUNNERS_TASK_TIMEOUT = tostring(var.n8n_task_runner_timeout) },
+        # PostgreSQL connection/health-check runtime tuning (section 3).
+        # Null inputs contribute no entries and retain n8n's pinned
+        # defaults.
+        { for e in local.n8n_postgres_runtime_env : e.name => e.value },
+        # DB_POSTGRESDB_SSL_ENABLED is chart-set from database.ssl.enabled
+        # as of chart 2.0: the n8n-io/n8n-hosting#175 ConfigMap-key bug this
+        # module used to work around (rendering DB_POSTGRESDB_SSL_ENABLED
+        # itself whenever the effective ssl_mode was not "disable") is fixed
+        # upstream, and database.ssl.enabled is already set that way above,
+        # so no entry is needed here.
+        # Optional shared V8 heap ceiling (section 6). Null contributes no
+        # entries and leaves n8n/Node's own default and any caller
+        # NODE_OPTIONS in n8n_extra_env in place.
+        { for e in local.n8n_node_heap_env : e.name => e.value },
+        # Storage-mode variables live in env.shared because the chart has
+        # no Azure-native values block. This shared map renders on main,
+        # worker, and webhook containers, which queue mode requires. n8n
+        # reads each object from the backend recorded in its ID; the Azure
+        # connection below stays rendered while
+        # azure_blob_retain_read_access is true, so moving writes to
+        # database does not strand existing Azure objects.
+        {
+          N8N_DEFAULT_BINARY_DATA_MODE    = var.n8n_binary_data_storage_mode
+          N8N_EXECUTION_DATA_STORAGE_MODE = var.n8n_execution_data_storage_mode
+        },
+        # The connection string and account key are not literals here: they
+        # arrive through local.n8n_secret_env_refs below.
+        local.n8n_azure_storage_enabled ? merge(
+          { N8N_EXTERNAL_STORAGE_AZURE_CONTAINER_NAME = local.azure_blob_connection.container_name },
+          { for e in local.azure_blob_endpoint_env : e.name => e.value },
+          local.azure_blob_connection.connection_string != null ? {} : merge(
+            { N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_NAME = local.azure_blob_connection.account_name },
+            local.azure_blob_connection.auth_auto_detect ? {
+              N8N_EXTERNAL_STORAGE_AZURE_AUTH_AUTO_DETECT = "true"
+            } : {},
+          ),
+        ) : {},
+        # Credential-bearing values (Azure Blob connection string or account
+        # key, OTLP headers, log-streaming destinations) as secretKeyRef
+        # references to kubernetes_secret_v1.n8n_env, so they never land in
+        # the chart's env ConfigMaps. Each name is present exactly when the
+        # literal used to be.
+        local.n8n_secret_env_refs,
         # Offline license activation (issue #24). Empty unless
         # n8n_license_cert_secret_ref is set; see local.n8n_license_cert_env.
         local.n8n_license_cert_env,
-        # PostgreSQL connection/health-check runtime tuning (section 3). Null
-        # inputs contribute no entries and retain n8n's pinned defaults.
-        local.n8n_postgres_runtime_env,
-        # DB_POSTGRESDB_SSL_ENABLED works around a bug in charts before
-        # 1.15.0: they render database.ssl.enabled into a ConfigMap key named
-        # DB_POSTGRESDB_SSL, which n8n does not read (n8n-io/n8n-hosting#175),
-        # so verify-ca/verify-full without a CA connected in plaintext. Empty
-        # on the upstream chart from 1.15.0, which renders the correct name
-        # itself (local.n8n_chart_renders_postgres_ssl_enabled in locals.tf).
-        local.n8n_postgres_ssl_enabled_env,
-        # Optional shared V8 heap ceiling (section 6). Null contributes no
-        # entries and leaves n8n/Node's own default and any caller NODE_OPTIONS
-        # in n8n_extra_env in place.
-        local.n8n_node_heap_env,
-        # Storage-mode variables live in config.extraEnv because the chart has no
-        # Azure-native values block. This shared list renders on main, worker,
-        # and webhook containers, which queue mode requires. n8n reads each
-        # object from the backend recorded in its ID; the Azure connection below
-        # stays rendered while azure_blob_retain_read_access is true, so moving
-        # writes to database does not strand existing Azure objects.
-        [
-          { name = "N8N_DEFAULT_BINARY_DATA_MODE", value = var.n8n_binary_data_storage_mode },
-          { name = "N8N_EXECUTION_DATA_STORAGE_MODE", value = var.n8n_execution_data_storage_mode },
-        ],
-        local.n8n_azure_storage_enabled ? concat(
-          [
-            { name = "N8N_EXTERNAL_STORAGE_AZURE_CONTAINER_NAME", value = local.azure_blob_connection.container_name },
-          ],
-          local.azure_blob_endpoint_env,
-          local.azure_blob_connection.connection_string != null ? [
-            { name = "N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING", value = local.azure_blob_connection.connection_string },
-            ] : concat(
-            [{ name = "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_NAME", value = local.azure_blob_connection.account_name }],
-            local.azure_blob_connection.account_key == null ? [] : [
-              { name = "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY", value = local.azure_blob_connection.account_key },
-            ],
-            local.azure_blob_connection.auth_auto_detect ? [
-              { name = "N8N_EXTERNAL_STORAGE_AZURE_AUTH_AUTO_DETECT", value = "true" },
-            ] : [],
-          ),
-        ) : [],
-        var.n8n_metrics_enabled ? [
-          { name = "N8N_METRICS", value = "true" },
-        ] : [],
-        var.n8n_reinstall_missing_packages ? [
-          { name = "N8N_REINSTALL_MISSING_PACKAGES", value = "true" },
-        ] : [],
-        # OpenTelemetry settings are omitted as one block when disabled. When
-        # enabled, null tuning inputs stay absent so n8n's own defaults apply.
-        # OTLP headers are sensitive Terraform inputs but remain literal pod
-        # environment values and therefore remain present in Terraform state.
-        var.n8n_otel_enabled ? concat(
-          [{ name = "N8N_OTEL_ENABLED", value = "true" }],
-          var.n8n_otel_exporter_otlp_endpoint == null ? [] : [
-            { name = "N8N_OTEL_EXPORTER_OTLP_ENDPOINT", value = var.n8n_otel_exporter_otlp_endpoint },
-          ],
-          var.n8n_otel_exporter_otlp_headers == null ? [] : [
-            { name = "N8N_OTEL_EXPORTER_OTLP_HEADERS", value = var.n8n_otel_exporter_otlp_headers },
-          ],
-          var.n8n_otel_exporter_service_name == null ? [] : [
-            { name = "N8N_OTEL_EXPORTER_SERVICE_NAME", value = var.n8n_otel_exporter_service_name },
-          ],
-          var.n8n_otel_traces_sample_rate == null ? [] : [
-            { name = "N8N_OTEL_TRACES_SAMPLE_RATE", value = tostring(var.n8n_otel_traces_sample_rate) },
-          ],
-          var.n8n_otel_traces_include_node_spans == null ? [] : [
-            { name = "N8N_OTEL_TRACES_INCLUDE_NODE_SPANS", value = tostring(var.n8n_otel_traces_include_node_spans) },
-          ],
-          var.n8n_otel_traces_inject_outbound == null ? [] : [
-            { name = "N8N_OTEL_TRACES_INJECT_OUTBOUND", value = tostring(var.n8n_otel_traces_inject_outbound) },
-          ],
-          var.n8n_otel_traces_production_only == null ? [] : [
-            { name = "N8N_OTEL_TRACES_PRODUCTION_ONLY", value = tostring(var.n8n_otel_traces_production_only) },
-          ],
-        ) : [],
+        var.n8n_metrics_enabled ? {
+          N8N_METRICS = "true"
+        } : {},
+        var.n8n_reinstall_missing_packages ? {
+          N8N_REINSTALL_MISSING_PACKAGES = "true"
+        } : {},
+        # OpenTelemetry settings are omitted as one block when disabled.
+        # When enabled, null tuning inputs stay absent so n8n's own
+        # defaults apply. OTLP headers are a secretKeyRef reference
+        # (local.n8n_secret_env_refs above); the value still enters
+        # Terraform state through kubernetes_secret_v1.n8n_env.
+        var.n8n_otel_enabled ? merge(
+          { N8N_OTEL_ENABLED = "true" },
+          var.n8n_otel_exporter_otlp_endpoint == null ? {} : { N8N_OTEL_EXPORTER_OTLP_ENDPOINT = var.n8n_otel_exporter_otlp_endpoint },
+          var.n8n_otel_exporter_service_name == null ? {} : { N8N_OTEL_EXPORTER_SERVICE_NAME = var.n8n_otel_exporter_service_name },
+          var.n8n_otel_traces_sample_rate == null ? {} : { N8N_OTEL_TRACES_SAMPLE_RATE = tostring(var.n8n_otel_traces_sample_rate) },
+          var.n8n_otel_traces_include_node_spans == null ? {} : { N8N_OTEL_TRACES_INCLUDE_NODE_SPANS = tostring(var.n8n_otel_traces_include_node_spans) },
+          var.n8n_otel_traces_inject_outbound == null ? {} : { N8N_OTEL_TRACES_INJECT_OUTBOUND = tostring(var.n8n_otel_traces_inject_outbound) },
+          var.n8n_otel_traces_production_only == null ? {} : { N8N_OTEL_TRACES_PRODUCTION_ONLY = tostring(var.n8n_otel_traces_production_only) },
+        ) : {},
         # Enterprise log streaming uses n8n's environment-managed settings
-        # activation pattern. Typed destination objects are stripped of absent
-        # optional fields and JSON encoded once for every n8n process.
-        var.n8n_log_streaming_managed_by_env ? concat(
-          [{ name = "N8N_LOG_STREAMING_MANAGED_BY_ENV", value = "true" }],
-          length(var.n8n_log_streaming_destinations) == 0 ? [] : [
-            { name = "N8N_LOG_STREAMING_DESTINATIONS", value = jsonencode(local.n8n_log_streaming_destinations) },
-          ],
-        ) : [],
-        var.n8n_community_packages_prevent_loading ? [
-          { name = "N8N_COMMUNITY_PACKAGES_PREVENT_LOADING", value = "true" },
-        ] : [],
-        var.n8n_community_packages_registry == null ? [] : [
-          { name = "N8N_COMMUNITY_PACKAGES_REGISTRY", value = var.n8n_community_packages_registry },
-        ],
-        var.n8n_custom_extensions_path == null ? [] : [
-          { name = "N8N_CUSTOM_EXTENSIONS", value = var.n8n_custom_extensions_path },
-        ],
-        !var.n8n_templates_enabled ? [
-          { name = "N8N_TEMPLATES_ENABLED", value = "false" },
-        ] : [],
-        !var.n8n_personalization_enabled ? [
-          { name = "N8N_PERSONALIZATION_ENABLED", value = "false" },
-        ] : [],
+        # activation pattern. The typed destinations JSON can carry
+        # authentication headers and DSNs, so it is a secretKeyRef
+        # reference (local.n8n_secret_env_refs above).
+        var.n8n_log_streaming_managed_by_env ? {
+          N8N_LOG_STREAMING_MANAGED_BY_ENV = "true"
+        } : {},
+        var.n8n_community_packages_prevent_loading ? {
+          N8N_COMMUNITY_PACKAGES_PREVENT_LOADING = "true"
+        } : {},
+        var.n8n_community_packages_registry == null ? {} : {
+          N8N_COMMUNITY_PACKAGES_REGISTRY = var.n8n_community_packages_registry
+        },
+        var.n8n_custom_extensions_path == null ? {} : {
+          N8N_CUSTOM_EXTENSIONS = var.n8n_custom_extensions_path
+        },
+        !var.n8n_templates_enabled ? {
+          N8N_TEMPLATES_ENABLED = "false"
+        } : {},
+        !var.n8n_personalization_enabled ? {
+          N8N_PERSONALIZATION_ENABLED = "false"
+        } : {},
         # File-based credential overwrites from a caller-managed Secret. The
-        # matching volume and read-only mount are assembled in locals.tf and
-        # rendered onto all three n8n pod types below. This is n8n's generic
-        # "<VAR>_FILE" convention (readEnv in @n8n/config), not a dedicated
-        # setting, and readEnv prefers CREDENTIALS_OVERWRITE_DATA over the
-        # _FILE variant wherever it appears in the env list, so Kubernetes'
-        # last-wins ordering is not the whole story here. The input validation
-        # rejects both names in n8n_extra_env while this entry is active for
-        # exactly that reason.
-        local.n8n_credentials_overwrite_env,
-        # Trust bundle for a TLS-intercepting proxy or private CA. The volume
-        # and mount come from locals.tf; the name is rejected in every
-        # extra_env input while n8n_extra_ca_pem is set.
-        local.n8n_extra_ca_env,
-        # Worker pools (n8n alpha). The feature is inert unless this is set on
-        # the mains, which resolve a project's pool and enqueue to it, as well
-        # as the workers, which read N8N_WORKER_POOL_NAME. Webhook pods ignore
-        # it but are harmless to set, and config.extraEnv reaches all three.
-        # Emitted only when pools are declared, so an untouched deployment sees
-        # no diff. The name is reserved in n8n_managed_env_names, so declaring a
-        # pool is the only way to switch the feature on. See worker-pools.tf.
-        length(var.n8n_worker_pools) > 0 ? [
-          { name = "N8N_WORKER_POOLS_ENABLED", value = "true" },
-        ] : [],
-        # Caller-supplied escape hatch, appended last. Kubernetes resolves
-        # duplicate env names last-wins, so this would override anything above
-        # it; var.n8n_extra_env is validated against local.n8n_managed_env_names
-        # and local.n8n_managed_env_prefixes (variables.tf) so it cannot shadow
-        # a module- or chart-managed connection/identity/storage/license var.
-        var.n8n_extra_env,
+        # matching volume and read-only mount are assembled in locals.tf
+        # and rendered onto all three n8n pod types below. This is n8n's
+        # generic "<VAR>_FILE" convention (readEnv in @n8n/config), not a
+        # dedicated setting, and readEnv prefers CREDENTIALS_OVERWRITE_DATA
+        # over the _FILE variant wherever it appears, which is why
+        # n8n_extra_env rejects both names while this entry is active.
+        { for e in local.n8n_credentials_overwrite_env : e.name => e.value },
+        # Trust bundle for a TLS-intercepting proxy or private CA. The
+        # volume and mount come from locals.tf; the name is rejected in
+        # every extra_env input while n8n_extra_ca_pem is set.
+        { for e in local.n8n_extra_ca_env : e.name => e.value },
+        # Worker pools (n8n alpha). The feature is inert unless this is set
+        # on the mains, which resolve a project's pool and enqueue to it,
+        # as well as the workers, which read N8N_WORKER_POOL_NAME. Webhook
+        # pods ignore it but are harmless to set, and env.shared reaches
+        # all three. Emitted only when pools are declared, so an untouched
+        # deployment sees no diff. The name is reserved in
+        # n8n_managed_env_names, so declaring a pool is the only way to
+        # switch the feature on. See worker-pools.tf.
+        length(var.n8n_worker_pools) > 0 ? {
+          N8N_WORKER_POOLS_ENABLED = "true"
+        } : {},
+        # Caller-supplied escape hatch, merged last so it can shadow
+        # anything above it; var.n8n_extra_env is validated against
+        # local.n8n_managed_env_names and local.n8n_managed_env_prefixes
+        # (variables.tf) so it cannot shadow a module- or chart-managed
+        # connection/identity/storage/license var, and chart 2.0 itself
+        # also fails the render if a key here is one the chart already
+        # sets from a value (decision 0012).
+        { for e in var.n8n_extra_env : e.name => e.value },
       )
+
+      # N8N_CONCURRENCY_PRODUCTION_LIMIT comes first, only while
+      # n8n_execution_concurrency_limit is not -1 (n8n's own "disabled"
+      # value, nothing to emit for it): chart 2.0.0 removed
+      # executions.concurrency.productionLimit and asks for the variable in
+      # env.worker instead, where n8n uses it as each worker's concurrency.
+      # n8n_worker_extra_env cannot repeat the name while it is set
+      # (local.n8n_managed_env_names), so merge order never decides it.
+      worker = merge(
+        var.n8n_execution_concurrency_limit != -1 ? { N8N_CONCURRENCY_PRODUCTION_LIMIT = tostring(var.n8n_execution_concurrency_limit) } : {},
+        { for e in var.n8n_worker_extra_env : e.name => e.value },
+      )
+
+      # The chart renders executions.data only on main and worker pods
+      # (re-checked against the pinned chart:
+      # tests/scripts/check-n8n-chart.sh's duplicate detector fails if the
+      # chart ever adds them to webhook pods too). The webhook process
+      # also decides retention when a queued run finishes, so it must
+      # receive the same defaults. Keep these role-specific to avoid
+      # duplicating the chart-owned entries on main and worker containers.
+      webhookProcessor = {
+        EXECUTIONS_DATA_SAVE_ON_SUCCESS        = var.n8n_executions_data_save_on_success
+        EXECUTIONS_DATA_SAVE_ON_ERROR          = var.n8n_executions_data_save_on_error
+        EXECUTIONS_DATA_SAVE_ON_PROGRESS       = tostring(var.n8n_executions_data_save_on_progress)
+        EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS = tostring(var.n8n_executions_data_save_manual_executions)
+      }
+
+      # env.taskRunner reaches the task-runner sidecar only; env.shared does
+      # not. Inert (empty) by default: n8n_task_runner_timeout is null, so
+      # this stays {} and the runner keeps n8n's own default. See the
+      # env.shared entry above for the companion value.
+      taskRunner = var.n8n_task_runner_timeout == null ? {} : { N8N_RUNNERS_TASK_TIMEOUT = tostring(var.n8n_task_runner_timeout) }
     }
 
     lifecycle = {
@@ -617,10 +724,11 @@ resource "helm_release" "n8n" {
 
     # Single-main allows voluntary eviction (minAvailable = 0) because
     # Recreate already accepts the resulting downtime; multi-main protects
-    # one available replica during voluntary disruption. Charts from 1.16.0
-    # render no main PDB at all while main runs one replica (chart #228),
-    # which permits eviction the same way; older charts, including the
-    # 1.11.0-based worker-pools preview, still render the minAvailable 0 budget.
+    # one available replica during voluntary disruption. Chart 2.0 (decision
+    # 0004) renders no PDB at all for single-main instead of one with
+    # minAvailable = 0 — the same operator-facing outcome, one fewer object
+    # in the cluster. check-n8n-chart.sh's single-main fixture asserts that
+    # omission against the chart 2.0 checkout.
     pdb = {
       enabled      = true
       minAvailable = local.n8n_main_multi_enabled ? 1 : 0
@@ -637,10 +745,14 @@ resource "helm_release" "n8n" {
     # this unconditional keeps every default deployment's dnsConfig omitted.
     dnsConfig = local.n8n_dns_config_values
 
+    # nativePythonRunner no longer exists on chart 2.0.0 (confirmed via
+    # helm template against the published chart): the task runner image
+    # decides whether Python runs, and the default n8nio/runners image runs
+    # both JavaScript and Python. n8n_task_runner_python_enabled is now a
+    # deprecated, accept-true-only input (variables.tf).
     taskRunners = {
-      enabled            = var.n8n_task_runners_enabled
-      mode               = "external"
-      nativePythonRunner = var.n8n_task_runner_python_enabled
+      enabled = var.n8n_task_runners_enabled
+      mode    = "external"
       # repository is merged in only when set, mirroring the top-level
       # image block above, so the chart's default n8nio/runners repository
       # stays the default for every caller who has not mirrored it.
@@ -666,15 +778,20 @@ resource "helm_release" "n8n" {
       }
     }
 
-    # The chart can render the main HPA while KEDA owns workers. Its webhook
-    # HPA is suppressed whenever keda.enabled is true, so scaling.tf owns that
-    # HPA directly instead.
+    # The chart can render the main HPA while KEDA owns workers. chart 2.0
+    # renders its own n8n-webhook-processor HPA by default (ported from
+    # terraform-aws-n8n #206, found live against the released chart), which
+    # collides on name with the Terraform-managed HPA scaling.tf owns, so
+    # that one is explicitly disabled here.
     hpa = {
       main = {
         enabled                        = true
         minReplicas                    = var.n8n_main_hpa_min_replicas
         maxReplicas                    = local.n8n_main_hpa_effective_max_replicas
         targetCPUUtilizationPercentage = var.n8n_main_hpa_cpu_threshold
+      }
+      webhookProcessor = {
+        enabled = false
       }
     }
 
@@ -734,6 +851,24 @@ resource "helm_release" "n8n" {
       condition     = length(var.n8n_worker_pools) > 0 ? local.n8n_chart_renders_worker_pools : true
       error_message = local.n8n_worker_pools_chart_error
     }
+
+    # Chart 2.x needs n8n 3.x (ported from terraform-aws-n8n #206). Chart
+    # 2.0.0 configures task runners the way n8n 3.x expects (N8N_RUNNERS_MODE
+    # from the launcher, no runner token on main), and an n8n 2.x main then
+    # stops at startup with a missing runner token, so the release never
+    # becomes ready. n8n_chart_version accepts only chart major 2 or higher,
+    # prereleases included (variables.tf), so this applies to every accepted
+    # chart, a 2.x worker-pools preview build too; there is no prerelease
+    # exemption, matching terraform-aws-n8n. Only a readable version is
+    # checked (local.n8n_image_version_parts); a null n8n_image_tag is never
+    # checked, because the chart's own n8n 3.x appVersion applies, and a tag
+    # with no parseable version cannot be judged.
+    precondition {
+      condition = local.n8n_image_version_parts == null ? true : (
+        tonumber(local.n8n_image_version_parts[0]) >= 3
+      )
+      error_message = local.n8n_image_needs_n8n_3_error
+    }
   }
 
   depends_on = [
@@ -744,6 +879,7 @@ resource "helm_release" "n8n" {
     kubernetes_service_account_v1.n8n,
     kubernetes_secret.n8n_task_runners,
     kubernetes_secret_v1.n8n_ca_bundle,
+    kubernetes_secret_v1.n8n_env,
     # n8n only exits on an Azure connection failure while Azure is a write
     # mode; for azure_blob_retain_read_access it logs nothing and starts
     # without the Azure reader. Create the grant before the release rolls

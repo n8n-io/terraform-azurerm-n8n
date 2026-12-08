@@ -256,9 +256,12 @@ locals {
   # Same shape as terraform-aws-n8n's n8n_chart_has_worker_only_runners, minus
   # its build-metadata strip (n8n_chart_version's validation never admits a
   # "+build" suffix).
+  # 2.0.0 added per terraform-aws-n8n #206, which verified
+  # n8n.mainTaskRunnersEnabled unchanged on 2.0.0-rc.1 and the stable
+  # release: main still carries no task-runner sidecar in queue mode.
   n8n_chart_has_worker_only_runners = (
     local.n8n_chart_is_upstream &&
-    contains(["1.12.0", "1.13.0", "1.14.0", "1.15.0", "1.16.0"], var.n8n_chart_version)
+    contains(["1.12.0", "1.13.0", "1.14.0", "1.15.0", "1.16.0", "2.0.0"], var.n8n_chart_version)
   )
   n8n_main_task_runner_cpu_millis = local.n8n_chart_has_worker_only_runners ? 0 : local.n8n_cpu_request_millis.task_runner
 

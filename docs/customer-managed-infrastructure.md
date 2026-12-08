@@ -514,8 +514,8 @@ credential references replace a Terraform-managed value and use
 | External Redis password | `redis_password_secret_ref` | `redis_external_password` |
 | n8n credential overwrite JSON | `n8n_credentials_overwrite_secret_ref` | `CREDENTIALS_OVERWRITE_DATA` or `CREDENTIALS_OVERWRITE_DATA_FILE` in `n8n_extra_env`; the reserved volume name `credentials-overwrite`; the reserved mount path `/etc/n8n/credentials-overwrite` |
 
-`n8n_license_cert_secret_ref` renders into the shared `config.extraEnv` list
-as an `N8N_LICENSE_CERT` `secretKeyRef` entry, not into the chart's
+`n8n_license_cert_secret_ref` renders into the shared `env.shared` map as an
+`N8N_LICENSE_CERT` `{secretKeyRef}` value, not into the chart's
 `license.existingSecret` block — see [Offline license
 activation](../README.md#offline-license-activation) in the root README.
 
@@ -538,12 +538,17 @@ into one of the references above then makes the n8n Helm release wait for the
 Secret. This ordering supports a cold deployment in one `terraform apply`.
 
 `n8n_encryption_key_secret_ref` has one shape difference worth calling out:
-the chart's `secretRefs.existingSecret` contract expects **one Secret with
-four keys** — `N8N_ENCRYPTION_KEY`, `N8N_HOST`, `N8N_PORT`, and
-`N8N_PROTOCOL` — not just the encryption key by itself, and the chart
-hardcodes the key name `N8N_ENCRYPTION_KEY` (the `key` field on the object
-must be exactly that string). `n8n_license_key_secret_ref` has no such
-restriction; its `key` field can be any name the caller's Secret uses.
+the chart's `secretRefs.existingSecret` contract hardcodes the key name
+`N8N_ENCRYPTION_KEY` (the `key` field on the object must be exactly that
+string). As of chart 2.0 (decision 0012) the chart reads only that one key
+from the Secret; a Secret that also carries `N8N_HOST`, `N8N_PORT`, or
+`N8N_PROTOCOL` from an older chart 1.x setup still works, but those three
+keys are ignored — n8n's public URLs come from `editor.url`/`webhook.url`
+instead (see `docs/upgrading-n8n.md`). Keep them as long as rolling back to
+chart 1.x is still an option, not only until the upgrade completes: 1.x
+pods that start mid-rollout or after a later rollback still read them, and
+without them stay in `CreateContainerConfigError`. `n8n_license_key_secret_ref` has no
+such restriction; its `key` field can be any name the caller's Secret uses.
 
 Because Terraform never reads the encryption-key Secret's value, the
 `n8n_encryption_key` output is explicitly `null` whenever
@@ -620,26 +625,19 @@ small caller-owned Deployment in the n8n namespace (any minimal image, one
 replica) that mounts it, and create it before the n8n Helm release so the
 Secret exists when n8n starts. Otherwise the `*_secret_ref` input points at a
 Secret that never appears, and n8n pods fail with `CreateContainerConfigError`.
-For `n8n_encryption_key_secret_ref`, that Secret must carry all four keys —
-`N8N_ENCRYPTION_KEY`, `N8N_HOST`, `N8N_PORT`, and `N8N_PROTOCOL` — so the
-`SecretProviderClass` needs vault objects for all four. **Never point
-autorotation at the `N8N_ENCRYPTION_KEY` vault object.** n8n cannot rotate
-its encryption key in place: changing it makes every credential already
-stored in n8n's database permanently unrecoverable. When
-`n8n_encryption_key_secret_ref` is set (as in this scenario), the
+For `n8n_encryption_key_secret_ref`, that Secret needs only one key,
+`N8N_ENCRYPTION_KEY`, so the `SecretProviderClass` needs a vault object for
+just that one. **Never point autorotation at the `N8N_ENCRYPTION_KEY` vault
+object.** n8n cannot rotate its encryption key in place: changing it makes
+every credential already stored in n8n's database permanently unrecoverable.
+When `n8n_encryption_key_secret_ref` is set (as in this scenario), the
 `n8n_encryption_key` output is `null` and the "Back up the n8n encryption
 key" upgrade step's `terraform output -raw n8n_encryption_key` command
 does not apply; back up the key from wherever the caller-managed Secret's
 contents originated instead, see [Post-deployment
 setup](./post-deployment.md#capture-the-n8n-encryption-key). A rotated
 vault secret, like a lost backup, silently bricks the deployment on the
-next sync.
-Keep that vault object a static value. `N8N_HOST`, `N8N_PORT`, and
-`N8N_PROTOCOL` have no such restriction and can be plain Key Vault secrets
-holding static values or genuinely rotated ones. For rotation, restart
-every n8n workload that consumes this Secret; the chart provides these
-keys as environment variables, which running pods do not refresh when CSI
-autorotation updates the Secret's content.
+next sync. Keep that vault object a static value.
 See [Microsoft's Secrets Store CSI Driver
 documentation](https://learn.microsoft.com/azure/aks/csi-secrets-store-driver)
 for the `SecretProviderClass` schema. External Secrets Operator is an
@@ -954,13 +952,17 @@ change during the switch, and rotate in a separate apply:
    plans, and backups of either. Rotate it once on the new path, as
    described in the next section.
 
-If the Helm upgrade in step 3 fails, `atomic = true` rolls the release back
-to the previous pod template, which references `n8n-db-secret`. That Secret
-was already destroyed, so new and restarted pods fail with
-`CreateContainerConfigError`. The server still accepts the current
-password, so recover by recreating `n8n-db-secret` from your Secret, then
-fixing the cause of the failure and running a freshly reviewed plan and
-apply again:
+If the Helm upgrade in step 3 fails, what pod template is running depends on
+`n8n_helm_atomic`. With the default `false`, the release is left `failed`
+holding the new pod template, which already references your Secret (not
+`n8n-db-secret`), so the pods that are actually running keep working; fix
+the cause and apply again once you have done so. With `n8n_helm_atomic =
+true`, Helm rolls back to the previous pod template, which references
+`n8n-db-secret`. That Secret was already destroyed, so new and restarted
+pods fail with `CreateContainerConfigError`. The server still accepts the
+current password, so recover by recreating `n8n-db-secret` from your
+Secret, then fixing the cause of the failure and running a freshly
+reviewed plan and apply again:
 
 ```bash
 kubectl -n <namespace> get secret <secret-name> -o json \
@@ -1067,13 +1069,17 @@ and apply a plan file as in the switch-over steps, do it in a maintenance
 window, and confirm n8n reconnects. Keep your own
 Secret and its source version until then.
 
-If the Helm upgrade fails, `atomic = true` rolls the release back to pods
-that read your Secret, which still holds the previous password, while the
-server already has the generated one. `n8n-db-secret` already holds the
-generated password, so the fastest recovery is to fix the cause of the
-failure and run a freshly reviewed plan and apply again. Restoring an earlier Terraform state or
-rolling Helm back does not restore the previous database password. After
-the switch succeeds, you can delete your own Secret.
+If the Helm upgrade fails, what pod template is running depends on
+`n8n_helm_atomic`. With the default `false`, the release is left `failed`
+holding the new pod template, which already references `n8n-db-secret` --
+the generated password it already holds -- so the pods that are actually
+running keep working; fix the cause and apply again. With `n8n_helm_atomic
+= true`, Helm rolls back to the previous pod template, which reads your
+own Secret, still holding the previous password, while the server already
+has the generated one; recovery is the same, fix the cause and apply
+again. Restoring an earlier Terraform state or rolling Helm back does not
+restore the previous database password. After the switch succeeds, you can
+delete your own Secret.
 
 ### Redis access key (no write-only path)
 

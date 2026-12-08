@@ -58,7 +58,6 @@ run "medium_tier_plan" {
       webhook_max_replicas         = 24
       worker_min_replicas          = 4
       worker_max_replicas          = 30
-      worker_concurrency           = 20
       appgw_autoscale_min_capacity = 2
       appgw_autoscale_max_capacity = 10
     }
@@ -173,7 +172,7 @@ run "medium_tier_n8n_image_tag_override" {
   command = plan
 
   variables {
-    n8n_image_tag = "2.42.4"
+    n8n_image_tag = "3.4.1"
   }
 
   override_resource {
@@ -185,7 +184,7 @@ run "medium_tier_n8n_image_tag_override" {
   }
 
   assert {
-    condition     = module.n8n.n8n_image_tag == "2.42.4"
+    condition     = module.n8n.n8n_image_tag == "3.4.1"
     error_message = "Setting n8n_image_tag must pass the pinned tag through to the root module unchanged."
   }
 }

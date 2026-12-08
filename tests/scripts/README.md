@@ -152,6 +152,15 @@ terraform init -backend=false   # once, from the repo root
 tests/scripts/check-n8n-chart.sh
 ```
 
+Set `N8N_CHART_PATH` to render against a local chart checkout instead of
+pulling the pinned version from the OCI registry, for a chart that is not
+published yet (for example, a chart 2.0 candidate checked out from an open
+n8n-hosting pull request before `n8n_chart_version`'s default moves to it):
+
+```bash
+N8N_CHART_PATH=/path/to/n8n-hosting/charts/n8n tests/scripts/check-n8n-chart.sh
+```
+
 ### What it covers
 
 - The pinned chart's `appVersion` is a plain `major.minor.patch` version at
@@ -167,17 +176,16 @@ tests/scripts/check-n8n-chart.sh
   `PodDisruptionBudget` minimum/selector.
 - The worker `ScaledObject`'s replica bounds and both `bull:jobs:wait` /
   `bull:jobs:active` triggers.
-- Execution save-policy environment values (`EXECUTIONS_DATA_SAVE_*`) exactly
-  once on main, worker, and webhook-processor containers. The module supplies
-  the webhook entries because the pinned chart omits them for that role.
-  Webhook processors need these settings to decide final execution retention.
-- The current `N8N_WEBHOOK_URL` environment entry on all three
-  application containers, and the absence of the chart's own deprecated
-  `WEBHOOK_URL` alias (which only renders when `webhook.url` or
-  `ingress.enabled` is set — neither is set by this module).
-- A self-test proving the script's duplicate-environment-name detector
-  actually flags an intentionally duplicated fixture, followed by a real
-  duplicate-name scan of every rendered container.
+- Execution save-policy environment values (`EXECUTIONS_DATA_SAVE_*`) in
+  the main, worker, and webhook-processor env ConfigMaps (chart decision
+  0012: one ConfigMap per component, loaded with `envFrom`, not a
+  container-level `env` list). The pinned chart renders these chart-native
+  on main and worker; the module supplies the webhook-processor entries
+  because the chart omits them for that role. Webhook processors need
+  these settings to decide final execution retention.
+- The current `N8N_WEBHOOK_URL` and `N8N_EDITOR_BASE_URL` values in the
+  shared env ConfigMap, and the absence of the chart's own deprecated
+  `WEBHOOK_URL` alias.
 
 This script does not prove a live Helm upgrade or rollback succeeds;
 see the manual Azure qualification checklist for that.
@@ -372,7 +380,7 @@ file.
 | `LOAD_TEST` | `false` | Set to `true` to run the worker scaling test |
 | `LOAD_REQUESTS` | `100` | Webhook executions to fire during the load test |
 | `LOAD_CONCURRENCY` | `20` | Concurrent in-flight webhook calls |
-| `LOAD_SEED_JOBS` | `40` | Jobs queued in phase 1 to trigger the autoscaler (see [Why 40?](#why-load_seed_jobs--40)) |
+| `LOAD_SEED_JOBS` | `40` | Jobs queued in phase 1 to trigger the autoscaler (see [Seed job calibration](#seed-job-calibration)) |
 | `LOAD_JOB_DURATION_SECS` | `15` | CPU burn per worker job (seconds) |
 | `SCALE_WAIT_SECS` | `240` | Seconds to wait for the autoscaler to react |
 
@@ -426,28 +434,34 @@ default polling interval is 15 s and the ScaledObject's `cooldownPeriod`
 is 300 s, so `SCALE_WAIT_SECS = 240` has comfortable headroom for two or
 three poll cycles before the warning fires.
 
-### Why `LOAD_SEED_JOBS = 40`?
+### Seed job calibration
 
-KEDA only scales when `bull:jobs:wait` exceeds `listLength × replicas`.
-With the module's defaults:
+The worker `ScaledObject` has two Redis list triggers, `bull:jobs:wait` and
+`bull:jobs:active`, each with `listLength = n8n_worker_keda_jobs_per_replica`
+(default 5). KEDA takes the larger desired replica count of the two.
 
-- `queueMode.workerConcurrency = 10` (chart default) — each worker pod
-  processes 10 jobs in parallel
-- `n8n_worker_keda_min_replicas = 2` — the floor
-- `n8n_worker_keda_target_list_length = 5` — the per-replica wait-queue
-  target
+Chart 2.0 changed `queueMode.workerConcurrency`'s default to `null`
+(previously non-null) and checks it against `N8N_CONCURRENCY_PRODUCTION_LIMIT`
+in `env.worker`/`env.shared` at render time, not against the chart's older
+`executions.concurrency.productionLimit`, which is retired in the stable
+chart (it only existed on the `2.0.0-rc.1` tree). This module never sets
+`queueMode.workerConcurrency`, so the two never collide; each worker's
+concurrency comes entirely from `N8N_CONCURRENCY_PRODUCTION_LIMIT`, i.e.
+`n8n_execution_concurrency_limit`, whose default is **100**, not the
+chart's former `workerConcurrency` default of 10. With the module's other
+defaults — `n8n_worker_keda_min_replicas = 1` (the floor) and
+`n8n_worker_keda_jobs_per_replica = 5` — the cluster runs `1 × 100 = 100`
+jobs concurrently, so the wait queue barely builds and the **active**
+trigger is the one that fires: it asks for more workers as soon as more
+than `1 × 5 = 5` jobs are active at a poll.
 
-... the cluster runs `2 × 10 = 20` jobs concurrently and KEDA only
-triggers when there are more than `2 × 5 = 10` jobs sitting in the wait
-queue — i.e. the seed has to push past **30 jobs** before KEDA notices.
-40 is the smallest round number that comfortably clears that floor.
-Lower the seed only if you've also lowered the chart's `workerConcurrency`
-or the module's `n8n_worker_keda_target_list_length` accordingly.
-
-The load-test default also sets `LOAD_JOB_DURATION_SECS = 15` (vs the
-AWS sibling's 10) so the 40 seed jobs don't drain before KEDA's first
-poll cycle. With 15 s burn, 20 in-flight, the queue stays saturated for
-~30 s — plenty of dwell time for the 15 s polling interval to register.
+The defaults (`LOAD_SEED_JOBS=40`, `LOAD_JOB_DURATION_SECS=15`) aim to keep
+well above 5 jobs active across KEDA's 15-second polling interval. They are
+starting values, not a live calibration: submitted jobs are not all active
+at the moment the HPA samples, and the HPA's own sync interval and scaling
+policies apply on top. If the scale-up assertion warns, send more or longer
+jobs, or lower `n8n_worker_keda_jobs_per_replica` for the test. A higher
+target needs more active jobs per replica before KEDA scales, not fewer.
 
 ## Running against a remote deployment
 
@@ -584,6 +598,13 @@ chart actually rendered `var.n8n_worker_pools` (early alpha, see
 ScaledObject exists and every pinned project quietly runs on the default
 queue. Only counting the rendered resources after a live apply catches
 that.
+
+`N8N_WORKER_POOL_NAME` and `N8N_WORKER_POOLS_ENABLED` render as a literal
+container `env:` entry on a chart that predates decision 0012's per-component
+ConfigMaps, and in a ConfigMap the container loads with `envFrom` on a chart
+that has adopted it; `deploy_env()` checks the literal entry first and falls
+back to every ConfigMap the matching container references, so this script
+works against either chart shape without knowing which one is live.
 
 This is the Azure sibling of
 [`terraform-aws-n8n/tests/scripts/verify-worker-pools.sh`](https://github.com/n8n-io/terraform-aws-n8n/blob/main/tests/scripts/README.md).

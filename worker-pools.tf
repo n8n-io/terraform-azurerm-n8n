@@ -71,8 +71,10 @@ locals {
   # once n8n-io/n8n-hosting#189 merges to main and a numbered release
   # carries the feature; n8n_worker_pools_chart_verified can retire at the
   # same time.
+  n8n_chart_version_is_prerelease = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+-", var.n8n_chart_version))
+
   n8n_chart_renders_worker_pools = (
-    can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+-", var.n8n_chart_version)) ||
+    local.n8n_chart_version_is_prerelease ||
     var.n8n_worker_pools_chart_verified
   )
 
@@ -85,8 +87,23 @@ locals {
       name     = p.name
       poolName = p.name
 
-      concurrency = coalesce(p.concurrency, var.n8n_worker_concurrency)
-      extraEnv    = p.extra_env
+      # No module-wide fallback any more: n8n_worker_concurrency is a removed
+      # tombstone (variables.tf), and the module never sets
+      # queueMode.workerConcurrency for the default worker either. Null
+      # renders no --concurrency flag for this pool, so n8n takes the pool's
+      # concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT
+      # (n8n_execution_concurrency_limit), same as the default worker.
+      concurrency = p.concurrency
+      # [verify] extraEnv here follows the preview/worker-pools chart branch
+      # (1.11.0-preview.workerpools.1), not chart 2.0: queueMode.workerGroups
+      # does not exist in the chart-2.0-restructuring branch this module
+      # otherwise tracks (n8n-io/n8n-hosting#250; grepped its templates/,
+      # no matches), so there is no evidence yet of whether a merged chart
+      # keeps workerGroups[].extraEnv as a list or moves it to the env-map
+      # shape decision 0012 gives every other component. Left as the list
+      # the preview chart expects until a chart ships both features and
+      # this can be re-verified against it.
+      extraEnv = p.extra_env
 
       resources = {
         requests = {
@@ -171,9 +188,9 @@ locals {
 # existing 2.19 (log streaming) and 2.29 (Azure blob modes) floors.
 #
 # A missing feat:workerPools licence entitlement is the one pool-related
-# failure that *is* loud (the pooled workers exit 1 and helm_release.n8n's
-# atomic = true rolls the release back), but Terraform cannot see it at plan
-# either.
+# failure that *is* loud (the pooled workers exit 1 and helm_release.n8n
+# fails its wait, so the apply fails, with an automatic rollback only if
+# n8n_helm_atomic = true), but Terraform cannot see it at plan either.
 
 locals {
   n8n_worker_pools_chart_error = join("", [

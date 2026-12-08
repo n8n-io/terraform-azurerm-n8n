@@ -40,44 +40,29 @@ Both inputs feed `local.postgres_connection.ssl_mode` (`database.tf`), which
 the n8n Helm chart's `database.ssl.enabled` / `database.ssl.rejectUnauthorized`
 values derive from.
 
-### Chart workaround for `DB_POSTGRESDB_SSL_ENABLED`
+### `DB_POSTGRESDB_SSL_ENABLED` (chart 2.0 and later)
 
-n8n Helm charts before `1.15.0` (including `1.14.0`, `1.13.0`, and the
-`1.11.0`-based worker-pools preview) render `database.ssl.enabled` into an
+Chart `1.14.0` and earlier rendered `database.ssl.enabled` into an
 environment variable named `DB_POSTGRESDB_SSL`, but n8n only reads
-`DB_POSTGRESDB_SSL_ENABLED`. On those charts the module sets
-`DB_POSTGRESDB_SSL_ENABLED=true` directly through `config.extraEnv`
+`DB_POSTGRESDB_SSL_ENABLED`
+([n8n-io/n8n-hosting#175](https://github.com/n8n-io/n8n-hosting/pull/175),
+released in chart `1.15.0`). This module worked around the bug by setting
+`DB_POSTGRESDB_SSL_ENABLED=true` itself through `config.extraEnv`
 (`locals.tf`'s `n8n_postgres_ssl_enabled_env`) whenever the effective
-`ssl_mode` is not `disable`.
+`ssl_mode` was not `disable`. From module `0.2.0` it did so only for charts
+it could not confirm render the fix: charts older than `1.15.0`,
+prereleases, and a custom `n8n_chart_repository`. Every chart this module accepts now (major `2` or higher)
+includes the fix and sets `DB_POSTGRESDB_SSL_ENABLED` itself from
+`database.ssl.enabled`, so the workaround has been removed; see
+`docs/upgrading-n8n.md`.
 
-Chart `1.15.0` (the module's default is now `1.16.0`) fixes the name upstream
-([n8n-io/n8n-hosting#175](https://github.com/n8n-io/n8n-hosting/pull/175))
-and renders `DB_POSTGRESDB_SSL_ENABLED` itself from `database.ssl.enabled`,
-which the module sets on exactly the same condition. To avoid giving every
-container the name twice, the module drops its own entry when
-`local.n8n_chart_renders_postgres_ssl_enabled` is true: `n8n_chart_repository`
-is the upstream default and `n8n_chart_version` is a numbered release (no
-prerelease suffix) at `1.15.0` or newer. A mirrored chart or a prerelease
-keeps the module's entry, because the module cannot verify what that chart
-renders. If that chart does render the name, each container carries it
-twice with the same value `"true"`. Kubernetes accepts that and the last
-entry wins, but see
-[Moving from chart 1.14.0 to 1.15.0](./upgrading-n8n.md#moving-from-chart-1140-to-1150)
-before you later switch such a deployment to the upstream repository.
+How the chart bug affected each mode before the chart-side fix:
 
-How the chart bug affected each mode before this workaround:
-
-| Mode | Before the workaround | With the workaround (or chart `1.15.0`) |
+| Mode | Before the fix | After the fix |
 | --- | --- | --- |
 | `require`, `allow`, `prefer` | TLS without certificate verification | Unchanged |
 | `verify-ca`, `verify-full` (external path, no CA) | Plaintext | TLS with certificate verification |
 | `disable` | Plaintext | Unchanged |
-
-`require`, `allow`, and `prefer` were already encrypted because the chart
-also renders `DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED=false` for them, and n8n
-builds a TLS options object whenever that flag is `false`. Only the
-verifying modes lost TLS entirely, because they leave that flag at its
-default.
 
 ## Supplying a CA bundle for `verify-ca` / `verify-full`
 
@@ -142,11 +127,13 @@ on the apply that selects `verify-ca` or `verify-full`.
 
 If a new bundle does not cover the certificate chain the server presents, the
 new pods cannot connect and the Helm upgrade fails when it reaches
-`n8n_helm_timeout` (600 seconds by default). `atomic = true` then rolls the
-release back. The rollback restores the previous CA and the previous
-Deployment specification, so the pods Kubernetes creates afterwards use the
-working CA and connect without another apply. Set `postgres_ssl_ca_pem` back
-to the working bundle before the next apply.
+`n8n_helm_timeout` (600 seconds by default). With the default
+`n8n_helm_atomic = false`, the release is left `failed` with the new CA; set
+`postgres_ssl_ca_pem` back to the working bundle and apply again. With
+`n8n_helm_atomic = true`, Helm rolls the release back by itself: the
+rollback restores the previous CA and the previous Deployment
+specification, so the pods Kubernetes creates afterwards use the working CA
+and connect without another apply.
 
 What stays available while the failing upgrade runs depends on the topology:
 
@@ -178,22 +165,22 @@ certificate signed by a CA your bundle does not include. `require` mode
 (the default) is unaffected by CA rotation since it never validates the
 certificate chain.
 
-## Upgrading an existing deployment
+## Upgrading to chart 2.0
 
-The `DB_POSTGRESDB_SSL_ENABLED` workaround adds an environment entry to every
-deployment whose mode is not `disable`, so the first apply after upgrading
-shows a Helm values diff and rolls the pods even if you change no input.
-
-- **Default `require` (managed or external):** connection behavior does not
-  change. The connection was already encrypted and stays unverified.
-- **External `verify-ca` / `verify-full`:** the connection goes from
-  plaintext to TLS with certificate verification. If the server does not
-  accept TLS, uses a private CA that the pod image does not trust, or
-  presents a certificate whose name does not match `postgres_external_host`,
-  the pods fail every database connection after the rollout, and Helm's
-  atomic rollback fails the apply. Before upgrading, confirm the server
-  accepts TLS and supply its CA with `postgres_ssl_ca_pem` if needed. Test in
-  a non-production environment first.
+Charts before 1.15.0 rendered `database.ssl.enabled` into the wrong
+ConfigMap key (`DB_POSTGRESDB_SSL` instead of `DB_POSTGRESDB_SSL_ENABLED`),
+so this module rendered `DB_POSTGRESDB_SSL_ENABLED=true` itself through
+`config.extraEnv` whenever the effective `ssl_mode` was not `disable`. The
+previous module release already fixed the connection for every mode by
+gating that workaround on the pinned chart version: charts from 1.15.0 set
+the variable correctly on their own. Chart 2.0 does too, so this module's
+workaround entry is removed outright (see
+[`DB_POSTGRESDB_SSL_ENABLED`](#db_postgresdb_ssl_enabled-chart-20-and-later)
+above). **No mode's connection behavior changes on this upgrade** — this
+only removes a now-redundant environment entry. The removal is folded into
+the larger `env.shared`/`env.worker`/`env.webhookProcessor` migration this
+release performs, which rolls every n8n pod once regardless; see
+[`docs/upgrading-n8n.md`](./upgrading-n8n.md).
 
 Changing `postgres_managed_ssl_mode`, `postgres_external_ssl_mode`, or
 `postgres_ssl_ca_pem` only changes what n8n's application containers send as
