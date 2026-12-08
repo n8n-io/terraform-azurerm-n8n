@@ -4,8 +4,10 @@ Provisions the Azure infrastructure for n8n and stops there. Terraform makes
 no call to the Kubernetes API. A cluster operator installs KEDA and n8n with
 tooling of their own, such as Helm, Argo CD, or Flux.
 
-This is [`examples/small`](../small/) with one deliberate difference:
-`create_kubernetes_resources = false`. The Application Gateway, WAF policy,
+This is [`examples/small`](../small/) with two deliberate differences:
+`create_kubernetes_resources = false`, and no `n8n_license_key` input (the
+module rejects a literal license key in this mode, so this example exposes
+`n8n_license_key_secret_ref` instead). The Application Gateway, WAF policy,
 public IP, DNS records, AKS, PostgreSQL, Redis, and Blob storage are still
 provisioned exactly as `examples/small` provisions them — only the
 in-cluster objects (namespace, Secrets, Helm release, KEDA
@@ -184,12 +186,14 @@ tooling.
    [`docs/ingress-options.md`](../../docs/ingress-options.md) describes.
 
 7. To check the deployment with
-   [`tests/scripts/smoke-test.sh`](../../tests/scripts/smoke-test.sh): if you
-   applied the module's own manifest in step 2, the KEDA
-   `TriggerAuthentication` check passes using the fixed name
-   `n8n-redis-keda-auth` like the default path. Run with
-   `SMOKE_SKIP_OPERATOR_INSTALLED_CONTROLLERS=true` only if your own tooling
-   names it differently or manages KEDA outside this walkthrough.
+   [`tests/scripts/smoke-test.sh`](../../tests/scripts/smoke-test.sh): step 2
+   applies the module's own manifest, so the KEDA `TriggerAuthentication`
+   check passes using the fixed name `n8n-redis-keda-auth` like the default
+   path — do not rename it, since the chart's `ScaledObject`s reference that
+   name directly and a rename breaks autoscaling. Run with
+   `SMOKE_SKIP_OPERATOR_INSTALLED_CONTROLLERS=true` only if you manage KEDA
+   outside this walkthrough entirely (for example, a separate Argo CD or
+   Flux application the script cannot see into).
 
 ## Teardown
 

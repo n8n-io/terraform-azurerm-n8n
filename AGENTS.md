@@ -1235,7 +1235,7 @@ concern, and one deliberate nested call to the directly composable
 | `redis.tf`                        | Managed Azure Managed Redis or external-endpoint contract; `local.redis_connection`. |
 | `storage.tf`                      | Private Azure Blob container, private endpoint, private DNS. |
 | `controllers.tf`, `keda.tf`, `n8n.tf` | KEDA + namespace + Secrets + n8n Helm release + post-install settle gate. |
-| `refactoring.tf`                  | `moved` blocks for resources that gained a `count` after `0.1.0`/`0.2.0` shipped (see "Upgrading a pre-release deployment" and the `create_kubernetes_resources` section in `docs/customer-managed-infrastructure.md`). |
+| `refactoring.tf`                  | `moved` blocks for resources that gained a `count` when `create_kubernetes_resources` shipped (see "Every Kubernetes-API layer at once" in `docs/customer-managed-infrastructure.md`). |
 | `scaling.tf`                      | Webhook-processor HPA and the advisory AKS capacity diagnostic. |
 | `ingress.tf`, `keyvault.tf`, `dns.tf` | Conditional Application Gateway + AGIC + NSG + Kubernetes Ingress, Key Vault role assignment, public/private Azure DNS A-records. |
 | `modules/tls-self-signed/`        | Lab-grade self-signed cert issued inside a caller-owned Key Vault by its `Self` issuer (`azurerm_key_vault_certificate`). |
