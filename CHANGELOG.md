@@ -80,8 +80,9 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
     now needs only `N8N_ENCRYPTION_KEY`; the chart's own `existingSecret`
     no longer reads `N8N_HOST`, `N8N_PORT`, or `N8N_PROTOCOL` from it. A
     Secret that still carries those three keeps working — the chart
-    ignores them. Keep them until the upgrade is complete: chart 1.x pods
-    that start during the rollout or after a rollback still read them. The
+    ignores them. Keep them as long as rolling back to chart 1.x is still
+    an option: chart 1.x pods that start during the rollout or after a
+    later rollback still read them. The
     module-managed Secret (`n8n-encryption-secret`) keeps writing all three,
     with their previous values, for the same reason (same as
     terraform-aws-n8n); they will be removed once rolling back to chart 1.x

@@ -49,8 +49,9 @@ environment variable named `DB_POSTGRESDB_SSL`, but n8n only reads
 released in chart `1.15.0`). This module worked around the bug by setting
 `DB_POSTGRESDB_SSL_ENABLED=true` itself through `config.extraEnv`
 (`locals.tf`'s `n8n_postgres_ssl_enabled_env`) whenever the effective
-`ssl_mode` was not `disable`, and from module `0.2.0` only for charts that
-predate the fix. Every chart this module accepts now (major `2` or higher)
+`ssl_mode` was not `disable`. From module `0.2.0` it did so only for charts
+it could not confirm render the fix: charts older than `1.15.0`,
+prereleases, and a custom `n8n_chart_repository`. Every chart this module accepts now (major `2` or higher)
 includes the fix and sets `DB_POSTGRESDB_SSL_ENABLED` itself from
 `database.ssl.enabled`, so the workaround has been removed; see
 `docs/upgrading-n8n.md`.

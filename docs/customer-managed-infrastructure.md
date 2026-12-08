@@ -544,9 +544,10 @@ string). As of chart 2.0 (decision 0012) the chart reads only that one key
 from the Secret; a Secret that also carries `N8N_HOST`, `N8N_PORT`, or
 `N8N_PROTOCOL` from an older chart 1.x setup still works, but those three
 keys are ignored — n8n's public URLs come from `editor.url`/`webhook.url`
-instead (see `docs/upgrading-n8n.md`). Keep them until the upgrade from
-chart 1.x is complete, because 1.x pods that start mid-rollout or after a
-rollback still read them. `n8n_license_key_secret_ref` has no
+instead (see `docs/upgrading-n8n.md`). Keep them as long as rolling back to
+chart 1.x is still an option, not only until the upgrade completes: 1.x
+pods that start mid-rollout or after a later rollback still read them, and
+without them stay in `CreateContainerConfigError`. `n8n_license_key_secret_ref` has no
 such restriction; its `key` field can be any name the caller's Secret uses.
 
 Because Terraform never reads the encryption-key Secret's value, the
