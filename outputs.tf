@@ -231,7 +231,7 @@ output "n8n_keda_trigger_authentication_manifest" {
 }
 
 output "n8n_appgw_rewrite_manifest" {
-  description = "AGIC AzureApplicationGatewayRewrite manifest, as one YAML string, that the module applies as kubectl_manifest.appgw_rewrite_xff whenever create_ingress = true. Meant for infrastructure-only mode (create_kubernetes_resources = false), where that resource has no instance even though the Application Gateway and AGIC addon still exist: apply this manifest yourself (`kubectl apply -f <(terraform output -raw n8n_appgw_rewrite_manifest)`) alongside your own Ingress, or n8n_proxy_hops > 1 breaks and n8n's per-IP rate limiter sees `IP:port` instead of the client address (AGENTS.md delta 3). Null when create_ingress = false, since AGIC then has no rewrite rule set to attach it to."
+  description = "AGIC AzureApplicationGatewayRewrite manifest, as one YAML string, that the module applies as kubectl_manifest.appgw_rewrite_xff whenever create_ingress = true. Meant for infrastructure-only mode (create_kubernetes_resources = false), where that resource has no instance even though the Application Gateway and AGIC addon still exist: apply this manifest yourself (`kubectl apply -f <(terraform output -raw n8n_appgw_rewrite_manifest)`), and reference it from your own Ingress's annotations with `appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource: n8n-strip-xff-port` the same way the module's own Ingress does, or n8n_proxy_hops > 1 breaks and n8n's per-IP rate limiter sees `IP:port` instead of the client address (AGENTS.md delta 3). Null when create_ingress = false, since AGIC then has no rewrite rule set to attach it to."
   value       = var.create_ingress ? local.appgw_rewrite_xff_yaml : null
 }
 

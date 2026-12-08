@@ -85,13 +85,20 @@ tooling.
    ```bash
    helm repo add kedacore https://kedacore.github.io/charts
    helm repo update
-   helm upgrade --install keda kedacore/keda --namespace keda --create-namespace
+   helm upgrade --install keda kedacore/keda --namespace keda --create-namespace \
+     --version 2.21.0
 
    NS=$(terraform output -raw n8n_namespace)
    kubectl create namespace "$NS"
 
    terraform output -raw n8n_keda_trigger_authentication_manifest | kubectl apply -f -
    ```
+
+   `2.21.0` matches this module's `keda_chart_version` default
+   (`variables.tf`). If your AKS cluster runs a Kubernetes version outside
+   that release's tested window, pin a different KEDA version whose tested
+   window covers it instead — see the `keda_chart_version` description for
+   the current compatibility table.
 
 3. Create the Secrets. Keep every secret out of process arguments, where
    other users of the machine can read them: each value goes into a file in
