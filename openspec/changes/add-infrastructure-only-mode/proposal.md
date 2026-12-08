@@ -42,7 +42,8 @@ fix, and several parts differ (see design).
   `n8n_log_streaming_destinations_secret_ref`, for credentials the operator
   keeps in their own Secrets. Both are non-optional `secretKeyRef`s and work
   in the default mode too.
-- A new sensitive output carries the KEDA `TriggerAuthentication` manifest and
+- Two new outputs (not sensitive — each carries only Secret names/keys, never
+  a credential value) carry the KEDA `TriggerAuthentication` manifest and
   the AGIC `AzureApplicationGatewayRewrite` manifest the module would have
   applied, so the operator reproduces the exact objects.
 - Explicit `moved` blocks for the resources that gain a `count`.
