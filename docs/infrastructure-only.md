@@ -185,8 +185,10 @@ pointing at the rewrite's name.
 
 ## Secrets the operator creates
 
-Create these in the namespace from the `n8n_namespace` output before
-installing n8n. The Helm values hold only the names and keys.
+Create the namespace first if you have not already (for example while
+installing KEDA): `kubectl create namespace "$(terraform output -raw
+n8n_namespace)"`. Then create these Secrets in it before installing n8n. The
+Helm values hold only the names and keys.
 
 | Secret | Key | Content | Needed when |
 | --- | --- | --- | --- |

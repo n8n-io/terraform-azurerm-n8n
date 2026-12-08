@@ -266,7 +266,7 @@ the caller's own cluster resource or data source, never against
 `module.n8n.aks_kube_config`, when `create_aks = false`), the excluded
 AWS-only capabilities (keyless n8n Azure Key Vault external secrets, IAM
 permission boundaries, AWS KMS controls, RDS snapshot restoration, EBS CSI
-ownership), and the pre-0.1.0 upgrade boundary that one change (section 8) hit (no `moved` blocks were possible yet, since the module had not shipped a release to move state from; `count`
+ownership), and the pre-0.1.0 upgrade boundary that one change (section 8) hit (no `moved` blocks shipped for it, since the change landed before the module's first release and the docs chose not to add them retroactively; `count`
 additions move to `[0]` implicitly, the KEDA move into `module.controllers`
 needs `terraform state mv`; back up the encryption key and durable data). Root
 `README.md` gained a "Customer-managed infrastructure" section that

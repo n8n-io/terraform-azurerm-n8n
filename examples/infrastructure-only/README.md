@@ -184,15 +184,18 @@ tooling.
    [`docs/ingress-options.md`](../../docs/ingress-options.md) describes.
 
 7. To check the deployment with
-   [`tests/scripts/smoke-test.sh`](../../tests/scripts/smoke-test.sh), run
-   it with `SMOKE_SKIP_OPERATOR_INSTALLED_CONTROLLERS=true`: this mode
-   installs no module-managed KEDA `TriggerAuthentication`, so the script's
-   fixed-name check would otherwise fail against your own naming.
+   [`tests/scripts/smoke-test.sh`](../../tests/scripts/smoke-test.sh): if you
+   applied the module's own manifest in step 2, the KEDA
+   `TriggerAuthentication` check passes using the fixed name
+   `n8n-redis-keda-auth` like the default path. Run with
+   `SMOKE_SKIP_OPERATOR_INSTALLED_CONTROLLERS=true` only if your own tooling
+   names it differently or manages KEDA outside this walkthrough.
 
 ## Teardown
 
-Remove the cluster side first, while KEDA is still running: your Ingress,
-then n8n, then the `TriggerAuthentication` and KEDA. Then:
+Remove the cluster side first, while the controllers are running: stop
+Argo CD or Flux from recreating what you delete, then your Ingress, then
+n8n, then the `TriggerAuthentication` and KEDA. Then:
 
 ```bash
 terraform destroy
