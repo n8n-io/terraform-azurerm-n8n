@@ -161,9 +161,18 @@ tooling.
    CHART_REPOSITORY=$(terraform output -raw n8n_chart_repository)
    CHART_VERSION=$(terraform output -raw n8n_chart_version)
 
-   terraform output -raw n8n_helm_values |
-     helm upgrade --install n8n "$CHART_REPOSITORY/n8n" \
-       --version "$CHART_VERSION" --namespace "$NS" --values -
+   case "$CHART_REPOSITORY" in
+   oci://*)
+     terraform output -raw n8n_helm_values |
+       helm upgrade --install n8n "$CHART_REPOSITORY/n8n" \
+         --version "$CHART_VERSION" --namespace "$NS" --values -
+     ;;
+   *)
+     terraform output -raw n8n_helm_values |
+       helm upgrade --install n8n n8n --repo "$CHART_REPOSITORY" \
+         --version "$CHART_VERSION" --namespace "$NS" --values -
+     ;;
+   esac
    ```
 
    The values are written for that chart version, so install exactly that
@@ -212,8 +221,9 @@ Remove the cluster side first, while the controllers are running: stop
 Argo CD or Flux from recreating what you delete, then your Ingress, the
 webhook `HorizontalPodAutoscaler`, and both `PodDisruptionBudget`s, then
 n8n, then the AGIC rewrite custom resource, the `TriggerAuthentication`,
-and KEDA, then every Secret you created and the `n8n` and `keda`
-namespaces — deleting the namespaces removes anything left in them. Then:
+and KEDA, then every Secret you created and the namespaces from the
+`n8n_namespace` output and your configured `keda_namespace` (default
+`keda`) — deleting a namespace removes anything left in it. Then:
 
 ```bash
 terraform destroy
@@ -321,7 +331,7 @@ inputs through.
 | <a name="output_n8n_chart_repository"></a> [n8n\_chart\_repository](#output\_n8n\_chart\_repository) | Repository of the n8n Helm chart the operator installs. |
 | <a name="output_n8n_chart_version"></a> [n8n\_chart\_version](#output\_n8n\_chart\_version) | Version of the n8n Helm chart the operator installs. |
 | <a name="output_n8n_encryption_key"></a> [n8n\_encryption\_key](#output\_n8n\_encryption\_key) | Null in infrastructure-only mode: the module generates no encryption key. The operator supplies their own key in the n8n-encryption-secret Secret they create (see README.md and docs/infrastructure-only.md), and must back it up immediately — losing it makes every credential n8n stores unrecoverable. |
-| <a name="output_n8n_helm_values"></a> [n8n\_helm\_values](#output\_n8n\_helm\_values) | Values for the n8n Helm chart, as one YAML string. Pipe it to Helm: `helm upgrade --install n8n <n8n_chart_repository> --version <n8n_chart_version> --namespace <n8n_namespace> --values <(terraform output -raw n8n_helm_values)`. See README.md and docs/infrastructure-only.md for the full walkthrough, including the Secrets this must create first. |
+| <a name="output_n8n_helm_values"></a> [n8n\_helm\_values](#output\_n8n\_helm\_values) | Values for the n8n Helm chart, as one YAML string. Pipe it to Helm: append the chart name (`/n8n`) to an `oci://` n8n\_chart\_repository, or pass an `https://` one with `--repo`: `helm upgrade --install n8n <n8n_chart_repository>/n8n --version <n8n_chart_version> --namespace <n8n_namespace> --values <(terraform output -raw n8n_helm_values)`. See README.md and docs/infrastructure-only.md for the full walkthrough, including the Secrets this must create first. |
 | <a name="output_n8n_keda_trigger_authentication_manifest"></a> [n8n\_keda\_trigger\_authentication\_manifest](#output\_n8n\_keda\_trigger\_authentication\_manifest) | KEDA TriggerAuthentication manifest, as one YAML string, for the operator to apply after installing KEDA and before installing n8n: `kubectl apply -f <(terraform output -raw n8n_keda_trigger_authentication_manifest)`. |
 | <a name="output_n8n_namespace"></a> [n8n\_namespace](#output\_n8n\_namespace) | Kubernetes namespace the operator installs KEDA's TriggerAuthentication and the n8n Helm release into. |
 | <a name="output_n8n_service_name"></a> [n8n\_service\_name](#output\_n8n\_service\_name) | Name of the chart-rendered ClusterIP Service for n8n main pods. Point the operator's Ingress catch-all and editor test-mode paths at this service. |

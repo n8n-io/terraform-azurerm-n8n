@@ -14,7 +14,7 @@ output "n8n_namespace" {
 }
 
 output "n8n_helm_values" {
-  description = "Values for the n8n Helm chart, as one YAML string. Pipe it to Helm: `helm upgrade --install n8n <n8n_chart_repository> --version <n8n_chart_version> --namespace <n8n_namespace> --values <(terraform output -raw n8n_helm_values)`. See README.md and docs/infrastructure-only.md for the full walkthrough, including the Secrets this must create first."
+  description = "Values for the n8n Helm chart, as one YAML string. Pipe it to Helm: append the chart name (`/n8n`) to an `oci://` n8n_chart_repository, or pass an `https://` one with `--repo`: `helm upgrade --install n8n <n8n_chart_repository>/n8n --version <n8n_chart_version> --namespace <n8n_namespace> --values <(terraform output -raw n8n_helm_values)`. See README.md and docs/infrastructure-only.md for the full walkthrough, including the Secrets this must create first."
   value       = module.n8n.n8n_helm_values
   sensitive   = true
 }

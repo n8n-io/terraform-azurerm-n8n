@@ -122,20 +122,38 @@ output "n8n_chart_repository" {
 output "n8n_chart_version" {
   value = module.n8n.n8n_chart_version
 }
+
+output "n8n_namespace" {
+  value = module.n8n.n8n_namespace
+}
 ```
 
 After `terraform apply`:
 
 ```bash
-terraform output -raw n8n_helm_values |
-  helm upgrade --install n8n "$(terraform output -raw n8n_chart_repository)/n8n" \
-    --version "$(terraform output -raw n8n_chart_version)" \
-    --namespace "$(terraform output -raw n8n_namespace)" --values -
+CHART_REPOSITORY=$(terraform output -raw n8n_chart_repository)
+CHART_VERSION=$(terraform output -raw n8n_chart_version)
+NAMESPACE=$(terraform output -raw n8n_namespace)
+
+case "$CHART_REPOSITORY" in
+oci://*)
+  terraform output -raw n8n_helm_values |
+    helm upgrade --install n8n "$CHART_REPOSITORY/n8n" \
+      --version "$CHART_VERSION" --namespace "$NAMESPACE" --values -
+  ;;
+*)
+  terraform output -raw n8n_helm_values |
+    helm upgrade --install n8n n8n --repo "$CHART_REPOSITORY" \
+      --version "$CHART_VERSION" --namespace "$NAMESPACE" --values -
+  ;;
+esac
 ```
 
-Install the chart from the `n8n_chart_repository` output at the
-`n8n_chart_version` output. The values are written for that version, and the
-module's worker-pool and n8n-3.x checks only cover that version.
+Install the chart the `n8n_chart_repository` output names, at the
+`n8n_chart_version` output's version: append the chart name (`n8n`) to an
+`oci://` repository, or pass it with `--repo` for an `https://` one. The
+values are written for that chart version, and the module's worker-pool
+and n8n-3.x checks only cover that version.
 
 | Setting | Value | Why it is fixed |
 | --- | --- | --- |
@@ -259,8 +277,10 @@ Remove the cluster side first, while the controllers are running:
    KEDA `TriggerAuthentication`, and uninstall KEDA.
 4. Delete every Secret you created (see
    [Secrets the operator creates](#secrets-the-operator-creates)) and the
-   `n8n` and `keda` namespaces — deleting a namespace removes everything
-   still in it, so this step alone also covers anything above you missed.
+   namespaces from the `n8n_namespace` output and your configured
+   `keda_namespace` (default `keda`) — deleting a namespace removes
+   everything still in it, so this step alone also covers anything above
+   you missed.
 5. Run `terraform destroy`.
 
 Terraform does not know about anything an operator-installed controller
