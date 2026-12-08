@@ -208,8 +208,9 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   observed after about 10 seconds, and warns as unverified when the key cannot
   be read. The conflict and renewal-failure log diagnostics still fail the
   check. Ported from `terraform-aws-n8n` #221. No Terraform input, output, or
-  resource changes. Not yet run against a live Azure Cache for Redis (TLS on
-  port 6380 with the access key).
+  resource changes. Verified live against the module-managed Azure Managed
+  Redis (TLS with the access key), where the check named the leader pod. Not
+  yet run against an external Redis endpoint (`create_redis = false`).
 
 ## [0.2.0] - 2026-11-12
 

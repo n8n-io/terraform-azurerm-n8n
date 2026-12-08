@@ -459,8 +459,8 @@ convert_entra_kubeconfig() {
 # holding the leader's host ID with a 10s TTL that the leader renews every 3s
 # (packages/cli/src/scaling/leader-election-client.ts; the prefix comes from
 # packages/@n8n/config/src/configs/redis.config.ts). AWS verified the key
-# on n8n 2.43.5 to 3.4.1; the same key is in n8n@2.19.0 and n8n@2.39.6 (this
-# module's chart-default image). The key name
+# on n8n 2.43.5 to 3.4.1, the appVersions of charts 1.16.0 and 2.0.0; the
+# same key is in n8n@2.19.0 and n8n@2.39.6. The key name
 # is an n8n internal, not a public contract: if n8n renames it, this check
 # reports "no leader key observed", not a false pass.
 #
@@ -607,10 +607,15 @@ check_leader_key() {
   local hint="Past role changes per main pod: kubectl logs -n $NAMESPACE -l app.kubernetes.io/component=main -c n8n-main --tail=-1 --prefix | grep -E 'Leader is now this instance|This is now a follower instance'"
   local safe_value='^ok [A-Za-z0-9._-]{1,253}$'
   if [[ "$result" =~ $safe_value ]]; then
-    local value="${result#ok }" mp matched=""
+    local value="${result#ok }" main_pods mp matched=""
     pass "Leader key present in Redis (<prefix>:main_instance_leader)"
-    for mp in $(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/component=main" \
-        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true); do
+    # n8n's host ID is "main-<hostname>", and the hostname is the pod name.
+    if ! main_pods=$(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/component=main" \
+        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null); then
+      info "Leader host ID '$value' (could not list main pods to map it to a pod)"
+      return
+    fi
+    for mp in $main_pods; do
       [[ "$value" == "main-$mp" ]] && matched="$mp"
     done
     if [[ -n "$matched" ]]; then
@@ -640,7 +645,7 @@ check_leader_key() {
 
 # ── Self-test (offline, no Azure credentials) ─────────────────────────────────
 # `SMOKE_TEST_SELF_TEST=1 ./smoke-test.sh` exercises detect_topology(),
-# check_deployment(), and convert_entra_kubeconfig() against recorded/synthetic kubectl fixtures for
+# check_deployment(), check_leader_key(), and convert_entra_kubeconfig() against recorded/synthetic kubectl fixtures for
 # single-main, healthy multi-main, degraded multi-main (one ready pod of
 # two desired), and invalid HPA/strategy/PDB combinations, proving the logic offline,
 # without az login, terraform state, or a live cluster. Runs and exits before
@@ -840,7 +845,16 @@ LEADER_READ_FIXTURES
   echo "== Self-test: Redis leader key =="
   LEADER_KEY_RETRY_SECONDS=0
   leader_key_counter=$(mktemp)
+  leader_key_out=$(mktemp)
+  # LEADER_KEY_FIXTURE is the comma-separated sequence of probe results, one
+  # per exec (the last repeats; FAIL makes the exec fail). LEADER_PODS_FIXTURE
+  # is the comma-separated main pod list, or FAIL for a failed lookup.
   kubectl() {
+    if [[ "$1" == "get" && "$2" == "pods" ]]; then
+      [[ "$LEADER_PODS_FIXTURE" == "FAIL" ]] && return 1
+      tr ',' '\n' <<< "$LEADER_PODS_FIXTURE"
+      return 0
+    fi
     [[ "$1" == "exec" ]] || return 1
     local n sequence idx
     n=$(<"$leader_key_counter")
@@ -851,25 +865,114 @@ LEADER_READ_FIXTURES
     [[ "${sequence[$idx]}" == "FAIL" ]] && return 1
     printf '%s\n' "${sequence[$idx]}"
   }
-  while IFS='|' read -r LEADER_KEY_FIXTURE expected_pass expected_warn; do
+  while IFS='|' read -r LEADER_KEY_FIXTURE LEADER_PODS_FIXTURE expected_pass expected_warn expected_text; do
     echo 0 > "$leader_key_counter"
     before_pass="$PASS" before_fail="$FAIL" before_warn="$WARN"
-    check_leader_key main-a
+    # Redirected, not captured with $( ), so the counters stay in this shell.
+    check_leader_key main-a > "$leader_key_out"
+    cat "$leader_key_out"
     delta_pass=$((PASS - before_pass)) delta_fail=$((FAIL - before_fail)) delta_warn=$((WARN - before_warn))
     assert_eq "$LEADER_KEY_FIXTURE counters (pass/fail/warn)" \
       "$expected_pass/0/$expected_warn" "$delta_pass/$delta_fail/$delta_warn"
+    if grep -qF -- "$expected_text" "$leader_key_out"; then
+      pass "$LEADER_KEY_FIXTURE (pods: $LEADER_PODS_FIXTURE) reports '$expected_text'"
+    else
+      fail "$LEADER_KEY_FIXTURE (pods: $LEADER_PODS_FIXTURE) did not report '$expected_text'"
+      self_test_failures=$((self_test_failures + 1))
+    fi
   done <<'LEADER_KEY_FIXTURES'
-ok main-main-a|1|0
-empty,empty,ok main-main-a|1|0
-empty|0|1
-unverified auth-denied|0|1
-unverified cluster-mode|0|1
-ok-hidden|1|0
-ok not/a safe value|1|0
-FAIL|0|1
-garbage|0|1
+ok main-main-a|main-a,main-b|1|0|Leader: pod main-a
+empty,empty,ok main-main-b|main-a,main-b|1|0|Leader: pod main-b
+ok main-main-gone|main-a,main-b|1|0|does not match a current main pod name
+ok main-main-a|FAIL|1|0|could not list main pods
+empty|main-a|0|1|No leader key observed
+unverified auth-denied|main-a|0|1|Leader unverified (auth-denied)
+unverified cluster-mode|main-a|0|1|QUEUE_BULL_REDIS_CLUSTER_NODES is set
+ok-hidden|main-a|1|0|value not shown
+ok not/a safe value|main-a|1|0|value not shown
+FAIL|main-a|0|1|Leader unverified (exec-failed)
+garbage|main-a|0|1|Leader unverified (unexpected-output)
 LEADER_KEY_FIXTURES
-  rm -f "$leader_key_counter"
+  rm -f "$leader_key_counter" "$leader_key_out"
+
+  echo ""
+  echo "== Self-test: Redis leader probe (LEADER_PROBE_JS against a fake Redis) =="
+  # Runs the real probe with node against a minimal RESP server on loopback.
+  # The server buffers the request bytes and expects exactly the frames
+  # AUTH pw, SELECT 2, GET pfx:main_instance_leader, in that order; anything
+  # else gets an error reply and the connection is closed. It sends the GET
+  # reply in two writes, so "ok" proves the key name, AUTH, SELECT, and the
+  # probe's reply parsing. Skipped where node is not installed (GitHub's
+  # ubuntu-latest runner has it).
+  if command -v node &>/dev/null; then
+    # shellcheck disable=SC2016 # JavaScript, not shell expansions.
+    fake_redis_js='
+      const mode = process.argv[1];
+      const frame = (...a) => "*" + a.length + "\r\n" + a.map((x) => "$" + x.length + "\r\n" + x + "\r\n").join("");
+      const want = [frame("AUTH", "pw"), frame("SELECT", "2"), frame("GET", "pfx:main_instance_leader")];
+      const server = require("net").createServer((c) => {
+        let buf = "";
+        let step = 0;
+        c.on("data", (d) => {
+          buf += d.toString("latin1");
+          while (step < want.length && buf.length >= want[step].length) {
+            if (!buf.startsWith(want[step])) {
+              c.end("-ERR unexpected command\r\n");
+              return;
+            }
+            buf = buf.slice(want[step].length);
+            step += 1;
+            if (step === 1) {
+              c.write(mode === "denied" ? "-WRONGPASS invalid password\r\n" : "+OK\r\n");
+            } else if (step === 2) {
+              c.write("+OK\r\n");
+            } else if (mode === "nil") {
+              c.write("$-1\r\n");
+            } else {
+              c.write("$15\r\nmain-n8n-ma");
+              setTimeout(() => c.write("in-x\r\n"), 50);
+            }
+          }
+        });
+      });
+      server.listen(0, "127.0.0.1", () => console.log(server.address().port));'
+    probe_port_file=$(mktemp)
+    while IFS='|' read -r probe_mode probe_expected; do
+      : > "$probe_port_file"
+      node -e "$fake_redis_js" "$probe_mode" > "$probe_port_file" &
+      probe_server_pid=$!
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        [[ -s "$probe_port_file" ]] && break
+        sleep 0.25
+      done
+      if [[ ! -s "$probe_port_file" ]]; then
+        # Never run the probe without a port: it would default to 6379 and
+        # could reach an unrelated local Redis.
+        kill "$probe_server_pid" 2>/dev/null || true
+        wait "$probe_server_pid" 2>/dev/null || true
+        fail "probe against fake Redis ($probe_mode): fake Redis did not start within 5s"
+        self_test_failures=$((self_test_failures + 1))
+        continue
+      fi
+      probe_actual=$(env -i PATH="$PATH" QUEUE_BULL_REDIS_HOST=127.0.0.1 \
+        QUEUE_BULL_REDIS_PORT="$(<"$probe_port_file")" QUEUE_BULL_REDIS_PASSWORD=pw \
+        QUEUE_BULL_REDIS_DB=2 N8N_REDIS_KEY_PREFIX=pfx \
+        node -e "$LEADER_PROBE_JS" 2>/dev/null || true)
+      kill "$probe_server_pid" 2>/dev/null || true
+      wait "$probe_server_pid" 2>/dev/null || true
+      assert_eq "probe against fake Redis ($probe_mode)" "$probe_expected" "$probe_actual"
+    done <<'PROBE_FIXTURES'
+ok|ok main-n8n-main-x
+nil|empty
+denied|unverified auth-denied
+PROBE_FIXTURES
+    rm -f "$probe_port_file"
+    probe_actual=$(env -i PATH="$PATH" QUEUE_BULL_REDIS_PASSWORD_FILE=/run/secrets/redis \
+      node -e "$LEADER_PROBE_JS" 2>/dev/null || true)
+    assert_eq "probe with a *_FILE setting" "unverified file-config" "$probe_actual"
+  else
+    skip "LEADER_PROBE_JS execution: node is not installed"
+  fi
 
   echo ""
   echo "== Self-test: worker pause detection =="
@@ -1177,7 +1280,7 @@ elif [[ "$TOPOLOGY" == "single-main" ]]; then
   else
     warn "N8N_MULTI_MAIN_SETUP_ENABLED=true on a single-main deployment (unexpected for n8n_main_hpa_min_replicas = 1)"
   fi
-  skip "Leader-election log check (single-main runs no Redis leader election)"
+  skip "Leader-election checks (single-main runs no Redis leader election)"
 else
   multi_main=$(kubectl exec "$main_pod" -n "$NAMESPACE" -c n8n-main \
     -- printenv N8N_MULTI_MAIN_SETUP_ENABLED 2>/dev/null || echo "")
