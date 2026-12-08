@@ -53,7 +53,7 @@ validation that requires a minor alias whenever a version-moving channel
 ## Routine: checking for and applying a version bump
 
 Do this periodically (for example, before every n8n chart bump, since
-`keda_chart_version`'s tested Kubernetes window is one input to that
+the KEDA version's tested Kubernetes window is one input to that
 decision too), and whenever the troubleshooting entry above sends you here:
 
 1. **Check what Azure currently supports and offers** in your region:
@@ -84,10 +84,12 @@ decision too), and whenever the troubleshooting entry above sends you here:
 
 3. **Decide the target minor.** Minor versions cannot be skipped — move one
    minor per apply — and AKS cannot downgrade. Pick the next supported
-   minor, not necessarily the latest: confirm `keda_chart_version`'s tested
+   minor, not necessarily the latest: confirm the KEDA version's tested
    window and your `n8n_chart_version`/`n8n_image_tag` combination cover it
-   first (see `keda_chart_version`'s description in `variables.tf`, and
-   [`docs/upgrading-n8n.md`](./upgrading-n8n.md)).
+   first (see [`docs/upgrading-n8n.md`](./upgrading-n8n.md)). With
+   `install_keda = true` (the default) that is `keda_chart_version`; see its
+   description in `variables.tf`. With `install_keda = false` the module
+   does not install KEDA, so check the version you install yourself.
 
 4. **Apply the version in its own change**, with no other module changes in
    the same apply, so a failure is easy to isolate:

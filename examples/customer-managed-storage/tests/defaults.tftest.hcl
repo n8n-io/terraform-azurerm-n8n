@@ -276,8 +276,45 @@ run "accepts_partner_id_pid_partnercenter_form" {
   }
 }
 
+# Checks only this example's own passthrough declarations: an example test
+# cannot read module.n8n's inputs. tests/defaults.tftest.hcl in the
+# repository root asserts that null inputs render no auto-upgrade channel,
+# the provider's "NodeImage" node OS channel, and no maintenance windows.
 run "customer_managed_storage_aks_upgrade_inputs_default_to_null" {
   command = plan
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8ncms-tls-test.vault.azure.net/secrets/n8ncms-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  override_resource {
+    target          = random_string.storage_suffix
+    override_during = plan
+    values = {
+      result = "abcdef"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_storage_container.existing
+    override_during = plan
+    values = {
+      id = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8ncms-n8n-rg/providers/Microsoft.Storage/storageAccounts/n8ncmsstabcdef/blobServices/default/containers/n8n-data"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_storage_account.existing
+    override_during = plan
+    values = {
+      id                    = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8ncms-n8n-rg/providers/Microsoft.Storage/storageAccounts/n8ncmsstabcdef"
+      primary_blob_endpoint = "https://n8ncmsstabcdef.blob.core.windows.net/"
+    }
+  }
 
   assert {
     condition = (
@@ -286,7 +323,7 @@ run "customer_managed_storage_aks_upgrade_inputs_default_to_null" {
       var.aks_maintenance_window_auto_upgrade == null &&
       var.aks_maintenance_window_node_os == null
     )
-    error_message = "The AKS platform-initiated upgrade inputs must default to null, matching the root module's own defaults so leaving them unset plans no change."
+    error_message = "This example's passthrough variables for the AKS upgrade inputs must default to null, the same as the root module's defaults."
   }
 }
 
@@ -298,6 +335,39 @@ run "customer_managed_storage_aks_upgrade_inputs_default_to_null" {
 # azurerm_kubernetes_cluster attributes.
 run "customer_managed_storage_accepts_aks_automatic_upgrade_inputs" {
   command = plan
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8ncms-tls-test.vault.azure.net/secrets/n8ncms-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  override_resource {
+    target          = random_string.storage_suffix
+    override_during = plan
+    values = {
+      result = "abcdef"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_storage_container.existing
+    override_during = plan
+    values = {
+      id = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8ncms-n8n-rg/providers/Microsoft.Storage/storageAccounts/n8ncmsstabcdef/blobServices/default/containers/n8n-data"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_storage_account.existing
+    override_during = plan
+    values = {
+      id                    = "/subscriptions/22222222-2222-2222-2222-222222222222/resourceGroups/n8ncms-n8n-rg/providers/Microsoft.Storage/storageAccounts/n8ncmsstabcdef"
+      primary_blob_endpoint = "https://n8ncmsstabcdef.blob.core.windows.net/"
+    }
+  }
 
   variables {
     aks_automatic_upgrade_channel = "patch"

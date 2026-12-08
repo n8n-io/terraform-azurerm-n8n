@@ -694,6 +694,32 @@ run "rejects_aks_automatic_upgrade_channel_with_pinned_exact_patch" {
   ]
 }
 
+run "rejects_aks_automatic_upgrade_channel_stable_with_pinned_exact_patch" {
+  command = plan
+
+  variables {
+    aks_automatic_upgrade_channel = "stable"
+    aks_kubernetes_version        = "1.36.5"
+  }
+
+  expect_failures = [
+    var.aks_automatic_upgrade_channel,
+  ]
+}
+
+run "rejects_aks_automatic_upgrade_channel_rapid_with_pinned_exact_patch" {
+  command = plan
+
+  variables {
+    aks_automatic_upgrade_channel = "rapid"
+    aks_kubernetes_version        = "1.36.5"
+  }
+
+  expect_failures = [
+    var.aks_automatic_upgrade_channel,
+  ]
+}
+
 run "accepts_aks_node_image_channel_with_pinned_exact_patch" {
   command = plan
 

@@ -112,7 +112,7 @@ variable "aks_node_pools_follow_cluster_version" {
 # cross-variable rules (aks_kubernetes_version minor-alias requirement,
 # node-image/node_os_upgrade_channel coupling).
 variable "aks_automatic_upgrade_channel" {
-  description = "Passed through to the root module's aks_automatic_upgrade_channel. Null (the default) keeps today's behavior (no AKS auto-upgrade channel). See the root variable's description and docs/troubleshooting.md in the repository root before setting \"stable\" or \"rapid\": this example does not expose aks_kubernetes_version as its own input, so set `aks_kubernetes_version = \"<version>\"` in the module \"n8n\" block of main.tf."
+  description = "Passed through to the root module's aks_automatic_upgrade_channel. Null (the default) keeps today's behavior (no AKS auto-upgrade channel). \"patch\", \"stable\", and \"rapid\" require aks_kubernetes_version to be a minor alias such as \"1.36\", never an exact patch such as \"1.36.5\"; the root module's default, \"1.36\", already is one. This example does not expose aks_kubernetes_version as its own input, so to pin or raise it (for example after \"stable\" or \"rapid\" moves the cluster to a newer minor) set `aks_kubernetes_version = \"1.37\"`, using the cluster's running minor, in the module \"n8n\" block of main.tf. See the root variable's description and docs/troubleshooting.md in the repository root before setting \"stable\" or \"rapid\"."
   type        = string
   default     = null
 }
