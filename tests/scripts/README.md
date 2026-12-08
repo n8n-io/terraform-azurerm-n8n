@@ -378,10 +378,10 @@ file.
 | `BLOB_CONTAINER_NAME` | *(from `terraform output`)* | Expected Azure Blob container name, cross-checked against the main pod's Blob environment |
 | `N8N_API_KEY` | — | API key for API and workflow execution tests |
 | `LOAD_TEST` | `false` | Set to `true` to run the worker scaling test |
-| `LOAD_REQUESTS` | `20` | Webhook executions to fire during the load test (placeholder, uncalibrated for chart 2.0) |
-| `LOAD_CONCURRENCY` | `10` | Concurrent in-flight webhook calls |
-| `LOAD_SEED_JOBS` | `10` | Jobs queued in phase 1 to trigger the autoscaler (placeholder; see [Seed job calibration](#seed-job-calibration)) |
-| `LOAD_JOB_DURATION_SECS` | `5` | CPU burn per worker job (seconds, placeholder) |
+| `LOAD_REQUESTS` | `100` | Webhook executions to fire during the load test |
+| `LOAD_CONCURRENCY` | `20` | Concurrent in-flight webhook calls |
+| `LOAD_SEED_JOBS` | `40` | Jobs queued in phase 1 to trigger the autoscaler (see [Seed job calibration](#seed-job-calibration)) |
+| `LOAD_JOB_DURATION_SECS` | `15` | CPU burn per worker job (seconds) |
 | `SCALE_WAIT_SECS` | `240` | Seconds to wait for the autoscaler to react |
 
 **Priority:** `.env` values → environment variables → Terraform outputs
@@ -436,7 +436,9 @@ three poll cycles before the warning fires.
 
 ### Seed job calibration
 
-KEDA only scales when `bull:jobs:wait` exceeds `listLength × replicas`.
+The worker `ScaledObject` has two Redis list triggers, `bull:jobs:wait` and
+`bull:jobs:active`, each with `listLength = n8n_worker_keda_jobs_per_replica`
+(default 5). KEDA takes the larger desired replica count of the two.
 
 Chart 2.0 changed `queueMode.workerConcurrency`'s default to `null`
 (previously non-null) and checks it against `N8N_CONCURRENCY_PRODUCTION_LIMIT`
@@ -448,18 +450,18 @@ concurrency comes entirely from `N8N_CONCURRENCY_PRODUCTION_LIMIT`, i.e.
 `n8n_execution_concurrency_limit`, whose default is **100**, not the
 chart's former `workerConcurrency` default of 10. With the module's other
 defaults — `n8n_worker_keda_min_replicas = 1` (the floor) and
-`n8n_worker_keda_jobs_per_replica = 5` (the per-replica wait-queue
-target) — the cluster runs `1 × 100 = 100` jobs concurrently, so a seed
-that builds queue depth would have to exceed `1 × 5 = 5` waiting jobs
-*and* the 100 in-flight slots: about **105 jobs**.
+`n8n_worker_keda_jobs_per_replica = 5` — the cluster runs `1 × 100 = 100`
+jobs concurrently, so the wait queue barely builds and the **active**
+trigger is the one that fires: it asks for more workers as soon as more
+than `1 × 5 = 5` jobs are active at a poll.
 
-The current defaults (`LOAD_REQUESTS=20`, `LOAD_SEED_JOBS=10`,
-`LOAD_JOB_DURATION_SECS=5`) are deliberately low **placeholders**, not
-calibrated for chart 2.0. At these values the queue will not build and the
-script's scale-up assertion warns harmlessly. To exercise the autoscaler
-either raise the values to the floor above or lower
-`n8n_execution_concurrency_limit` and `n8n_worker_keda_jobs_per_replica`
-for the test, then pick real defaults.
+The defaults (`LOAD_SEED_JOBS=40`, `LOAD_JOB_DURATION_SECS=15`) aim to keep
+well above 5 jobs active across KEDA's 15-second polling interval. They are
+starting values, not a live calibration: submitted jobs are not all active
+at the moment the HPA samples, and the HPA's own sync interval and scaling
+policies apply on top. If the scale-up assertion warns, send more or longer
+jobs, or lower `n8n_worker_keda_jobs_per_replica` for the test. A higher
+target needs more active jobs per replica before KEDA scales, not fewer.
 
 ## Running against a remote deployment
 

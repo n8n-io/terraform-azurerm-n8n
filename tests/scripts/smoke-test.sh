@@ -134,21 +134,24 @@ WORKER_MIN=1
 WEBHOOK_MIN=2
 
 # Multi-main optional load-test settings — no-ops unless LOAD_TEST=true.
-# PLACEHOLDER DEFAULTS, deliberately low and NOT calibrated for chart 2.0.
-# This module never sets `queueMode.workerConcurrency` (the chart still
-# renders it as a `--concurrency` flag when non-null, but defaults to
-# `null`); each worker's concurrency now comes entirely from
-# `N8N_CONCURRENCY_PRODUCTION_LIMIT` (`n8n_execution_concurrency_limit`,
-# default 100, not 10), so the in-flight ceiling is far above these seed
-# counts and the queue depth KEDA scales on may never accumulate. The
-# autoscaler-scale-up assertion then warns harmlessly. Raise the values
-# (or lower `n8n_execution_concurrency_limit`) once recalibrated; see
-# tests/scripts/README.md's "Worker scaling test" section.
+# The worker ScaledObject has two triggers, bull:jobs:wait and
+# bull:jobs:active, each targeting `n8n_worker_keda_jobs_per_replica` (5)
+# jobs per replica, and KEDA takes the larger result. Each worker runs up to
+# `n8n_execution_concurrency_limit` (default 100) jobs at once, so seed jobs
+# rarely wait; the active trigger is the one that fires. `LOAD_SEED_JOBS=40`
+# jobs that each burn CPU for `LOAD_JOB_DURATION_SECS=15` keep many jobs
+# active for a while, well above 5 per replica at the default floor of 1,
+# so KEDA should ask for more workers. These are starting values, not a live
+# calibration: submitted jobs are not all active at the moment the HPA
+# samples. If the scale-up assertion warns, send more or longer jobs, or
+# lower `n8n_worker_keda_jobs_per_replica` for the test (a higher target
+# needs more active jobs per replica, not fewer). See tests/scripts/README.md's
+# "Seed job calibration".
 LOAD_TEST="${LOAD_TEST:-false}"
-LOAD_REQUESTS="${LOAD_REQUESTS:-20}"
-LOAD_CONCURRENCY="${LOAD_CONCURRENCY:-10}"
-LOAD_SEED_JOBS="${LOAD_SEED_JOBS:-10}"      # phase 1: jobs queued to trigger the autoscaler (see comment above)
-LOAD_JOB_DURATION_SECS="${LOAD_JOB_DURATION_SECS:-5}"
+LOAD_REQUESTS="${LOAD_REQUESTS:-100}"
+LOAD_CONCURRENCY="${LOAD_CONCURRENCY:-20}"
+LOAD_SEED_JOBS="${LOAD_SEED_JOBS:-40}"      # phase 1: jobs queued to trigger the autoscaler (see comment above)
+LOAD_JOB_DURATION_SECS="${LOAD_JOB_DURATION_SECS:-15}"
 SCALE_WAIT_SECS="${SCALE_WAIT_SECS:-240}"
 
 # Set to "true" to leave the Python Code node out of the workflow execution

@@ -25,7 +25,7 @@ Optional controls set the OTLP headers, service name, sample rate, node spans, o
 
 The module applies the same `N8N_OTEL_*` variables to main, worker, and webhook processes. This is required in queue mode so worker spans retain their parent context.
 
-`n8n_otel_exporter_otlp_headers` is sensitive in Terraform. The value is still rendered as a literal environment variable, stored in Terraform state, and visible to principals that can inspect pod environments. Restrict access to state and the n8n namespace. Prefer a collector that accepts workload identity or network-level authentication when possible.
+`n8n_otel_exporter_otlp_headers` is sensitive in Terraform. The value is still stored in Terraform state. In the cluster, the module keeps it in the module-owned Kubernetes Secret `n8n-env-secret`, and the pods read it through a `secretKeyRef`, so it never lands in the chart's env ConfigMaps. Restrict access to state and to Secrets in the n8n namespace. Prefer a collector that accepts workload identity or network-level authentication when possible.
 
 Supplying tuning inputs while `n8n_otel_enabled = false` emits a plan diagnostic and renders no OpenTelemetry environment variables.
 
@@ -62,7 +62,7 @@ n8n_log_streaming_destinations = [
 
 The module removes absent optional fields, JSON-encodes the destinations, and renders `N8N_LOG_STREAMING_MANAGED_BY_ENV=true` and `N8N_LOG_STREAMING_DESTINATIONS` on every n8n process.
 
-The destination list is sensitive because webhook headers, syslog TLS material, and Sentry DSNs can contain credentials. The JSON still remains in Terraform state and pod environments. Store state securely and limit Kubernetes read access.
+The destination list is sensitive because webhook headers, syslog TLS material, and Sentry DSNs can contain credentials. The JSON still remains in Terraform state. In the cluster, it lives in the module-owned Kubernetes Secret `n8n-env-secret` and reaches the pods through a `secretKeyRef`, never the chart's env ConfigMaps. Store state securely and limit Kubernetes Secret read access.
 
 When environment management is false, no log-streaming environment variables are rendered and the UI remains authoritative. Supplying destinations while the switch is false emits a plan diagnostic.
 

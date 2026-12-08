@@ -61,7 +61,7 @@ The module SHALL consume a caller-supplied Key Vault certificate secret URI and 
 
 The module SHALL advertise `N8N_EDITOR_BASE_URL` as `https://<n8n_domain>` and SHALL expose nullable `n8n_webhook_url` for the advertised webhook base URL. Null SHALL retain `https://<n8n_domain>` as the webhook URL. A supplied override SHALL be an absolute HTTPS base URL with a host and no embedded credentials, whitespace, query, or fragment; an optional port SHALL be valid. Valid supplied paths and trailing slashes SHALL be preserved.
 
-All main, worker, and webhook application containers SHALL receive exactly one current `N8N_WEBHOOK_URL` and one `N8N_EDITOR_BASE_URL` with the selected values. The module SHALL retain its current-name convention without emitting deprecated `WEBHOOK_URL`. Editor identity, internal service protocol/port, and `N8N_HOST` SHALL remain independent of the webhook override. All three URL environment names SHALL remain reserved from `n8n_extra_env`.
+All main, worker, and webhook application containers SHALL receive exactly one current `N8N_WEBHOOK_URL` and one `N8N_EDITOR_BASE_URL` with the selected values, set through the chart's `webhook.url` and `editor.url` values. The module SHALL emit the deprecated `WEBHOOK_URL` only for an `n8n_image_tag` older than 2.30.0. Editor identity and the internal service port SHALL remain independent of the webhook override. `N8N_WEBHOOK_URL`, `N8N_EDITOR_BASE_URL` and `WEBHOOK_URL` SHALL remain reserved from `n8n_extra_env`; `N8N_HOST` is not module-owned and is not reserved.
 
 #### Scenario: Keep a common public base URL
 - **WHEN** `n8n_domain = "n8n.example.com"` and the webhook override is null

@@ -79,7 +79,7 @@ Compatibility credentials are explicit opt-ins:
 - `azure_blob_account_key` uses the managed account name and key.
 - `azure_blob_endpoint` overrides the Blob endpoint for a custom or sovereign endpoint.
 
-These inputs are sensitive in Terraform, but their rendered environment values remain in Terraform state and in the pod environment. Restrict access to both.
+These inputs are sensitive in Terraform, but their values remain in Terraform state. While an Azure storage mode is active or retained, the module stores the connection string or account key in the module-owned Kubernetes Secret `n8n-env-secret`, and the pods read it from there through a `secretKeyRef`, so it never lands in the chart's env ConfigMaps. Restrict access to state and to Secrets in the n8n namespace.
 
 Endpoint support does not certify the whole module for Azure Government, Azure China, or another sovereign environment. Validate AzureRM resource availability, DNS zone suffixes, AKS features, and n8n behavior separately.
 

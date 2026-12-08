@@ -45,13 +45,15 @@ values derive from.
 Chart `1.14.0` and earlier rendered `database.ssl.enabled` into an
 environment variable named `DB_POSTGRESDB_SSL`, but n8n only reads
 `DB_POSTGRESDB_SSL_ENABLED`
-([n8n-io/n8n-hosting#175](https://github.com/n8n-io/n8n-hosting/pull/175)).
-Until chart 2.0 this module worked around the bug by setting
+([n8n-io/n8n-hosting#175](https://github.com/n8n-io/n8n-hosting/pull/175),
+released in chart `1.15.0`). This module worked around the bug by setting
 `DB_POSTGRESDB_SSL_ENABLED=true` itself through `config.extraEnv`
 (`locals.tf`'s `n8n_postgres_ssl_enabled_env`) whenever the effective
-`ssl_mode` was not `disable`. Chart 2.0 includes the upstream fix, so the
-chart now sets `DB_POSTGRESDB_SSL_ENABLED` itself from `database.ssl.enabled`
-and this module's workaround has been removed; see `docs/upgrading-n8n.md`.
+`ssl_mode` was not `disable`, and from module `0.2.0` only for charts that
+predate the fix. Every chart this module accepts now (major `2` or higher)
+includes the fix and sets `DB_POSTGRESDB_SSL_ENABLED` itself from
+`database.ssl.enabled`, so the workaround has been removed; see
+`docs/upgrading-n8n.md`.
 
 How the chart bug affected each mode before the chart-side fix:
 

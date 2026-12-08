@@ -666,7 +666,7 @@ done
 
 echo "PASS: pod DNS configuration is identical on all three pod families with no null fields, and is omitted by default"
 
-echo "== Verify worker-only environment manifests (queueMode.workerExtraEnv) =="
+echo "== Verify worker-only environment manifests (env.worker) =="
 
 jq -e '.data.N8N_WORKER_ONLY_SETTING == "worker-only"' "$tmp/worker-extra-env-configmap-worker.json" >/dev/null \
   || { echo "FAIL: the worker ConfigMap must carry N8N_WORKER_ONLY_SETTING from n8n_worker_extra_env" >&2; exit 1; }

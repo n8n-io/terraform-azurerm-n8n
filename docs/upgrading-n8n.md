@@ -339,12 +339,11 @@ roll.
 chart (appVersion `3.4.1`). With `n8n_image_tag = null` (most deployments),
 this upgrade also moves the running application from n8n 2.x to n8n 3.x.
 `n8n_chart_version` rejects any chart `1.x` and any `2.0.0-rc.N` candidate
-at plan time now; only the `1.11.0`-based `examples/worker-pools` preview
-chart is exempt, since it predates chart 2.0 entirely. Only stable chart
-versions reject a readable `n8n_image_tag` below n8n `3.0`; chart
-prereleases bypass this precondition. Chart 2.x configures task runners the
-way n8n 3.x expects, and an n8n 2.x main stops at startup with a missing
-runner token.
+at plan time now, prereleases included, so the `1.11.0`-based
+`examples/worker-pools` preview chart is rejected too. Every accepted chart,
+prereleases included, also rejects a readable `n8n_image_tag` below n8n
+`3.0`: chart 2.x configures task runners the way n8n 3.x expects, and an
+n8n 2.x main stops at startup with a missing runner token.
 
 **n8n 3.0's database migration is one-way.** Before you apply:
 
@@ -468,7 +467,27 @@ where chart `1.x` silently let a second entry win.
   chart sets `N8N_PORT` from `service.port` itself and never sets
   `N8N_HOST` or `N8N_PROTOCOL`. A Secret that still carries the other three
   keeps working — the chart ignores the extra keys — so there is nothing
-  to migrate on an existing Secret.
+  to migrate on an existing Secret. Do not remove the three keys until the
+  upgrade is complete and you no longer need to roll back to chart 1.x:
+  chart 1.x pods read them through non-optional `secretKeyRef`s, so a 1.x
+  pod that starts mid-rollout (the old ReplicaSet replacing an evicted
+  pod) or after a rollback would stay in `CreateContainerConfigError`.
+  The module-managed `n8n-encryption-secret` keeps writing all three with
+  their previous values for one release for the same reason.
+- **Credential-bearing values move into a module-owned Secret.** Chart 2.0
+  writes every literal env map value into a ConfigMap. So that the Azure
+  Blob connection string or account key, the OTLP headers and the
+  log-streaming destinations JSON never land there, the module stores
+  whichever of them is in effect in a new Secret, `n8n-env-secret`
+  (`kubernetes_secret_v1.n8n_env`), and references each from `env.shared`
+  through an optional `secretKeyRef`. The plan shows that Secret as one new
+  resource on every deployment: it is always created, and stays empty when
+  none of those inputs is set. A `checksum/env-secret` pod annotation rolls
+  the pods whenever its content changes. The references are optional so
+  that a pod still running the previous template, after you clear one of
+  these inputs or roll back, starts without that variable rather than
+  failing with `CreateContainerConfigError`. The values remain in
+  Terraform state, as they did before.
 - **Public URLs come from `editor.url` / `webhook.url`, not `N8N_HOST` /
   `N8N_PROTOCOL`.** `n8n.tf` sets both values explicitly from `n8n_domain`
   and `n8n_webhook_url`, so n8n's public editor and webhook URLs no longer

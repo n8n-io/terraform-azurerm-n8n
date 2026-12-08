@@ -912,7 +912,25 @@ Every n8n pod restarts once on this upgrade regardless of whether any map
 value actually changes. Literal values no longer expand `$(VAR)`
 references (Kubernetes only expands those inside explicit `env[].value`
 entries) and become readable from ConfigMaps in the n8n namespace by
-anyone who can read them there.
+anyone who can read them there. The four credential-bearing values (Azure
+Blob connection string or account key, OTLP headers, log-streaming
+destinations JSON) are the exception: `locals.tf`'s
+`local.n8n_secret_env_names` selects whichever is in effect,
+`kubernetes_secret_v1.n8n_env` (`n8n-env-secret`) holds them, and
+`env.shared` carries a `secretKeyRef` for each, which the chart renders into
+the container env list, never a ConfigMap. Each name is selected by exactly
+the condition that used to render its literal; the predicates read
+sensitive inputs, so each is unwrapped with `nonsensitive()`. The Secret
+has no `count` on purpose: whether a sensitive input is null can be unknown
+at plan time (a credential another resource creates in the same apply), and
+a Secret that vanished with the last input would break the previous Helm
+revision on rollback. The references carry `optional = true` because
+Terraform rewrites the Secret before the Helm release, so a cleared key is
+gone before the Deployment drops its reference. A `checksum/env-secret` pod annotation rolls
+the pods on a content change, since the chart's own `checksum/config`
+covers only its ConfigMaps. `check-n8n-chart.sh`'s `secret_env` fixture
+feeds marker strings through all three inputs and fails if any appears in
+the rendered chart.
 
 **`n8n_worker_concurrency` is a removed tombstone**, validated null-only
 like `n8n_available_binary_data_modes` before it. This module never sets
@@ -951,7 +969,13 @@ require a Secret with `N8N_ENCRYPTION_KEY`, `N8N_HOST`, `N8N_PORT`, and
 chart reads only `N8N_ENCRYPTION_KEY` from it (or
 `N8N_ENCRYPTION_KEY_FILE`, which this module does not use); a Secret that
 still carries the other three keeps working, since the chart ignores keys
-it does not read by name.
+it does not read by name. The module-managed `n8n-encryption-secret` still
+writes all three with their chart 1.x values for one release (same as
+terraform-aws-n8n): chart 1.x pods read them through non-optional
+`secretKeyRef`s, so without them a 1.x pod that starts mid-rollout, after
+an `n8n_helm_atomic` rollback, or after a manual `helm rollback` stays in
+`CreateContainerConfigError`. Remove them once rolling back to chart 1.x is
+no longer supported.
 
 **`n8n_postgres_ssl_enabled_env` is removed.** It worked around
 n8n-hosting#175 — the chart rendering `DB_POSTGRESDB_SSL`, a key n8n never

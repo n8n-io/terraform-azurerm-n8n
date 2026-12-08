@@ -22,8 +22,8 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   before you apply. `n8n_chart_version` now rejects any chart major below
   `2` unconditionally (a prerelease version is not exempt) and any
   `2.0.0-rc.N` candidate, at plan time, and `helm_release.n8n` gains a
-  precondition rejecting a readable `n8n_image_tag` below n8n `3.0` on a
-  stable chart (chart 2.x configures task runners the way n8n 3.x expects,
+  precondition rejecting a readable `n8n_image_tag` below n8n `3.0` on
+  every accepted chart, prereleases included (chart 2.x configures task runners the way n8n 3.x expects,
   and an n8n 2.x main stops at startup with a missing runner token).
   - **`n8n_worker_pools` deployments cannot adopt this release.** The
     previously-working `1.11.0`-based `examples/worker-pools` preview chart
@@ -44,6 +44,18 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
     values no longer expand `$(VAR)` references (Kubernetes only expands
     those inside explicit `env[].value` entries) and become readable from
     ConfigMaps in the n8n namespace.
+  - Credential-bearing values stay out of those ConfigMaps. The Azure Blob
+    connection string or account key (`azure_blob_connection_string` /
+    `azure_blob_account_key`), the OTLP headers
+    (`n8n_otel_exporter_otlp_headers`) and the log-streaming destinations
+    JSON (`n8n_log_streaming_destinations`) are stored in a new
+    module-owned Secret, `n8n-env-secret`
+    (`kubernetes_secret_v1.n8n_env`), and reach every n8n container through
+    an optional `secretKeyRef`. The Secret is always created (empty when
+    none of those inputs is in effect), so every existing deployment plans
+    one new resource, and a `checksum/env-secret` pod annotation rolls the
+    pods when its content changes. The values still reside in Terraform state, as
+    before.
   - `n8n_extra_env` / `n8n_worker_extra_env` reject more names: chart 2.0
     fails its own render on a collision with a name it computes itself,
     where chart `1.x` silently let a second entry win.
@@ -68,7 +80,12 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
     now needs only `N8N_ENCRYPTION_KEY`; the chart's own `existingSecret`
     no longer reads `N8N_HOST`, `N8N_PORT`, or `N8N_PROTOCOL` from it. A
     Secret that still carries those three keeps working — the chart
-    ignores them.
+    ignores them. Keep them until the upgrade is complete: chart 1.x pods
+    that start during the rollout or after a rollback still read them. The
+    module-managed Secret (`n8n-encryption-secret`) keeps writing all three,
+    with their previous values, for the same reason (same as
+    terraform-aws-n8n); they will be removed once rolling back to chart 1.x
+    is no longer supported.
   - n8n's public URLs are now set explicitly from `editor.url` and
     `webhook.url` (`n8n_domain` / `n8n_webhook_url`). `N8N_HOST` and
     `N8N_PROTOCOL` are dropped from `local.n8n_managed_env_names`, because
