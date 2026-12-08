@@ -292,7 +292,7 @@ the Deployment spec's `.value` field.
 | App Gateway public IP reachable | TCP/443 listener responds on the static public IP |
 | HTTPS reachability | `/healthz/readiness` (or `/healthz` on older n8n) returns HTTP 200 over the App Gateway listener — works via DNS or `--resolve` to `APPGW_PUBLIC_IP` when the parent zone isn't delegated yet |
 | HTTP → HTTPS redirect | Port 80 redirects to 443 (the chart sets `appgw.ingress.kubernetes.io/ssl-redirect = "true"` on the n8n Ingress) |
-| Webhook route ownership | Every prefix in `n8n_webhook_path_prefixes` (`/webhook`, `/webhook-waiting`, `/form`, `/form-waiting`, `/mcp`) routes to the webhook-processor Service ahead of the `/` catch-all, which routes to the main Service — skipped (with guidance) when `create_ingress = false` |
+| Webhook route ownership | Every prefix in `n8n_webhook_path_prefixes` (`/webhook`, `/webhook-waiting`, `/form`, `/form-waiting`, `/mcp`, `/webhook-waiting-slack`, `/webhook-waiting-telegram`) routes to the webhook-processor Service ahead of the `/` catch-all, which routes to the main Service — skipped (with guidance) when `create_ingress = false` |
 | API connectivity (if API key set) | `/api/v1/workflows?limit=1` responds with HTTP 200 |
 | Workflow execution (if API key set) | Creates a webhook → set workflow, fires it through the App Gateway listener, confirms a `success` execution status, deletes it |
 | n8n license validity | `n8n license:info` exec'd inside a Ready main pod surfaces the active license tier (no API key needed) |

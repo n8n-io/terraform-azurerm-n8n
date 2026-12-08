@@ -169,6 +169,32 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   now the only way to turn pruning off.
   ([#97](https://github.com/n8n-io/terraform-azurerm-n8n/issues/97))
 
+### Fixed
+
+- `n8n_webhook_path_prefixes` now includes `/webhook-waiting-slack` and
+  `/webhook-waiting-telegram`, the paths n8n 2.32.0 and later serves the
+  Slack and Telegram human-in-the-loop callbacks on. The fix matters for
+  callers that build their own ingress (`create_ingress = false`) with a
+  controller that matches whole path elements (NGINX `Prefix`, Gateway API
+  `PathPrefix`): `/webhook-waiting` does not match either callback there. A
+  `/` catch-all sent both callbacks to the main pods, where production
+  webhooks are disabled. Without a catch-all, neither callback had a route.
+  The module-managed AGIC Ingress is not affected: AGIC renders `Prefix` as a
+  string-prefix pattern, so `/webhook*` already sent both callbacks to the
+  webhook processors. The module-managed Ingress lists the two paths anyway,
+  so it matches the output. A resumed Slack or Telegram execution was not
+  tested on a live deployment.
+
+  The next apply updates the Kubernetes Ingress in place and adds two path
+  rules per host (`n8n_domain` and every `n8n_additional_domains` entry), which
+  AGIC then reconciles onto the Application Gateway. Routing does not change.
+  Nothing is replaced. The two entries are appended to the list, so existing
+  positions do not change. The list grows from five entries to seven, so a
+  caller that asserts its exact length needs that assertion updated. An
+  Ingress you own that iterates the output picks up both paths on the next
+  apply. One that hardcodes the prefixes needs both paths added by hand when
+  its controller matches whole path elements.
+
 ## [0.2.0] - 2026-11-12
 
 This release adds opt-in AKS network, identity, and Key Vault controls,

@@ -3265,7 +3265,7 @@ variable "n8n_webhook_url" {
 }
 
 variable "n8n_additional_domains" {
-  description = "Additional fully-qualified hostnames routed by the module-managed Ingress. Names are normalized to lowercase and receive the same five webhook routes plus the main catch-all as n8n_domain. n8n_domain remains canonical for the editor URL, and supplies the default N8N_WEBHOOK_URL unless n8n_webhook_url overrides it. The supplied Key Vault certificate must cover every name."
+  description = "Additional fully-qualified hostnames routed by the module-managed Ingress. Names are normalized to lowercase and receive the same seven webhook routes (five prefix families plus the Slack and Telegram callback paths) plus the main catch-all as n8n_domain. n8n_domain remains canonical for the editor URL, and supplies the default N8N_WEBHOOK_URL unless n8n_webhook_url overrides it. The supplied Key Vault certificate must cover every name."
   type        = list(string)
   default     = []
   nullable    = false

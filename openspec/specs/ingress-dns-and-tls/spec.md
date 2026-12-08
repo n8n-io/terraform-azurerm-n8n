@@ -12,7 +12,7 @@ The module SHALL create a WAF_v2 Application Gateway and AGIC-managed Ingress by
 - **THEN** the Application Gateway SHALL use a private frontend address and the module SHALL not require a public IP address
 
 ### Requirement: Complete n8n routing
-Every module-managed host SHALL route `/webhook`, `/webhook-waiting`, `/form`, `/form-waiting`, and `/mcp` to webhook processors before routing `/` to main pods.
+Every module-managed host SHALL route `/webhook`, `/webhook-waiting`, `/form`, `/form-waiting`, `/mcp`, `/webhook-waiting-slack`, and `/webhook-waiting-telegram` to webhook processors before routing `/` to main pods.
 
 #### Scenario: Route a waiting webhook
 - **WHEN** a request for `/webhook-waiting/...` reaches any configured host

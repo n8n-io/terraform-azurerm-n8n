@@ -79,8 +79,15 @@ Use the `n8n_test_webhook_path_prefixes` and `n8n_webhook_path_prefixes` module 
 Route, in this order, for every host in `n8n_domain` and `n8n_additional_domains`:
 
 1. Every prefix in `n8n_test_webhook_path_prefixes` (editor test mode: `/webhook-test`, `/form-test`, `/mcp-test`) to `n8n_service_name` (the main Service).
-2. Every prefix in `n8n_webhook_path_prefixes` (production webhooks: `/webhook`, `/webhook-waiting`, `/form`, `/form-waiting`, `/mcp`) to `n8n_webhook_service_name` (the webhook-processor Service).
+2. Every prefix in `n8n_webhook_path_prefixes` (production webhooks: `/webhook`, `/webhook-waiting`, `/form`, `/form-waiting`, `/mcp`, `/webhook-waiting-slack`, `/webhook-waiting-telegram`) to `n8n_webhook_service_name` (the webhook-processor Service).
 3. `/` (catch-all) to `n8n_service_name`.
+
+`/webhook-waiting-slack` and `/webhook-waiting-telegram` are the fixed paths n8n serves the Slack and Telegram human-in-the-loop callbacks on (n8n 2.32.0 and later). They are separate paths, not sub-paths of `/webhook-waiting`. What happens to them without their own rules depends on how the controller matches a prefix:
+
+- A controller that matches whole path elements (Kubernetes `Prefix` on NGINX, Gateway API `PathPrefix`) does not match either callback with `/webhook-waiting`. With a `/` catch-all, both callbacks reach the main pods, where production webhooks are disabled, and the waiting execution never resumes. Without a catch-all, the controller finds no route for them.
+- A controller that matches string prefixes, such as AGIC (`/webhook*`) or an Istio `VirtualService` `prefix` match, already sends both callbacks to the rule for `/webhook` or `/webhook-waiting`.
+
+Iterate over the output rather than hardcoding the list, so every controller gets an explicit rule for each path.
 
 The order matters for AGIC. AGIC renders `Prefix`-typed rules as string-prefix patterns that Application Gateway evaluates in declared order, so `/webhook*` also matches `/webhook-test`. Declaring the test-mode rules first keeps `/webhook-test` on the main Service. Controllers that implement Kubernetes `Prefix` or Gateway API `PathPrefix` matching by whole path segment, and prefer the longest match, do not have this problem, but the declared order above is correct for them too. See [`examples/customer-managed-cluster/ingress.tf`](../examples/customer-managed-cluster/ingress.tf) and [`examples/customer-managed-everything/ingress.tf`](../examples/customer-managed-everything/ingress.tf) for a caller-owned AGIC Ingress that reproduces this ordering, and [`examples/split-ingress/`](../examples/split-ingress/) for a public webhook-only gateway paired with a private admin gateway.
 

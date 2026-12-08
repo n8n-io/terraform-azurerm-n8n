@@ -223,7 +223,7 @@ output "n8n_service_port" {
 }
 
 output "n8n_webhook_path_prefixes" {
-  description = "Complete path-prefix set caller-owned ingress must route to n8n_webhook_service_name before its main-service catch-all."
+  description = "Complete path-prefix set caller-owned ingress must route to n8n_webhook_service_name before its main-service catch-all. The main pods run with production webhooks disabled and serve none of these, so a request that reaches them never runs a workflow: /webhook, /webhook-waiting, /form, /form-waiting, /mcp, and the Slack and Telegram human-in-the-loop callbacks /webhook-waiting-slack and /webhook-waiting-telegram. The two callbacks are separate paths, not sub-paths of /webhook-waiting. With whole-path-element matching, /webhook-waiting does not match either callback, so such a controller needs a rule for each."
   value       = local.n8n_webhook_path_prefixes
 
   depends_on = [helm_release.n8n]

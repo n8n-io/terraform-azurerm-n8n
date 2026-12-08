@@ -126,12 +126,34 @@ locals {
   n8n_main_multi_enabled              = var.n8n_main_hpa_min_replicas > 1
   n8n_main_hpa_effective_max_replicas = local.n8n_main_multi_enabled ? var.n8n_main_hpa_max_replicas : 1
 
+  # Paths that must reach the webhook processors rather than the mains: the
+  # five endpoint families n8n disables on the main pods when production
+  # webhooks are off (packages/cli/src/abstract-server.ts, the
+  # `if (this.webhooksEnabled)` block), plus two fixed callback paths.
+  #
+  # The Slack and Telegram human-in-the-loop callbacks are NOT sub-paths of
+  # /webhook-waiting. The same block registers them by appending a suffix to the
+  # endpoint name with no slash (-slack and -telegram,
+  # packages/core/src/utils/hitl-callback-reference.ts), from n8n 2.32.0, giving
+  # /webhook-waiting-slack and /webhook-waiting-telegram. A Prefix rule for
+  # /webhook-waiting matches whole path elements only on controllers such as
+  # NGINX and Gateway API, so a caller-owned ingress needs each path
+  # (#94). AGIC renders Prefix as a string-prefix pattern, so the module-managed
+  # Application Gateway already matched them through /webhook*; they are listed
+  # anyway so the output and the Ingress agree.
+  #
+  # When bumping the n8n chart or image, re-read the whole block for new routes.
+  # Nothing automated compares this list to n8n. Append new entries at the end:
+  # the list is exposed as an output, so reordering moves entries a caller may
+  # read by position.
   n8n_webhook_path_prefixes = [
     "/webhook",
     "/webhook-waiting",
     "/form",
     "/form-waiting",
     "/mcp",
+    "/webhook-waiting-slack",
+    "/webhook-waiting-telegram",
   ]
 
   # Editor test-mode endpoints are served by main pods only. AGIC renders a
