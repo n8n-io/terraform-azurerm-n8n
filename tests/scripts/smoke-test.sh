@@ -32,9 +32,10 @@
 #   5.  Application version: `n8n --version` agrees across main, worker,
 #       and webhook-processor pods (catches a half-finished rollout).
 #   6.  Leader election: multi-main expects `N8N_MULTI_MAIN_SETUP_ENABLED=true`
-#       on main pods plus leadership activity in main logs; single-main
-#       expects the flag unset/false and skips the log check (single-main
-#       runs no Redis leader election).
+#       on main pods, a leader key held in Redis (read from inside a main
+#       pod), and no conflict or renewal-failure diagnostics in main logs;
+#       single-main expects the flag unset/false and skips the leader checks
+#       (single-main runs no Redis leader election).
 #   7.  Task runner sidecar present + connected to the broker on worker
 #       pods (warning when task runners are disabled).
 #   8.  KEDA `TriggerAuthentication` `n8n-redis-keda-auth` present in the
@@ -410,7 +411,7 @@ check_leader_logs() {
     info "$label: historical leader-role activity (not proof of a unique current leader)"
     while IFS= read -r line; do info "$line"; done <<< "$activity"
   else
-    skip "$label: no explicit leader-role activity in captured logs; leader uniqueness is unverified"
+    skip "$label: no leader-role line in captured logs (the Redis leader key read is the positive signal; this window only holds recent logs)"
   fi
 }
 
@@ -452,9 +453,199 @@ convert_entra_kubeconfig() {
   KUBECONFIG="$kubeconfig_file" kubelogin convert-kubeconfig -l azurecli &>/dev/null
 }
 
+# Multi-main leader probe (#96, ported from terraform-aws-n8n #221). n8n keeps
+# the current leader in one Redis key,
+# "<N8N_REDIS_KEY_PREFIX>:main_instance_leader" (prefix default "n8n"),
+# holding the leader's host ID with a 10s TTL that the leader renews every 3s
+# (packages/cli/src/scaling/leader-election-client.ts; the prefix comes from
+# packages/@n8n/config/src/configs/redis.config.ts). AWS verified the key
+# on n8n 2.43.5 to 3.4.1, the appVersions of charts 1.16.0 and 2.0.0; the
+# same key is in n8n@2.19.0 and n8n@2.39.6. The key name
+# is an n8n internal, not a public contract: if n8n renames it, this check
+# reports "no leader key observed", not a false pass.
+#
+# Redis is usually not reachable from where this script runs (a private
+# endpoint on the module-managed path), so the probe runs
+# inside the n8n-main container with the node binary n8n itself runs on, and
+# reads the same QUEUE_BULL_REDIS_* settings n8n reads
+# (packages/@n8n/config/src/configs/scaling-mode.config.ts), parsed the same
+# way (decorators.ts). The password is read from the container's env inside
+# the pod, is not part of this script text, and never reaches the machine
+# running this script or its output. Certificate
+# verification is always on, even when QUEUE_BULL_REDIS_TLS_VALIDATE_CERTIFICATE
+# is false, and a TLS failure never falls back to plaintext. Cluster mode and
+# *_FILE settings are reported as unverified rather than half-supported.
+#
+# It prints exactly one line: "ok <host ID>", "ok-hidden" (key present, value
+# not safe to print), "empty" (key missing, or an empty string, which cannot
+# name a leader), or "unverified <category>". It never prints
+# Redis replies or error text, because warn/info below use echo -e.
+# read -d '' rather than $(cat <<'JS'): bash 3.2, the macOS system bash,
+# misparses a here-doc inside $( ) when the body has unbalanced quotes or
+# parentheses. read returns 1 at end of input, hence || true under set -e.
+read -r -d '' LEADER_PROBE_JS <<'JS' || true
+const net = require("net");
+const tls = require("tls");
+const env = process.env;
+let done = false;
+let sock = null;
+function finish(line) {
+  if (done) return;
+  done = true;
+  if (sock) sock.destroy();
+  process.stdout.write(line + "\n", () => process.exit(0));
+}
+setTimeout(() => finish("unverified timeout"), 5000);
+// n8n's own parsing: strings are trimmed and lose one pair of surrounding
+// quotes; a blank or non-numeric number keeps the default; a boolean is
+// true only for "true" or "1".
+const str = (name, def) => (name in env ? String(env[name]).trim().replace(/^(['"])(.*)\1$/, "$2") : def);
+const num = (name, def) => {
+  if (!(name in env) || str(name, "").trim() === "") return def;
+  const n = Number(env[name]);
+  return Number.isNaN(n) ? def : n;
+};
+const bool = (name) => ["true", "1"].includes(String(env[name] ?? "").toLowerCase());
+if (Object.keys(env).some((k) => /^(QUEUE_BULL_REDIS_|N8N_REDIS_KEY_PREFIX).*_FILE$/.test(k) && env[k])) {
+  finish("unverified file-config");
+} else if (str("QUEUE_BULL_REDIS_CLUSTER_NODES", "").split(",").some((n) => n.trim() !== "")) {
+  finish("unverified cluster-mode");
+} else {
+  probe();
+}
+function probe() {
+  const host = str("QUEUE_BULL_REDIS_HOST", "localhost");
+  const port = num("QUEUE_BULL_REDIS_PORT", 6379);
+  const db = num("QUEUE_BULL_REDIS_DB", 0);
+  const user = str("QUEUE_BULL_REDIS_USERNAME", "");
+  const pass = str("QUEUE_BULL_REDIS_PASSWORD", "");
+  const sni = str("QUEUE_BULL_REDIS_TLS_SERVERNAME", "");
+  const key = str("N8N_REDIS_KEY_PREFIX", "n8n") + ":main_instance_leader";
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || !Number.isInteger(db) || db < 0) {
+    return finish("unverified config-invalid");
+  }
+  const useTls = bool("QUEUE_BULL_REDIS_TLS");
+  const steps = [];
+  if (pass) steps.push({ cmd: user ? ["AUTH", user, pass] : ["AUTH", pass], fail: "auth-denied" });
+  if (db !== 0) steps.push({ cmd: ["SELECT", String(db)], fail: "select-failed" });
+  steps.push({ cmd: ["GET", key], get: true });
+  let secure = !useTls;
+  let buf = Buffer.alloc(0);
+  const send = () => {
+    const args = steps[0].cmd;
+    let out = "*" + args.length + "\r\n";
+    for (const a of args) out += "$" + Buffer.byteLength(a) + "\r\n" + a + "\r\n";
+    sock.write(out);
+  };
+  // One RESP reply from the front of buf, or null while it is incomplete.
+  const parse = () => {
+    const eol = buf.indexOf("\r\n");
+    if (eol < 0) return null;
+    const type = String.fromCharCode(buf[0]);
+    const head = buf.subarray(1, eol).toString("latin1");
+    if (type === "+" || type === "-" || type === ":") return { type, text: head, size: eol + 2 };
+    if (type !== "$" || !/^(-1|0|[1-9][0-9]*)$/.test(head)) return { type: "?", size: eol + 2 };
+    const len = Number(head);
+    if (len === -1) return { type: "nil", size: eol + 2 };
+    if (buf.length < eol + 2 + len + 2) return null;
+    if (buf.subarray(eol + 2 + len, eol + 4 + len).toString("latin1") !== "\r\n") return { type: "?", size: 0 };
+    return { type: "$", text: buf.subarray(eol + 2, eol + 2 + len).toString("utf8"), size: eol + 4 + len };
+  };
+  const onData = (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    if (buf.length > 65536) return finish("unverified unexpected-reply");
+    const r = parse();
+    if (!r) return;
+    buf = buf.subarray(r.size);
+    const step = steps.shift();
+    if (r.type === "-" && /^(NOAUTH|WRONGPASS|NOPERM)/.test(r.text)) return finish("unverified auth-denied");
+    if (step.get) {
+      if (r.type === "nil" || (r.type === "$" && r.text === "")) return finish("empty");
+      if (r.type === "$") return finish(/^[A-Za-z0-9._-]{1,253}$/.test(r.text) ? "ok " + r.text : "ok-hidden");
+      return finish("unverified unexpected-reply");
+    }
+    if (r.type === "+" && r.text === "OK") return send();
+    return finish("unverified " + (r.type === "-" ? step.fail : "unexpected-reply"));
+  };
+  const opts = { host, port };
+  if (useTls) {
+    if (sni) opts.servername = sni;
+    opts.rejectUnauthorized = true;
+    sock = tls.connect(opts, () => { secure = true; send(); });
+  } else {
+    sock = net.connect(opts, send);
+  }
+  sock.on("data", onData);
+  sock.on("error", (err) => {
+    const network = ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT"];
+    finish("unverified " + (network.includes(err.code) || secure ? "connect-failed" : "tls-failed"));
+  });
+  sock.on("close", () => finish("unverified connection-closed"));
+}
+JS
+
+# Reads the leader key through the probe above, from inside the given main
+# pod. An empty key is re-read up to 3 times, 5s apart: a leader that dies
+# without clearing the key leaves it vacant until the 10s TTL runs out and a
+# follower's next 3s check takes over. Anything unverified is reported at once,
+# since an auth, TLS or exec error does not clear up within seconds.
+LEADER_KEY_RETRY_SECONDS=5
+check_leader_key() {
+  local pod="$1" result="" attempt
+  for attempt in 1 2 3; do
+    # stderr is discarded: it is remote text, and the categories carry the cause.
+    if ! result=$(kubectl exec "$pod" -n "$NAMESPACE" -c n8n-main \
+        -- node -e "$LEADER_PROBE_JS" 2>/dev/null); then
+      result="unverified exec-failed"
+    fi
+    [[ "$result" == "empty" ]] || break
+    [[ "$attempt" -lt 3 ]] && sleep "$LEADER_KEY_RETRY_SECONDS"
+  done
+
+  # --tail=-1: with a label selector, kubectl logs shows only the last 10
+  # lines per pod by default, and the takeover line is logged once.
+  local hint="Past role changes per main pod: kubectl logs -n $NAMESPACE -l app.kubernetes.io/component=main -c n8n-main --tail=-1 --prefix | grep -E 'Leader is now this instance|This is now a follower instance'"
+  local safe_value='^ok [A-Za-z0-9._-]{1,253}$'
+  if [[ "$result" =~ $safe_value ]]; then
+    local value="${result#ok }" main_pods mp matched=""
+    pass "Leader key present in Redis (<prefix>:main_instance_leader)"
+    # n8n's host ID is "main-<hostname>", and the hostname is the pod name.
+    if ! main_pods=$(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/component=main" \
+        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null); then
+      info "Leader host ID '$value' (could not list main pods to map it to a pod)"
+      return
+    fi
+    for mp in $main_pods; do
+      [[ "$value" == "main-$mp" ]] && matched="$mp"
+    done
+    if [[ -n "$matched" ]]; then
+      info "Leader: pod $matched"
+    else
+      info "Leader host ID '$value' does not match a current main pod name"
+    fi
+  elif [[ "$result" == "ok-hidden" || "$result" == "ok "* ]]; then
+    pass "Leader key present in Redis (<prefix>:main_instance_leader; value not shown: unexpected characters)"
+  elif [[ "$result" == "empty" ]]; then
+    warn "No leader key observed in Redis over ~10s"
+    info "$hint"
+  elif [[ "$result" =~ ^unverified\ [a-z-]+$ ]]; then
+    local category="${result#unverified }"
+    warn "Leader unverified ($category): could not read the leader key from $pod"
+    case "$category" in
+      cluster-mode) info "QUEUE_BULL_REDIS_CLUSTER_NODES is set; this check reads a single Redis node only" ;;
+      file-config)  info "A QUEUE_BULL_REDIS_*_FILE setting is in use; this check reads plain env values only" ;;
+      exec-failed)  info "kubectl exec into $pod failed (RBAC, or node not runnable in the n8n-main container)" ;;
+    esac
+    info "$hint"
+  else
+    warn "Leader unverified (unexpected-output): could not read the leader key from $pod"
+    info "$hint"
+  fi
+}
+
 # ── Self-test (offline, no Azure credentials) ─────────────────────────────────
 # `SMOKE_TEST_SELF_TEST=1 ./smoke-test.sh` exercises detect_topology(),
-# check_deployment(), and convert_entra_kubeconfig() against recorded/synthetic kubectl fixtures for
+# check_deployment(), check_leader_key(), and convert_entra_kubeconfig() against recorded/synthetic kubectl fixtures for
 # single-main, healthy multi-main, degraded multi-main (one ready pod of
 # two desired), and invalid HPA/strategy/PDB combinations, proving the logic offline,
 # without az login, terraform state, or a live cluster. Runs and exits before
@@ -649,6 +840,139 @@ no pods|1
 second pod conflict|1
 first read failure|2
 LEADER_READ_FIXTURES
+
+  echo ""
+  echo "== Self-test: Redis leader key =="
+  LEADER_KEY_RETRY_SECONDS=0
+  leader_key_counter=$(mktemp)
+  leader_key_out=$(mktemp)
+  # LEADER_KEY_FIXTURE is the comma-separated sequence of probe results, one
+  # per exec (the last repeats; FAIL makes the exec fail). LEADER_PODS_FIXTURE
+  # is the comma-separated main pod list, or FAIL for a failed lookup.
+  kubectl() {
+    if [[ "$1" == "get" && "$2" == "pods" ]]; then
+      [[ "$LEADER_PODS_FIXTURE" == "FAIL" ]] && return 1
+      tr ',' '\n' <<< "$LEADER_PODS_FIXTURE"
+      return 0
+    fi
+    [[ "$1" == "exec" ]] || return 1
+    local n sequence idx
+    n=$(<"$leader_key_counter")
+    echo $((n + 1)) > "$leader_key_counter"
+    IFS=, read -ra sequence <<< "$LEADER_KEY_FIXTURE"
+    idx=$n
+    (( idx < ${#sequence[@]} )) || idx=$(( ${#sequence[@]} - 1 ))
+    [[ "${sequence[$idx]}" == "FAIL" ]] && return 1
+    printf '%s\n' "${sequence[$idx]}"
+  }
+  while IFS='|' read -r LEADER_KEY_FIXTURE LEADER_PODS_FIXTURE expected_pass expected_warn expected_text; do
+    echo 0 > "$leader_key_counter"
+    before_pass="$PASS" before_fail="$FAIL" before_warn="$WARN"
+    # Redirected, not captured with $( ), so the counters stay in this shell.
+    check_leader_key main-a > "$leader_key_out"
+    cat "$leader_key_out"
+    delta_pass=$((PASS - before_pass)) delta_fail=$((FAIL - before_fail)) delta_warn=$((WARN - before_warn))
+    assert_eq "$LEADER_KEY_FIXTURE counters (pass/fail/warn)" \
+      "$expected_pass/0/$expected_warn" "$delta_pass/$delta_fail/$delta_warn"
+    if grep -qF -- "$expected_text" "$leader_key_out"; then
+      pass "$LEADER_KEY_FIXTURE (pods: $LEADER_PODS_FIXTURE) reports '$expected_text'"
+    else
+      fail "$LEADER_KEY_FIXTURE (pods: $LEADER_PODS_FIXTURE) did not report '$expected_text'"
+      self_test_failures=$((self_test_failures + 1))
+    fi
+  done <<'LEADER_KEY_FIXTURES'
+ok main-main-a|main-a,main-b|1|0|Leader: pod main-a
+empty,empty,ok main-main-b|main-a,main-b|1|0|Leader: pod main-b
+ok main-main-gone|main-a,main-b|1|0|does not match a current main pod name
+ok main-main-a|FAIL|1|0|could not list main pods
+empty|main-a|0|1|No leader key observed
+unverified auth-denied|main-a|0|1|Leader unverified (auth-denied)
+unverified cluster-mode|main-a|0|1|QUEUE_BULL_REDIS_CLUSTER_NODES is set
+ok-hidden|main-a|1|0|value not shown
+ok not/a safe value|main-a|1|0|value not shown
+FAIL|main-a|0|1|Leader unverified (exec-failed)
+garbage|main-a|0|1|Leader unverified (unexpected-output)
+LEADER_KEY_FIXTURES
+  rm -f "$leader_key_counter" "$leader_key_out"
+
+  echo ""
+  echo "== Self-test: Redis leader probe (LEADER_PROBE_JS against a fake Redis) =="
+  # Runs the real probe with node against a minimal RESP server on loopback.
+  # The server buffers the request bytes and expects exactly the frames
+  # AUTH pw, SELECT 2, GET pfx:main_instance_leader, in that order; anything
+  # else gets an error reply and the connection is closed. It sends the GET
+  # reply in two writes, so "ok" proves the key name, AUTH, SELECT, and the
+  # probe's reply parsing. Skipped where node is not installed (GitHub's
+  # ubuntu-latest runner has it).
+  if command -v node &>/dev/null; then
+    # shellcheck disable=SC2016 # JavaScript, not shell expansions.
+    fake_redis_js='
+      const mode = process.argv[1];
+      const frame = (...a) => "*" + a.length + "\r\n" + a.map((x) => "$" + x.length + "\r\n" + x + "\r\n").join("");
+      const want = [frame("AUTH", "pw"), frame("SELECT", "2"), frame("GET", "pfx:main_instance_leader")];
+      const server = require("net").createServer((c) => {
+        let buf = "";
+        let step = 0;
+        c.on("data", (d) => {
+          buf += d.toString("latin1");
+          while (step < want.length && buf.length >= want[step].length) {
+            if (!buf.startsWith(want[step])) {
+              c.end("-ERR unexpected command\r\n");
+              return;
+            }
+            buf = buf.slice(want[step].length);
+            step += 1;
+            if (step === 1) {
+              c.write(mode === "denied" ? "-WRONGPASS invalid password\r\n" : "+OK\r\n");
+            } else if (step === 2) {
+              c.write("+OK\r\n");
+            } else if (mode === "nil") {
+              c.write("$-1\r\n");
+            } else {
+              c.write("$15\r\nmain-n8n-ma");
+              setTimeout(() => c.write("in-x\r\n"), 50);
+            }
+          }
+        });
+      });
+      server.listen(0, "127.0.0.1", () => console.log(server.address().port));'
+    probe_port_file=$(mktemp)
+    while IFS='|' read -r probe_mode probe_expected; do
+      : > "$probe_port_file"
+      node -e "$fake_redis_js" "$probe_mode" > "$probe_port_file" &
+      probe_server_pid=$!
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        [[ -s "$probe_port_file" ]] && break
+        sleep 0.25
+      done
+      if [[ ! -s "$probe_port_file" ]]; then
+        # Never run the probe without a port: it would default to 6379 and
+        # could reach an unrelated local Redis.
+        kill "$probe_server_pid" 2>/dev/null || true
+        wait "$probe_server_pid" 2>/dev/null || true
+        fail "probe against fake Redis ($probe_mode): fake Redis did not start within 5s"
+        self_test_failures=$((self_test_failures + 1))
+        continue
+      fi
+      probe_actual=$(env -i PATH="$PATH" QUEUE_BULL_REDIS_HOST=127.0.0.1 \
+        QUEUE_BULL_REDIS_PORT="$(<"$probe_port_file")" QUEUE_BULL_REDIS_PASSWORD=pw \
+        QUEUE_BULL_REDIS_DB=2 N8N_REDIS_KEY_PREFIX=pfx \
+        node -e "$LEADER_PROBE_JS" 2>/dev/null || true)
+      kill "$probe_server_pid" 2>/dev/null || true
+      wait "$probe_server_pid" 2>/dev/null || true
+      assert_eq "probe against fake Redis ($probe_mode)" "$probe_expected" "$probe_actual"
+    done <<'PROBE_FIXTURES'
+ok|ok main-n8n-main-x
+nil|empty
+denied|unverified auth-denied
+PROBE_FIXTURES
+    rm -f "$probe_port_file"
+    probe_actual=$(env -i PATH="$PATH" QUEUE_BULL_REDIS_PASSWORD_FILE=/run/secrets/redis \
+      node -e "$LEADER_PROBE_JS" 2>/dev/null || true)
+    assert_eq "probe with a *_FILE setting" "unverified file-config" "$probe_actual"
+  else
+    skip "LEADER_PROBE_JS execution: node is not installed"
+  fi
 
   echo ""
   echo "== Self-test: worker pause detection =="
@@ -956,7 +1280,7 @@ elif [[ "$TOPOLOGY" == "single-main" ]]; then
   else
     warn "N8N_MULTI_MAIN_SETUP_ENABLED=true on a single-main deployment (unexpected for n8n_main_hpa_min_replicas = 1)"
   fi
-  skip "Leader-election log check (single-main runs no Redis leader election)"
+  skip "Leader-election checks (single-main runs no Redis leader election)"
 else
   multi_main=$(kubectl exec "$main_pod" -n "$NAMESPACE" -c n8n-main \
     -- printenv N8N_MULTI_MAIN_SETUP_ENABLED 2>/dev/null || echo "")
@@ -967,6 +1291,7 @@ else
     info "Expected when n8n_main_hpa_min_replicas > 1"
   fi
 
+  check_leader_key "$main_pod"
   check_main_leader_logs
 fi
 

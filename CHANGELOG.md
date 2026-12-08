@@ -195,6 +195,23 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   apply. One that hardcodes the prefixes needs both paths added by hand when
   its controller matches whole path elements.
 
+- `tests/scripts/smoke-test.sh` no longer skips the multi-main leader check on
+  a healthy long-running deployment
+  ([#96](https://github.com/n8n-io/terraform-azurerm-n8n/issues/96)). The
+  check looked for `Leader is now this instance` in each main pod's last 200
+  log lines, but n8n logs that line once, when a pod becomes leader, so it
+  scrolled out on any long-running deployment. It never appeared at all with
+  `n8n_log_level` above `info` or file-only log output. The check now reads
+  n8n's leader key (`<prefix>:main_instance_leader`) from Redis, inside a main
+  pod with `kubectl exec`, using the pod's own Redis settings so the password
+  never reaches your machine or the output. It warns when no leader key is
+  observed after about 10 seconds, and warns as unverified when the key cannot
+  be read. The conflict and renewal-failure log diagnostics still fail the
+  check. Ported from `terraform-aws-n8n` #221. No Terraform input, output, or
+  resource changes. Verified live against the module-managed Azure Managed
+  Redis (TLS with the access key), where the check named the leader pod. Not
+  yet run against an external Redis endpoint (`create_redis = false`).
+
 ## [0.2.0] - 2026-11-12
 
 This release adds opt-in AKS network, identity, and Key Vault controls,
