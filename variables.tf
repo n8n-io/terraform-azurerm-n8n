@@ -881,7 +881,7 @@ variable "azure_blob_container_name" {
 }
 
 variable "azure_blob_connection_string" {
-  description = "Optional Azure Blob connection string compatibility credential. Leave null (the default) to use AKS workload identity and DefaultAzureCredential. Mutually exclusive with azure_blob_account_key. Marked sensitive, but it still resides in Terraform state and is rendered into every n8n pod environment while an Azure storage mode is active or retained."
+  description = "Optional Azure Blob connection string compatibility credential. Leave null (the default) to use AKS workload identity and DefaultAzureCredential. Mutually exclusive with azure_blob_account_key. Marked sensitive, but it still resides in Terraform state. While an Azure storage mode is active or retained, the module stores it in the module-owned Kubernetes Secret n8n-env-secret and every n8n pod reads it from there through a secretKeyRef, so it never lands in the chart's env ConfigMaps."
   type        = string
   default     = null
   sensitive   = true
@@ -893,7 +893,7 @@ variable "azure_blob_connection_string" {
 }
 
 variable "azure_blob_account_key" {
-  description = "Optional Azure Storage account key compatibility credential. Leave null (the default) to use AKS workload identity and DefaultAzureCredential. Mutually exclusive with azure_blob_connection_string. Marked sensitive, but it still resides in Terraform state and is rendered into every n8n pod environment while an Azure storage mode is active or retained."
+  description = "Optional Azure Storage account key compatibility credential. Leave null (the default) to use AKS workload identity and DefaultAzureCredential. Mutually exclusive with azure_blob_connection_string. Marked sensitive, but it still resides in Terraform state. While an Azure storage mode is active or retained, the module stores it in the module-owned Kubernetes Secret n8n-env-secret and every n8n pod reads it from there through a secretKeyRef, so it never lands in the chart's env ConfigMaps."
   type        = string
   default     = null
   sensitive   = true
@@ -1615,7 +1615,7 @@ variable "n8n_otel_exporter_otlp_endpoint" {
 }
 
 variable "n8n_otel_exporter_otlp_headers" {
-  description = "Optional comma-separated key=value headers sent to the OTLP collector. Marked sensitive, but the literal remains in Terraform state and the pod environment: env map values now support a secretKeyRef reference (chart decision 0012), but this input packs multiple headers into one comma-separated string and the module does not expose a secretKeyRef variant for it. Ignored when n8n_otel_enabled is false."
+  description = "Optional comma-separated key=value headers sent to the OTLP collector. Marked sensitive, but the value still resides in Terraform state. The module stores it in the module-owned Kubernetes Secret n8n-env-secret and every n8n pod reads it from there through a secretKeyRef, so it never lands in the chart's env ConfigMaps. Ignored when n8n_otel_enabled is false."
   type        = string
   default     = null
   sensitive   = true
@@ -1677,7 +1677,7 @@ variable "n8n_log_streaming_managed_by_env" {
 }
 
 variable "n8n_log_streaming_destinations" {
-  description = "Typed webhook, syslog, or Sentry log-streaming destinations JSON-encoded into N8N_LOG_STREAMING_DESTINATIONS. Field names match n8n's environment-managed destination schema. Marked sensitive because headers, TLS material, and DSNs can carry credentials, but the rendered JSON remains in Terraform state and pod environments. Ignored when n8n_log_streaming_managed_by_env is false."
+  description = "Typed webhook, syslog, or Sentry log-streaming destinations JSON-encoded into N8N_LOG_STREAMING_DESTINATIONS. Field names match n8n's environment-managed destination schema. Marked sensitive because headers, TLS material, and DSNs can carry credentials, but the rendered JSON remains in Terraform state. The module stores it in the module-owned Kubernetes Secret n8n-env-secret and every n8n pod reads it from there through a secretKeyRef, so it never lands in the chart's env ConfigMaps. Ignored when n8n_log_streaming_managed_by_env is false."
   type = list(object({
     type                   = string
     label                  = optional(string)

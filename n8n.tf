@@ -188,6 +188,33 @@ resource "kubernetes_secret" "n8n_task_runners" {
   depends_on = [kubernetes_namespace.n8n]
 }
 
+# Credential-bearing environment variables (local.n8n_secret_env_names). Chart
+# 2.0 writes every literal env.shared value into a ConfigMap, which anyone
+# with ConfigMap read access in the namespace can see. These values are
+# referenced from env.shared through secretKeyRef instead, which the chart
+# renders into each container's env list, never a ConfigMap. The payload still
+# enters Terraform state, as it did before through the Helm values.
+#
+# Always created, empty when none of those inputs is in effect, for two
+# reasons. A count would depend on whether a sensitive input is null, which is
+# unknown at plan time when a caller wires in a credential another resource
+# creates in the same apply. And a Secret that disappears when the last input
+# is cleared would leave the previous Helm revision referencing a Secret that
+# no longer exists. The references are optional (local.n8n_secret_env_refs)
+# for the same rollback reason at key level: Terraform updates this Secret
+# before the Helm release, so a removed key must not stop a pod that still
+# runs the previous template from starting.
+resource "kubernetes_secret_v1" "n8n_env" {
+  metadata {
+    name      = local.n8n_env_secret_name
+    namespace = local.n8n_namespace
+  }
+
+  data = local.n8n_secret_env_data
+
+  depends_on = [kubernetes_namespace.n8n]
+}
+
 # Caller-supplied extra CA (n8n_extra_ca_pem). Public certificates only.
 resource "kubernetes_secret_v1" "n8n_ca_bundle" {
   count = local.n8n_extra_ca_enabled ? 1 : 0
@@ -530,21 +557,24 @@ resource "helm_release" "n8n" {
           N8N_DEFAULT_BINARY_DATA_MODE    = var.n8n_binary_data_storage_mode
           N8N_EXECUTION_DATA_STORAGE_MODE = var.n8n_execution_data_storage_mode
         },
+        # The connection string and account key are not literals here: they
+        # arrive through local.n8n_secret_env_refs below.
         local.n8n_azure_storage_enabled ? merge(
           { N8N_EXTERNAL_STORAGE_AZURE_CONTAINER_NAME = local.azure_blob_connection.container_name },
           { for e in local.azure_blob_endpoint_env : e.name => e.value },
-          local.azure_blob_connection.connection_string != null ? {
-            N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING = local.azure_blob_connection.connection_string
-            } : merge(
+          local.azure_blob_connection.connection_string != null ? {} : merge(
             { N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_NAME = local.azure_blob_connection.account_name },
-            local.azure_blob_connection.account_key == null ? {} : {
-              N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY = local.azure_blob_connection.account_key
-            },
             local.azure_blob_connection.auth_auto_detect ? {
               N8N_EXTERNAL_STORAGE_AZURE_AUTH_AUTO_DETECT = "true"
             } : {},
           ),
         ) : {},
+        # Credential-bearing values (Azure Blob connection string or account
+        # key, OTLP headers, log-streaming destinations) as secretKeyRef
+        # references to kubernetes_secret_v1.n8n_env, so they never land in
+        # the chart's env ConfigMaps. Each name is present exactly when the
+        # literal used to be.
+        local.n8n_secret_env_refs,
         # Offline license activation (issue #24). Empty unless
         # n8n_license_cert_secret_ref is set; see local.n8n_license_cert_env.
         local.n8n_license_cert_env,
@@ -556,13 +586,12 @@ resource "helm_release" "n8n" {
         } : {},
         # OpenTelemetry settings are omitted as one block when disabled.
         # When enabled, null tuning inputs stay absent so n8n's own
-        # defaults apply. OTLP headers are sensitive Terraform inputs but
-        # remain literal pod environment values and therefore remain
-        # present in Terraform state.
+        # defaults apply. OTLP headers are a secretKeyRef reference
+        # (local.n8n_secret_env_refs above); the value still enters
+        # Terraform state through kubernetes_secret_v1.n8n_env.
         var.n8n_otel_enabled ? merge(
           { N8N_OTEL_ENABLED = "true" },
           var.n8n_otel_exporter_otlp_endpoint == null ? {} : { N8N_OTEL_EXPORTER_OTLP_ENDPOINT = var.n8n_otel_exporter_otlp_endpoint },
-          var.n8n_otel_exporter_otlp_headers == null ? {} : { N8N_OTEL_EXPORTER_OTLP_HEADERS = var.n8n_otel_exporter_otlp_headers },
           var.n8n_otel_exporter_service_name == null ? {} : { N8N_OTEL_EXPORTER_SERVICE_NAME = var.n8n_otel_exporter_service_name },
           var.n8n_otel_traces_sample_rate == null ? {} : { N8N_OTEL_TRACES_SAMPLE_RATE = tostring(var.n8n_otel_traces_sample_rate) },
           var.n8n_otel_traces_include_node_spans == null ? {} : { N8N_OTEL_TRACES_INCLUDE_NODE_SPANS = tostring(var.n8n_otel_traces_include_node_spans) },
@@ -570,15 +599,12 @@ resource "helm_release" "n8n" {
           var.n8n_otel_traces_production_only == null ? {} : { N8N_OTEL_TRACES_PRODUCTION_ONLY = tostring(var.n8n_otel_traces_production_only) },
         ) : {},
         # Enterprise log streaming uses n8n's environment-managed settings
-        # activation pattern. Typed destination objects are stripped of
-        # absent optional fields and JSON encoded once for every n8n
-        # process.
-        var.n8n_log_streaming_managed_by_env ? merge(
-          { N8N_LOG_STREAMING_MANAGED_BY_ENV = "true" },
-          length(var.n8n_log_streaming_destinations) == 0 ? {} : {
-            N8N_LOG_STREAMING_DESTINATIONS = jsonencode(local.n8n_log_streaming_destinations)
-          },
-        ) : {},
+        # activation pattern. The typed destinations JSON can carry
+        # authentication headers and DSNs, so it is a secretKeyRef
+        # reference (local.n8n_secret_env_refs above).
+        var.n8n_log_streaming_managed_by_env ? {
+          N8N_LOG_STREAMING_MANAGED_BY_ENV = "true"
+        } : {},
         var.n8n_community_packages_prevent_loading ? {
           N8N_COMMUNITY_PACKAGES_PREVENT_LOADING = "true"
         } : {},
@@ -843,6 +869,7 @@ resource "helm_release" "n8n" {
     kubernetes_service_account_v1.n8n,
     kubernetes_secret.n8n_task_runners,
     kubernetes_secret_v1.n8n_ca_bundle,
+    kubernetes_secret_v1.n8n_env,
     # n8n only exits on an Azure connection failure while Azure is a write
     # mode; for azure_blob_retain_read_access it logs nothing and starts
     # without the Azure reader. Create the grant before the release rolls

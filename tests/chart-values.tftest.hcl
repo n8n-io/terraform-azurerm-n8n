@@ -359,3 +359,31 @@ run "runner_timeout_and_pruning" {
     error_message = "n8n_pruning_enabled = false must reach executions.pruning.enabled."
   }
 }
+
+# Credential-bearing environment (kubernetes_secret_v1.n8n_env). Chart 2.0
+# writes every literal env map value into a ConfigMap, so the account key,
+# OTLP headers and log-streaming destinations reach env.shared only as
+# secretKeyRef references. Each input carries a distinct marker string that
+# check-n8n-chart.sh asserts appears nowhere in the rendered chart, while the
+# three Deployments carry a secretKeyRef entry for each name.
+run "secret_env" {
+  command = plan
+
+  variables {
+    azure_blob_account_key           = "chart-check-marker-account-key"
+    n8n_otel_enabled                 = true
+    n8n_otel_exporter_otlp_headers   = "authorization=Bearer chart-check-marker-otlp"
+    n8n_log_streaming_managed_by_env = true
+    n8n_log_streaming_destinations = [
+      { type = "sentry", dsn = "https://chart-check-marker-dsn@sentry.example.invalid/1" },
+    ]
+  }
+
+  assert {
+    condition = (
+      toset(local.n8n_secret_env_names) == toset(["N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY", "N8N_OTEL_EXPORTER_OTLP_HEADERS", "N8N_LOG_STREAMING_DESTINATIONS"]) &&
+      !strcontains(nonsensitive(helm_release.n8n.values[0]), "chart-check-marker")
+    )
+    error_message = "The account key, OTLP headers and log-streaming destinations must reach the Helm values only as secretKeyRef references, never as literals."
+  }
+}

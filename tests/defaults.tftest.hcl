@@ -6581,14 +6581,17 @@ run "connection_string_auth_takes_precedence" {
 
   assert {
     condition = (
-      yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING"] == "DefaultEndpointsProtocol=https;AccountName=n8ntestn8nfiles;AccountKey=synthetic" &&
+      yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING"] == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING", optional = true } } &&
+      nonsensitive(kubernetes_secret_v1.n8n_env.data["N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING"]) == "DefaultEndpointsProtocol=https;AccountName=n8ntestn8nfiles;AccountKey=synthetic" &&
+      !strcontains(nonsensitive(helm_release.n8n.values[0]), "AccountKey=synthetic") &&
+      contains(keys(yamldecode(nonsensitive(helm_release.n8n.values[0])).podAnnotations), "checksum/env-secret") &&
       length([for k in keys(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared) : k if contains([
         "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_NAME",
         "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY",
         "N8N_EXTERNAL_STORAGE_AZURE_AUTH_AUTO_DETECT",
       ], k)]) == 0
     )
-    error_message = "Connection-string authentication must take precedence and omit account-name, account-key, and auto-detect variables."
+    error_message = "Connection-string authentication must take precedence, reach env.shared only as a secretKeyRef to n8n-env-secret (never as a literal in the Helm values), roll pods through checksum/env-secret, and omit account-name, account-key, and auto-detect variables."
   }
 }
 
@@ -6770,10 +6773,13 @@ run "retained_azure_read_access_renders_account_key_connection" {
     condition = (
       length(azurerm_role_assignment.n8n_blob_data_contributor) == 0 &&
       lookup(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared, "N8N_EXTERNAL_STORAGE_AZURE_CONTAINER_NAME", null) == "n8n-data" &&
-      lookup(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared, "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY", null) == "synthetic-storage-account-key" &&
+      lookup(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared, "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY", null) == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY", optional = true } } &&
+      nonsensitive(keys(kubernetes_secret_v1.n8n_env.data)) == tolist(["N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY"]) &&
+      nonsensitive(kubernetes_secret_v1.n8n_env.data["N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY"]) == "synthetic-storage-account-key" &&
+      !strcontains(nonsensitive(helm_release.n8n.values[0]), "synthetic-storage-account-key") &&
       !contains(keys(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared), "N8N_EXTERNAL_STORAGE_AZURE_AUTH_AUTO_DETECT")
     )
-    error_message = "Retained Azure read access with account-key authentication must render the container and account key, no auto-detection, and no workload-identity role assignment."
+    error_message = "Retained Azure read access with account-key authentication must render the container, the account key only as a secretKeyRef to n8n-env-secret, no auto-detection, and no workload-identity role assignment."
   }
 }
 
@@ -6992,7 +6998,6 @@ run "observability_controls_render_on_all_pods" {
         N8N_METRICS                        = "true"
         N8N_OTEL_ENABLED                   = "true"
         N8N_OTEL_EXPORTER_OTLP_ENDPOINT    = "https://otel.example.com:4318"
-        N8N_OTEL_EXPORTER_OTLP_HEADERS     = "authorization=Bearer synthetic-token"
         N8N_OTEL_EXPORTER_SERVICE_NAME     = "n8n-test"
         N8N_OTEL_TRACES_SAMPLE_RATE        = "0.25"
         N8N_OTEL_TRACES_INCLUDE_NODE_SPANS = "false"
@@ -7016,9 +7021,23 @@ run "observability_controls_render_on_all_pods" {
 
   assert {
     condition = (
-      strcontains(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_LOG_STREAMING_DESTINATIONS"], "\"type\":\"webhook\"") &&
-      strcontains(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_LOG_STREAMING_DESTINATIONS"], "\"type\":\"syslog\"") &&
-      strcontains(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_LOG_STREAMING_DESTINATIONS"], "\"type\":\"sentry\"")
+      yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_OTEL_EXPORTER_OTLP_HEADERS"] == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_OTEL_EXPORTER_OTLP_HEADERS", optional = true } } &&
+      yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_LOG_STREAMING_DESTINATIONS"] == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_LOG_STREAMING_DESTINATIONS", optional = true } } &&
+      toset(nonsensitive(keys(kubernetes_secret_v1.n8n_env.data))) == toset(["N8N_OTEL_EXPORTER_OTLP_HEADERS", "N8N_LOG_STREAMING_DESTINATIONS"]) &&
+      nonsensitive(kubernetes_secret_v1.n8n_env.data["N8N_OTEL_EXPORTER_OTLP_HEADERS"]) == "authorization=Bearer synthetic-token" &&
+      kubernetes_secret_v1.n8n_env.metadata[0].name == "n8n-env-secret" &&
+      !strcontains(nonsensitive(helm_release.n8n.values[0]), "synthetic-token") &&
+      !strcontains(nonsensitive(helm_release.n8n.values[0]), "synthetic-log-token") &&
+      !strcontains(nonsensitive(helm_release.n8n.values[0]), "sentry.example.com")
+    )
+    error_message = "OTLP headers and log-streaming destinations can carry credentials: they must reach env.shared only as secretKeyRefs to n8n-env-secret, which holds the values, and never appear as literals in the Helm values (chart 2.0 writes literals into ConfigMaps)."
+  }
+
+  assert {
+    condition = (
+      strcontains(nonsensitive(kubernetes_secret_v1.n8n_env.data["N8N_LOG_STREAMING_DESTINATIONS"]), "\"type\":\"webhook\"") &&
+      strcontains(nonsensitive(kubernetes_secret_v1.n8n_env.data["N8N_LOG_STREAMING_DESTINATIONS"]), "\"type\":\"syslog\"") &&
+      strcontains(nonsensitive(kubernetes_secret_v1.n8n_env.data["N8N_LOG_STREAMING_DESTINATIONS"]), "\"type\":\"sentry\"")
     )
     error_message = "Typed webhook, syslog, and Sentry destinations must be JSON encoded into N8N_LOG_STREAMING_DESTINATIONS."
   }
@@ -7052,9 +7071,15 @@ run "warns_when_otel_tuning_is_disabled" {
 
   variables {
     n8n_otel_exporter_otlp_endpoint = "https://otel.example.com:4318"
+    n8n_otel_exporter_otlp_headers  = "authorization=Bearer synthetic-token"
   }
 
   expect_failures = [check.otel_tuning_requires_master_switch]
+
+  assert {
+    condition     = length(try(nonsensitive(kubernetes_secret_v1.n8n_env.data), {})) == 0 && length(local.n8n_secret_env_names) == 0
+    error_message = "Inert OTLP headers (n8n_otel_enabled = false) must not reach n8n-env-secret."
+  }
 }
 
 run "warns_when_log_streaming_destinations_are_ui_managed" {
@@ -7067,6 +7092,11 @@ run "warns_when_log_streaming_destinations_are_ui_managed" {
   }
 
   expect_failures = [check.log_streaming_destinations_require_managed_by_env]
+
+  assert {
+    condition     = length(try(nonsensitive(kubernetes_secret_v1.n8n_env.data), {})) == 0 && length(local.n8n_secret_env_names) == 0
+    error_message = "Inert log-streaming destinations (n8n_log_streaming_managed_by_env = false) must not reach n8n-env-secret."
+  }
 }
 
 run "rejects_storage_and_observability_environment_overrides" {

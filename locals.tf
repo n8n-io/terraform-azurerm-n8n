@@ -373,11 +373,68 @@ locals {
   # with subPath, which never receives Secret updates, and Node reads the file
   # only at start, so a changed PEM reaches a pod only through a restart. The
   # hash (never the PEM) rolls the pods. Matches terraform-aws-n8n's
-  # checksum/extra-ca annotation. Empty by default so an untouched deployment
-  # renders byte-identical Helm values.
-  n8n_pod_annotations = local.n8n_extra_ca_enabled ? {
-    "checksum/extra-ca" = sha256(trimspace(var.n8n_extra_ca_pem))
-  } : {}
+  # checksum/extra-ca annotation. checksum/env-secret does the same for
+  # kubernetes_secret_v1.n8n_env: its values reach pods through secretKeyRef,
+  # which a running pod never re-reads, and the chart's own checksum/config
+  # annotation covers only its ConfigMaps, so without it a rotated account
+  # key or OTLP header would not roll the pods. Empty by default so an
+  # untouched deployment renders byte-identical Helm values.
+  n8n_pod_annotations = merge(
+    local.n8n_extra_ca_enabled ? {
+      "checksum/extra-ca" = sha256(trimspace(var.n8n_extra_ca_pem))
+    } : {},
+    length(local.n8n_secret_env_names) > 0 ? {
+      "checksum/env-secret" = sha256(jsonencode(local.n8n_secret_env_data))
+    } : {},
+  )
+
+  # ── Credential-bearing environment (kubernetes_secret_v1.n8n_env) ───────────
+  # Chart 2.0 writes every literal env map value into a ConfigMap
+  # (n8n-io/n8n-hosting charts/n8n/templates/_env.tpl, "Literals go in the
+  # ConfigMaps; references go in env"). These four values can carry
+  # credentials, so n8n.tf stores them in a module-owned Secret and sends
+  # env.shared a secretKeyRef for each. Each name is selected by exactly the
+  # condition that used to render its literal. The predicates read sensitive
+  # inputs, so each is unwrapped with nonsensitive(): only whether a value is
+  # set becomes visible, which the plan already shows through the Secret's
+  # count, never the value itself.
+  n8n_env_secret_name = "n8n-env-secret"
+
+  n8n_secret_env_names = compact([
+    local.n8n_azure_storage_enabled && nonsensitive(var.azure_blob_connection_string != null) ? "N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING" : "",
+    local.n8n_azure_storage_enabled && nonsensitive(var.azure_blob_connection_string == null && var.azure_blob_account_key != null) ? "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY" : "",
+    var.n8n_otel_enabled && nonsensitive(var.n8n_otel_exporter_otlp_headers != null) ? "N8N_OTEL_EXPORTER_OTLP_HEADERS" : "",
+    var.n8n_log_streaming_managed_by_env && nonsensitive(length(var.n8n_log_streaming_destinations) > 0) ? "N8N_LOG_STREAMING_DESTINATIONS" : "",
+  ])
+
+  # Only the selected names are read, so a null candidate never reaches the
+  # Secret. Empty when nothing is selected; kubernetes_secret_v1.n8n_env
+  # exists either way (n8n.tf).
+  n8n_secret_env_data = {
+    for name in local.n8n_secret_env_names : name => {
+      N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING = local.azure_blob_connection.connection_string
+      N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY       = local.azure_blob_connection.account_key
+      N8N_OTEL_EXPORTER_OTLP_HEADERS               = var.n8n_otel_exporter_otlp_headers
+      N8N_LOG_STREAMING_DESTINATIONS               = jsonencode(local.n8n_log_streaming_destinations)
+    }[name]
+  }
+
+  # optional = true: Terraform rewrites the Secret before the Helm release, so
+  # when an input is cleared, its key is gone before the Deployment drops the
+  # reference. A pod that still starts from the previous template (mid-rollout
+  # replacement, or a Helm rollback) then runs without that variable instead
+  # of failing with CreateContainerConfigError. The Secret itself always
+  # exists, and n8n.tf creates it before the release, so on the paths that
+  # set a value the key is always present.
+  n8n_secret_env_refs = {
+    for name in local.n8n_secret_env_names : name => {
+      secretKeyRef = {
+        name     = local.n8n_env_secret_name
+        key      = name
+        optional = true
+      }
+    }
+  }
 
   # The CA bundle reaches n8n through the chart's own database.ssl.ca value
   # (n8n.tf), which the chart renders into its ConfigMap as

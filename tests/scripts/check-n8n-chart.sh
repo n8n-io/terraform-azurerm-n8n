@@ -124,7 +124,8 @@ else
 fi
 
 # Export each fixture's exact planned Helm values. Secret references keep the
-# values known and non-sensitive; no credential payload enters the plan.
+# values known; only the secret_env fixture feeds synthetic marker strings
+# into sensitive inputs, to prove they never reach the rendered chart.
 echo "== Planning module Helm values with mocked providers =="
 if ! terraform test -no-color -json -verbose \
   -filter=tests/chart-values.tftest.hcl > "$tmp/terraform-test.jsonl"; then
@@ -255,6 +256,9 @@ export_values license_cert "$tmp/license-cert-values.json"
 echo "== Rendering task-runner timeout and pruning-off values fixture (issue #97) =="
 export_values runner_timeout_and_pruning "$tmp/runner-timeout-pruning-values.json"
 
+echo "== Rendering credential-bearing environment values fixture (n8n-env-secret) =="
+export_values secret_env "$tmp/secret-env-values.json"
+
 for template in deployment-main deployment-worker deployment-webhook-processor hpa-main pdb scaledobject-worker; do
   render "$tmp/multi-main-values.json" multi-main "$template"
 done
@@ -313,6 +317,11 @@ for template in deployment-main deployment-worker deployment-webhook-processor; 
 done
 
 render_configmaps "$tmp/runner-timeout-pruning-values.json" runner-timeout-pruning
+
+for template in deployment-main deployment-worker deployment-webhook-processor; do
+  render "$tmp/secret-env-values.json" secret-env "$template"
+done
+helm template n8n "$chart_dir" -f "$tmp/secret-env-values.json" > "$tmp/secret-env-full.yaml"
 
 if [[ "$worker_pools_renderable" == true ]]; then
   # Against the preview chart: Helm's schema validation runs on every one of
@@ -822,6 +831,31 @@ for template in deployment-main deployment-worker deployment-webhook-processor; 
   ' "$tmp/license-cert-${template}.json" >/dev/null \
     || { echo "FAIL: ${template} must not render N8N_LICENSE_ACTIVATION_KEY on the offline-certificate path" >&2; exit 1; }
 done
+
+echo "== Verify credential-bearing environment manifests (n8n-env-secret) =="
+
+# Chart 2.0 writes literal env map values into ConfigMaps. The account key,
+# OTLP headers and log-streaming destinations must instead reach every n8n
+# container through a secretKeyRef to the module-owned n8n-env-secret, and
+# the fixture's marker strings must appear nowhere in the rendered chart.
+if grep -q 'chart-check-marker' "$tmp/secret-env-full.yaml"; then
+  echo "FAIL: a credential-bearing value renders as a literal in the chart output (ConfigMap or container env)" >&2
+  exit 1
+fi
+for template in deployment-main deployment-worker deployment-webhook-processor; do
+  for name in N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY N8N_OTEL_EXPORTER_OTLP_HEADERS N8N_LOG_STREAMING_DESTINATIONS; do
+    jq -e --arg name "$name" '
+      [.spec.template.spec.containers[0].env[] | select(.name == $name)] as $entries
+      | ($entries | length) == 1
+      and ($entries[0].valueFrom.secretKeyRef.name == "n8n-env-secret")
+      and ($entries[0].valueFrom.secretKeyRef.key == $name)
+      and ($entries[0].valueFrom.secretKeyRef.optional == true)
+      and ($entries[0] | has("value") | not)
+    ' "$tmp/secret-env-${template}.json" >/dev/null \
+      || { echo "FAIL: ${template} must render exactly one ${name} entry sourced from an optional secretKeyRef to n8n-env-secret, with no literal value" >&2; exit 1; }
+  done
+done
+echo "PASS: credential-bearing values reach main, worker and webhook-processor only through secretKeyRefs to n8n-env-secret"
 
 echo "== Verify task-runner timeout and execution pruning manifests (issue #97) =="
 
