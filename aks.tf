@@ -43,7 +43,7 @@ resource "azurerm_kubernetes_cluster" "n8n" {
   # checkov:skip=CKV_AZURE_141:local_account_disabled is caller-tunable via var.aks_local_account_disabled (default false); Azure requires aks_entra_rbac to be set first (see the variable's validation), so disabling local accounts is a deliberate opt-in, not a default.
   # checkov:skip=CKV_AZURE_168:Known gap: neither default_node_pool nor the n8n_user pool exposes a caller-tunable max_pods input; both stay at the Azure CNI default of 30. Raising it to 50 would increase per-node IP consumption against var.aks_subnet_id's CIDR, which is not something to flip without sizing guidance.
   # checkov:skip=CKV_AZURE_170:sku_tier is caller-tunable via var.aks_sku_tier (default "Free", see variables.tf): the Free tier has no financially backed API server SLA, a deliberate cost default documented on the variable; callers set "Standard" for production.
-  # checkov:skip=CKV_AZURE_171:Known gap: automatic_upgrade_channel is never set, so the cluster has no auto-upgrade channel. No caller-tunable input exists yet, and enabling one is a behavior change (Azure-initiated upgrades), not a default to flip silently.
+  # checkov:skip=CKV_AZURE_171:automatic_upgrade_channel is caller-tunable via var.aks_automatic_upgrade_channel (default null, see variables.tf): null keeps today's behavior (no auto-upgrade channel), so this still reports skipped in any scan of the module defaults. See also var.aks_node_os_upgrade_channel and the two var.aks_maintenance_window_* inputs for the related node-OS channel and scheduling controls.
   # checkov:skip=CKV_AZURE_226:Known gap: default_node_pool.os_disk_type is not set (Azure default "Managed", not "Ephemeral"). Ephemeral requires the chosen VM SKU to have enough temp-disk cache for the OS disk size and forces node pool recreation; neither is guaranteed for var.aks_node_vm_size / local.aks_system_node_vm_size_effective, so there is no caller-tunable input for it yet.
   # checkov:skip=CKV_AZURE_227:Known gap: neither default_node_pool nor the n8n_user pool sets host_encryption_enabled; Azure requires the EncryptionAtHost feature registered on the subscription, which this module cannot guarantee, so there is no caller-tunable input for it yet.
   # checkov:skip=CKV_AZURE_232:only_critical_addons_enabled is caller-tunable via var.aks_system_pool_critical_addons_only (default false, see variables.tf): disabled by default so n8n/KEDA/the Redis exporter can schedule on the system pool, matching today's behavior; callers opt in to isolate system pods.
@@ -237,6 +237,72 @@ resource "azurerm_kubernetes_cluster" "n8n" {
     content {
       key_vault_key_id         = var.aks_kms_key_vault_key_id
       key_vault_network_access = "Public"
+    }
+  }
+
+  # AKS platform-initiated upgrades (issue #95). automatic_upgrade_channel
+  # has no provider default, so null omits it (Azure's "none").
+  # node_os_upgrade_channel has a provider schema default of "NodeImage",
+  # so null sends "NodeImage", the value every cluster this module created
+  # earlier already holds. See the variables.tf comment above
+  # aks_automatic_upgrade_channel for the ignore_changes / minor-alias
+  # decision this pairs with.
+  #
+  # The maintenance windows take calendar dates for start_date and
+  # not_allowed. The provider keeps only the date part of these RFC3339
+  # values and reads them back as midnight UTC, so the module appends
+  # "T00:00:00Z" itself: any other time of day would be dropped on apply and
+  # show as a change on every plan.
+  automatic_upgrade_channel = var.aks_automatic_upgrade_channel
+  node_os_upgrade_channel   = var.aks_node_os_upgrade_channel
+
+  dynamic "maintenance_window_auto_upgrade" {
+    for_each = var.aks_maintenance_window_auto_upgrade != null ? [var.aks_maintenance_window_auto_upgrade] : []
+
+    content {
+      frequency    = maintenance_window_auto_upgrade.value.frequency
+      interval     = maintenance_window_auto_upgrade.value.interval
+      duration     = maintenance_window_auto_upgrade.value.duration
+      day_of_week  = maintenance_window_auto_upgrade.value.day_of_week
+      day_of_month = maintenance_window_auto_upgrade.value.day_of_month
+      week_index   = maintenance_window_auto_upgrade.value.week_index
+      start_time   = maintenance_window_auto_upgrade.value.start_time
+      utc_offset   = maintenance_window_auto_upgrade.value.utc_offset
+      start_date   = maintenance_window_auto_upgrade.value.start_date == null ? null : "${maintenance_window_auto_upgrade.value.start_date}T00:00:00Z"
+
+      dynamic "not_allowed" {
+        for_each = maintenance_window_auto_upgrade.value.not_allowed
+
+        content {
+          start = "${not_allowed.value.start}T00:00:00Z"
+          end   = "${not_allowed.value.end}T00:00:00Z"
+        }
+      }
+    }
+  }
+
+  dynamic "maintenance_window_node_os" {
+    for_each = var.aks_maintenance_window_node_os != null ? [var.aks_maintenance_window_node_os] : []
+
+    content {
+      frequency    = maintenance_window_node_os.value.frequency
+      interval     = maintenance_window_node_os.value.interval
+      duration     = maintenance_window_node_os.value.duration
+      day_of_week  = maintenance_window_node_os.value.day_of_week
+      day_of_month = maintenance_window_node_os.value.day_of_month
+      week_index   = maintenance_window_node_os.value.week_index
+      start_time   = maintenance_window_node_os.value.start_time
+      utc_offset   = maintenance_window_node_os.value.utc_offset
+      start_date   = maintenance_window_node_os.value.start_date == null ? null : "${maintenance_window_node_os.value.start_date}T00:00:00Z"
+
+      dynamic "not_allowed" {
+        for_each = maintenance_window_node_os.value.not_allowed
+
+        content {
+          start = "${not_allowed.value.start}T00:00:00Z"
+          end   = "${not_allowed.value.end}T00:00:00Z"
+        }
+      }
     }
   }
 
@@ -452,5 +518,22 @@ check "aks_kms_role_assignment_requires_module_managed_aks" {
   assert {
     condition     = var.create_aks ? true : !(var.aks_kms_role_assignment_enabled || var.aks_kms_cluster_identity_enabled)
     error_message = "aks_kms_role_assignment_enabled or aks_kms_cluster_identity_enabled is true while create_aks is false, so it is ignored: there is no module-managed aks_cluster identity or AKS cluster. Manage the existing cluster's identity and its Key Vault access out-of-band, or set create_aks = true."
+  }
+}
+
+# ── Advisory: aks_kubernetes_version below the documented support floor ──
+# issue #95, acceptance criterion 5 (optional). Terraform cannot query
+# Azure's live supported-versions window at plan time, so this compares
+# against local.aks_kubernetes_minimum_supported_minor, a hand-maintained
+# constant (locals.tf) — advisory only, and deliberately conservative so a
+# default configuration never trips it. See docs/upgrading-kubernetes.md for
+# the routine to check the real window with `az aks get-versions` before
+# acting on this warning.
+check "aks_kubernetes_version_within_documented_support_floor" {
+  assert {
+    condition = !var.create_aks || (
+      tonumber(split(".", var.aks_kubernetes_version)[1]) >= local.aks_kubernetes_minimum_supported_minor
+    )
+    error_message = "aks_kubernetes_version (${var.aks_kubernetes_version}) is below this module's documented minimum supported minor (1.${local.aks_kubernetes_minimum_supported_minor}). Azure Service Health advisory 6H03-S40 force-upgrades clusters on an unsupported minor after a 60-day grace period, starting 2027-06-01. This check is advisory only (Terraform cannot read Azure's live support window at plan time): confirm against https://learn.microsoft.com/azure/aks/supported-kubernetes-versions or `az aks get-versions --location <region>` before deciding whether to bump aks_kubernetes_version."
   }
 }

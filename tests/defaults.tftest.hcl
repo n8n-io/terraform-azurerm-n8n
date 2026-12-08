@@ -465,6 +465,27 @@ run "aks_cluster_resources_in_plan" {
     condition     = length(azurerm_role_assignment.aks_cluster_vnet_network_contributor) == 0
     error_message = "azurerm_role_assignment.aks_cluster_vnet_network_contributor must not exist by default."
   }
+
+  # ── AKS platform-initiated upgrades (issue #95) ──────────────────────────
+  assert {
+    condition     = azurerm_kubernetes_cluster.n8n[0].automatic_upgrade_channel == null
+    error_message = "automatic_upgrade_channel must be omitted (null) by default (var.aks_automatic_upgrade_channel's default)."
+  }
+
+  assert {
+    condition     = azurerm_kubernetes_cluster.n8n[0].node_os_upgrade_channel == null
+    error_message = "node_os_upgrade_channel must be omitted (null) by default (var.aks_node_os_upgrade_channel's default); Azure applies its own \"NodeImage\" default server-side."
+  }
+
+  assert {
+    condition     = length(azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade) == 0
+    error_message = "maintenance_window_auto_upgrade block must be omitted by default (var.aks_maintenance_window_auto_upgrade's default null)."
+  }
+
+  assert {
+    condition     = length(azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os) == 0
+    error_message = "maintenance_window_node_os block must be omitted by default (var.aks_maintenance_window_node_os's default null)."
+  }
 }
 
 # ── AKS node pool Kubernetes version (issue #85) ─────────────────────────────
@@ -597,6 +618,1289 @@ run "warns_when_aks_node_pools_follow_cluster_version_is_inert_on_existing_clust
   }
 
   expect_failures = [check.aks_tuning_requires_module_managed_aks]
+}
+
+# ── AKS platform-initiated upgrades (issue #95) ───────────────────────────
+
+run "warns_when_new_aks_upgrade_inputs_are_inert_on_existing_cluster" {
+  command = plan
+
+  variables {
+    create_aks                                   = false
+    create_ingress                               = false
+    existing_aks_cluster_name                    = "shared-aks"
+    existing_aks_resource_group_name             = "shared-aks-rg"
+    existing_aks_cluster_prerequisites_confirmed = true
+    aks_automatic_upgrade_channel                = "patch"
+    aks_node_os_upgrade_channel                  = "SecurityPatch"
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+    }
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+    }
+  }
+
+  assert {
+    condition     = length(azurerm_kubernetes_cluster.n8n) == 0
+    error_message = "create_aks = false must manage no cluster, so the new upgrade-channel/maintenance-window inputs have nothing to act on."
+  }
+
+  expect_failures = [check.aks_tuning_requires_module_managed_aks]
+}
+
+run "renders_valid_aks_automatic_upgrade_channel" {
+  command = plan
+
+  variables {
+    create_ingress                = false
+    aks_automatic_upgrade_channel = "stable"
+  }
+
+  assert {
+    condition     = azurerm_kubernetes_cluster.n8n[0].automatic_upgrade_channel == "stable"
+    error_message = "automatic_upgrade_channel must render the caller-supplied aks_automatic_upgrade_channel value."
+  }
+}
+
+run "rejects_invalid_aks_automatic_upgrade_channel" {
+  command = plan
+
+  variables {
+    aks_automatic_upgrade_channel = "fast"
+  }
+
+  expect_failures = [
+    var.aks_automatic_upgrade_channel,
+  ]
+}
+
+run "rejects_aks_automatic_upgrade_channel_with_pinned_exact_patch" {
+  command = plan
+
+  variables {
+    aks_automatic_upgrade_channel = "patch"
+    aks_kubernetes_version        = "1.36.5"
+  }
+
+  expect_failures = [
+    var.aks_automatic_upgrade_channel,
+  ]
+}
+
+run "rejects_aks_automatic_upgrade_channel_stable_with_pinned_exact_patch" {
+  command = plan
+
+  variables {
+    aks_automatic_upgrade_channel = "stable"
+    aks_kubernetes_version        = "1.36.5"
+  }
+
+  expect_failures = [
+    var.aks_automatic_upgrade_channel,
+  ]
+}
+
+run "rejects_aks_automatic_upgrade_channel_rapid_with_pinned_exact_patch" {
+  command = plan
+
+  variables {
+    aks_automatic_upgrade_channel = "rapid"
+    aks_kubernetes_version        = "1.36.5"
+  }
+
+  expect_failures = [
+    var.aks_automatic_upgrade_channel,
+  ]
+}
+
+run "accepts_aks_node_image_channel_with_pinned_exact_patch" {
+  command = plan
+
+  variables {
+    create_ingress                = false
+    aks_automatic_upgrade_channel = "node-image"
+    aks_node_os_upgrade_channel   = "NodeImage"
+    aks_kubernetes_version        = "1.36.5"
+  }
+
+  assert {
+    condition     = azurerm_kubernetes_cluster.n8n[0].automatic_upgrade_channel == "node-image" && azurerm_kubernetes_cluster.n8n[0].kubernetes_version == "1.36.5"
+    error_message = "aks_automatic_upgrade_channel = \"node-image\" must accept an exact patch pin: that channel never moves kubernetes_version, so the minor-alias requirement does not apply to it."
+  }
+}
+
+run "renders_valid_aks_node_os_upgrade_channel" {
+  command = plan
+
+  variables {
+    create_ingress              = false
+    aks_node_os_upgrade_channel = "SecurityPatch"
+  }
+
+  assert {
+    condition     = azurerm_kubernetes_cluster.n8n[0].node_os_upgrade_channel == "SecurityPatch"
+    error_message = "node_os_upgrade_channel must render the caller-supplied aks_node_os_upgrade_channel value."
+  }
+}
+
+run "rejects_invalid_aks_node_os_upgrade_channel" {
+  command = plan
+
+  variables {
+    aks_node_os_upgrade_channel = "Weekly"
+  }
+
+  expect_failures = [
+    var.aks_node_os_upgrade_channel,
+  ]
+}
+
+run "rejects_aks_node_os_upgrade_channel_mismatched_with_node_image_channel" {
+  command = plan
+
+  variables {
+    aks_automatic_upgrade_channel = "node-image"
+    aks_node_os_upgrade_channel   = "Unmanaged"
+  }
+
+  expect_failures = [
+    var.aks_node_os_upgrade_channel,
+  ]
+}
+
+# Both windows in one run with different schedules, so a swapped or shared
+# dynamic block would fail. start_date and not_allowed take calendar dates;
+# the module appends T00:00:00Z because the provider stores only the date
+# and reads it back as midnight UTC. utc_offset defaults to "+00:00" so the
+# provider never sends an empty offset.
+run "renders_valid_aks_maintenance_windows" {
+  command = plan
+
+  variables {
+    create_ingress = false
+    aks_maintenance_window_auto_upgrade = {
+      frequency   = "Weekly"
+      interval    = 4
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+      start_date  = "2027-01-04"
+      not_allowed = [
+        { start = "2027-12-20", end = "2028-01-03" },
+      ]
+    }
+    aks_maintenance_window_node_os = {
+      frequency   = "RelativeMonthly"
+      interval    = 6
+      duration    = 8
+      start_time  = "23:59"
+      utc_offset  = "+05:45"
+      day_of_week = "Sunday"
+      week_index  = "Last"
+      start_date  = "2027-02-28"
+      not_allowed = [
+        { start = "2027-11-01", end = "2027-11-01" },
+      ]
+    }
+  }
+
+  assert {
+    condition = (
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].frequency == "Weekly" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].interval == 4 &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].duration == 4 &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].day_of_week == "Monday" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].start_time == "02:00" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].utc_offset == "+00:00" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].start_date == "2027-01-04T00:00:00Z"
+    )
+    error_message = "maintenance_window_auto_upgrade must render every caller-supplied field, default utc_offset to \"+00:00\", and send start_date as midnight UTC."
+  }
+
+  assert {
+    condition = azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].not_allowed == toset([
+      { start = "2027-12-20T00:00:00Z", end = "2028-01-03T00:00:00Z" },
+    ])
+    error_message = "maintenance_window_auto_upgrade.not_allowed must render each calendar date as midnight UTC, the form the provider reads back."
+  }
+
+  assert {
+    condition = (
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].frequency == "RelativeMonthly" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].interval == 6 &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].duration == 8 &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].start_time == "23:59" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].utc_offset == "+05:45" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].week_index == "Last" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].day_of_week == "Sunday" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].start_date == "2027-02-28T00:00:00Z"
+    )
+    error_message = "maintenance_window_node_os must render its own caller-supplied fields, independent of maintenance_window_auto_upgrade."
+  }
+
+  assert {
+    condition = azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].not_allowed == toset([
+      { start = "2027-11-01T00:00:00Z", end = "2027-11-01T00:00:00Z" },
+    ])
+    error_message = "maintenance_window_node_os.not_allowed must render each calendar date as midnight UTC, independent of the auto-upgrade window's blackouts."
+  }
+}
+
+# Upper bounds the AKS API accepts for the remaining frequencies.
+run "accepts_aks_maintenance_window_boundary_values" {
+  command = plan
+
+  variables {
+    create_ingress = false
+    aks_maintenance_window_auto_upgrade = {
+      frequency    = "AbsoluteMonthly"
+      interval     = 6
+      duration     = 24
+      start_time   = "00:00"
+      day_of_month = 31
+    }
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 7
+      duration   = 4
+      start_time = "00:00"
+    }
+  }
+
+  assert {
+    condition = (
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].day_of_month == 31 &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_auto_upgrade[0].interval == 6 &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].frequency == "Daily" &&
+      azurerm_kubernetes_cluster.n8n[0].maintenance_window_node_os[0].interval == 7
+    )
+    error_message = "The upper interval and day_of_month bounds the AKS API accepts must pass validation and render."
+  }
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_invalid_frequency" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Monthly"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_zero_interval" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 0
+      duration   = 4
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_fractional_interval" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1.5
+      duration   = 4
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_daily_interval_above_7" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 8
+      duration   = 4
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_weekly_interval_above_4" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency   = "Weekly"
+      interval    = 5
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_absolute_monthly_interval_above_6" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency    = "AbsoluteMonthly"
+      interval     = 7
+      duration     = 4
+      start_time   = "02:00"
+      day_of_month = 1
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_relative_monthly_interval_above_6" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency   = "RelativeMonthly"
+      interval    = 7
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+      week_index  = "First"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_duration_below_4" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 3
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_duration_above_24" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 25
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_null_start_time" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = null
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_malformed_start_time" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "24:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_malformed_utc_offset" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      utc_offset = "UTC"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_utc_offset_with_invalid_minutes" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      utc_offset = "+05:99"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_invalid_day_of_week" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency   = "Weekly"
+      interval    = 1
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Mon"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_day_of_month_zero" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency    = "AbsoluteMonthly"
+      interval     = 1
+      duration     = 4
+      start_time   = "02:00"
+      day_of_month = 0
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_day_of_month_above_31" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency    = "AbsoluteMonthly"
+      interval     = 1
+      duration     = 4
+      start_time   = "02:00"
+      day_of_month = 32
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_invalid_week_index" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency   = "RelativeMonthly"
+      interval    = 1
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+      week_index  = "Fifth"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_weekly_without_day_of_week" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Weekly"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_absolute_monthly_without_day_of_month" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "AbsoluteMonthly"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_relative_monthly_without_week_index" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency   = "RelativeMonthly"
+      interval    = 1
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_daily_with_day_of_week" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency   = "Daily"
+      interval    = 1
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_weekly_with_day_of_month" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency    = "Weekly"
+      interval     = 1
+      duration     = 4
+      start_time   = "02:00"
+      day_of_week  = "Monday"
+      day_of_month = 1
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_weekly_with_week_index" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency   = "Weekly"
+      interval    = 1
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+      week_index  = "First"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_timestamp_start_date" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      start_date = "2027-01-04T00:00:00Z"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_impossible_start_date" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      start_date = "2027-02-30"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_timestamp_not_allowed" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      not_allowed = [
+        { start = "2027-12-20T18:00:00Z", end = "2027-12-27" },
+      ]
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_impossible_not_allowed_date" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      not_allowed = [
+        { start = "2027-13-01", end = "2027-13-02" },
+      ]
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_auto_upgrade_not_allowed_end_before_start" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_auto_upgrade = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      not_allowed = [
+        { start = "2027-12-27", end = "2027-12-20" },
+      ]
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_auto_upgrade,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_invalid_frequency" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Monthly"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_zero_interval" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 0
+      duration   = 4
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_fractional_interval" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1.5
+      duration   = 4
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_daily_interval_above_7" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 8
+      duration   = 4
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_weekly_interval_above_4" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency   = "Weekly"
+      interval    = 5
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_absolute_monthly_interval_above_6" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency    = "AbsoluteMonthly"
+      interval     = 7
+      duration     = 4
+      start_time   = "02:00"
+      day_of_month = 1
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_relative_monthly_interval_above_6" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency   = "RelativeMonthly"
+      interval    = 7
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+      week_index  = "First"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_duration_below_4" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 3
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_duration_above_24" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 25
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_null_start_time" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = null
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_malformed_start_time" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "24:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_malformed_utc_offset" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      utc_offset = "UTC"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_utc_offset_with_invalid_minutes" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      utc_offset = "+05:99"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_invalid_day_of_week" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency   = "Weekly"
+      interval    = 1
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Mon"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_day_of_month_zero" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency    = "AbsoluteMonthly"
+      interval     = 1
+      duration     = 4
+      start_time   = "02:00"
+      day_of_month = 0
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_day_of_month_above_31" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency    = "AbsoluteMonthly"
+      interval     = 1
+      duration     = 4
+      start_time   = "02:00"
+      day_of_month = 32
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_invalid_week_index" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency   = "RelativeMonthly"
+      interval    = 1
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+      week_index  = "Fifth"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_weekly_without_day_of_week" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Weekly"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_absolute_monthly_without_day_of_month" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "AbsoluteMonthly"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_relative_monthly_without_week_index" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency   = "RelativeMonthly"
+      interval    = 1
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_daily_with_day_of_week" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency   = "Daily"
+      interval    = 1
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_weekly_with_day_of_month" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency    = "Weekly"
+      interval     = 1
+      duration     = 4
+      start_time   = "02:00"
+      day_of_week  = "Monday"
+      day_of_month = 1
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_weekly_with_week_index" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency   = "Weekly"
+      interval    = 1
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+      week_index  = "First"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_timestamp_start_date" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      start_date = "2027-01-04T00:00:00Z"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_impossible_start_date" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      start_date = "2027-02-30"
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_timestamp_not_allowed" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      not_allowed = [
+        { start = "2027-12-20T18:00:00Z", end = "2027-12-27" },
+      ]
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_impossible_not_allowed_date" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      not_allowed = [
+        { start = "2027-13-01", end = "2027-13-02" },
+      ]
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "rejects_aks_maintenance_window_node_os_not_allowed_end_before_start" {
+  command = plan
+
+  variables {
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "02:00"
+      not_allowed = [
+        { start = "2027-12-27", end = "2027-12-20" },
+      ]
+    }
+  }
+
+  expect_failures = [
+    var.aks_maintenance_window_node_os,
+  ]
+}
+
+run "aks_kubernetes_version_within_documented_support_floor_warns_below_the_floor" {
+  command = plan
+
+  variables {
+    aks_kubernetes_version = "1.30"
+  }
+
+  expect_failures = [check.aks_kubernetes_version_within_documented_support_floor]
 }
 
 run "aks_api_authorized_ranges_render_when_supplied" {

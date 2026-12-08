@@ -257,6 +257,11 @@ module "n8n" {
 
   aks_api_authorized_ip_ranges = var.aks_api_authorized_ip_ranges
 
+  aks_automatic_upgrade_channel       = var.aks_automatic_upgrade_channel
+  aks_node_os_upgrade_channel         = var.aks_node_os_upgrade_channel
+  aks_maintenance_window_auto_upgrade = var.aks_maintenance_window_auto_upgrade
+  aks_maintenance_window_node_os      = var.aks_maintenance_window_node_os
+
   create_ingress                               = false
   app_gateway_tls_cert_secret_id               = module.tls_self_signed_admin.app_gateway_tls_cert_secret_id
   app_gateway_keyvault_id                      = null

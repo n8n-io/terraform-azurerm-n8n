@@ -378,6 +378,267 @@ variable "aks_network_policy" {
   }
 }
 
+# AKS platform-initiated upgrades (issue #95). Starting 2027-06-01, AKS
+# force-upgrades any cluster running an unsupported Kubernetes minor after a
+# 60-day grace period (Azure Service Health advisory 6H03-S40;
+# https://learn.microsoft.com/azure/aks/supported-kubernetes-versions). The
+# four inputs below are opt-in and null/empty by default, matching today's
+# behavior (no auto-upgrade channel, no node-OS channel override, no
+# maintenance window), wired into azurerm_kubernetes_cluster.n8n in aks.tf
+# only when set. See docs/upgrading-kubernetes.md for the full routine and
+# docs/troubleshooting.md for the plan-wants-to-downgrade symptom these
+# interact with.
+#
+# ignore_changes decision: Terraform's lifecycle.ignore_changes must be a
+# static list (a Terraform language rule, not a provider limit), so it
+# cannot conditionally include
+# kubernetes_version only while an upgrade channel is set, and adding it
+# unconditionally would make aks_kubernetes_version inert for every caller,
+# including the majority who never set a channel. So kubernetes_version
+# stays out of ignore_changes, and aks_automatic_upgrade_channel's
+# validation instead requires a minor alias (never an exact patch) whenever
+# a channel that can move the version ("patch", "stable", "rapid") is set,
+# so an Azure-applied patch within the pinned minor stays compatible with
+# the alias. "stable" and "rapid" can still move the control plane's MINOR
+# automatically; a minor alias does not prevent that conflict, only the
+# patch-level one — see the troubleshooting entry for the manual fix.
+
+variable "aks_automatic_upgrade_channel" {
+  description = "AKS cluster auto-upgrade channel (`automatic_upgrade_channel`): null (the default — Azure's \"none\", no automatic upgrades, today's behavior), \"patch\" (patches within aks_kubernetes_version's pinned minor only), \"stable\" (the most recent GA minor, one behind the latest), \"rapid\" (the latest supported GA minor and patch, according to Azure's rollout cadence), or \"node-image\" (legacy, and Microsoft no longer recommends it: node image only, no Kubernetes version change; use aks_node_os_upgrade_channel = \"NodeImage\" instead). \"stable\" and \"rapid\" can advance the control plane's MINOR version without a Terraform apply; \"patch\" only advances the patch within the pinned minor. aks_kubernetes_version must be a minor alias (e.g. \"1.36\", never \"1.36.5\") whenever this is \"patch\", \"stable\", or \"rapid\" (validated below): see the comment above this variable for why the module cannot instead add kubernetes_version to lifecycle.ignore_changes. Even with a minor alias, \"stable\"/\"rapid\" can still move the minor out from under the pinned value; when that happens, the next plan wants to \"downgrade\" back to the old value and AKS rejects it — see docs/troubleshooting.md, \"plan wants to downgrade the Kubernetes version after an AKS platform upgrade\", for the fix (raise aks_kubernetes_version to the running version, then review n8n_chart_version and, with install_keda = true, keda_chart_version). AKS does not support upgrading only the control plane while any cluster auto-upgrade channel is set, so the aks_node_pools_follow_cluster_version = false procedure in docs/troubleshooting.md only applies while this is null. Has no effect when create_aks = false. https://learn.microsoft.com/azure/aks/auto-upgrade-cluster, https://learn.microsoft.com/azure/aks/supported-kubernetes-versions."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.aks_automatic_upgrade_channel == null || contains(["patch", "rapid", "node-image", "stable"], var.aks_automatic_upgrade_channel)
+    error_message = "aks_automatic_upgrade_channel must be null, \"patch\", \"rapid\", \"node-image\", or \"stable\"."
+  }
+
+  validation {
+    condition = (
+      var.aks_automatic_upgrade_channel == null ||
+      !contains(["patch", "stable", "rapid"], var.aks_automatic_upgrade_channel) ||
+      can(regex("^[0-9]+\\.[0-9]+$", var.aks_kubernetes_version))
+    )
+    error_message = "aks_kubernetes_version must be a minor-only alias (e.g. \"1.36\", not \"1.36.5\") whenever aks_automatic_upgrade_channel is \"patch\", \"stable\", or \"rapid\": Azure advances the control plane within that channel on its own schedule, and a pinned exact patch conflicts with the next Terraform plan the same way an out-of-date minor alias does (see the variable description)."
+  }
+}
+
+variable "aks_node_os_upgrade_channel" {
+  description = "AKS node OS upgrade channel (`node_os_upgrade_channel`). Null (the default) uses the azurerm provider's schema default, \"NodeImage\", which is what every cluster this module created before this input existed already runs, so null plans no change. \"NodeImage\": AKS reimages nodes with a newly patched node image about once a week, draining and surge-replacing them under the pool's max_surge and the node OS maintenance window. \"SecurityPatch\": AKS applies AKS-tested, security-only patches, patching nodes live without draining pods when it can and reimaging them only when needed (for example for some kernel patches); it keeps extra node images in the node resource group, which has an extra cost. \"Unmanaged\": the node OS patches itself (on Ubuntu and Azure Linux, unattended upgrades roughly once a day), outside AKS maintenance windows, and reboots are left to you (for example with kured); switching from \"NodeImage\" to \"Unmanaged\" reimages every node once. \"None\": no automatic security updates at all; you own OS patching. The node OS channel never changes kubernetes_version, so it never causes the plan conflict that aks_automatic_upgrade_channel's \"stable\" and \"rapid\" can. Azure requires this to be \"NodeImage\" whenever aks_automatic_upgrade_channel is the legacy \"node-image\" (validated below); prefer leaving aks_automatic_upgrade_channel null or \"patch\" and setting this to \"NodeImage\" instead. Has no effect when create_aks = false. https://learn.microsoft.com/azure/aks/auto-upgrade-node-os-image."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.aks_node_os_upgrade_channel == null || contains(["Unmanaged", "SecurityPatch", "NodeImage", "None"], var.aks_node_os_upgrade_channel)
+    error_message = "aks_node_os_upgrade_channel must be null, \"Unmanaged\", \"SecurityPatch\", \"NodeImage\", or \"None\"."
+  }
+
+  validation {
+    condition     = var.aks_automatic_upgrade_channel != "node-image" || (var.aks_node_os_upgrade_channel == null || var.aks_node_os_upgrade_channel == "NodeImage")
+    error_message = "aks_node_os_upgrade_channel must be null or \"NodeImage\" when aks_automatic_upgrade_channel is \"node-image\"; Azure rejects any other combination."
+  }
+}
+
+variable "aks_maintenance_window_auto_upgrade" {
+  description = "Optional maintenance window restricting when AKS applies aks_automatic_upgrade_channel upgrades (`maintenance_window_auto_upgrade`). Null (the default) lets Azure pick any time, which can land during business hours and surge-replace every node. Setting this creates an azurerm-managed `aksManagedAutoUpgradeSchedule` maintenance configuration, confirmable with `az aks maintenanceconfiguration show --cluster-name <cluster> -g <resource_group> -n aksManagedAutoUpgradeSchedule`. frequency is one of \"Daily\", \"Weekly\", \"AbsoluteMonthly\", or \"RelativeMonthly\". interval is the recurrence count for that frequency, within the ranges the AKS API accepts: 1-7 days for Daily, 1-4 weeks for Weekly, or 1-6 months for AbsoluteMonthly and RelativeMonthly. duration is the window length in whole hours (4-24). start_time (required, \"HH:mm\" from \"00:00\" to \"23:59\") is when the window opens, in the time zone utc_offset sets (\"+HH:mm\" or \"-HH:mm\", default \"+00:00\"). Each frequency takes exactly its own selectors and rejects the others: day_of_week (a full weekday name, e.g. \"Monday\") with \"Weekly\"; day_of_month (1-31) with \"AbsoluteMonthly\"; day_of_week plus week_index (\"First\", \"Second\", \"Third\", \"Fourth\", or \"Last\") with \"RelativeMonthly\"; none with \"Daily\". start_date (optional, a calendar date \"YYYY-MM-DD\") keeps the window inactive until that date. not_allowed lists blackout spans as calendar dates (start and end \"YYYY-MM-DD\", end on or after start, e.g. a release freeze): AKS stores blackouts as whole dates with no time of day, so times are not accepted. AKS can still run urgent or critical maintenance inside a blackout or outside the window. The window only schedules upgrades; it does not turn them on. It is only meaningful alongside a non-null aks_automatic_upgrade_channel, and AKS-initiated upgrades of an unsupported version ignore it. Has no effect when create_aks = false. https://learn.microsoft.com/azure/aks/planned-maintenance."
+  type = object({
+    frequency    = string
+    interval     = number
+    duration     = number
+    start_time   = string
+    utc_offset   = optional(string, "+00:00")
+    day_of_week  = optional(string)
+    day_of_month = optional(number)
+    week_index   = optional(string)
+    start_date   = optional(string)
+    not_allowed = optional(list(object({
+      start = string
+      end   = string
+    })), [])
+  })
+  default = null
+
+  validation {
+    condition     = var.aks_maintenance_window_auto_upgrade == null || contains(["Daily", "Weekly", "AbsoluteMonthly", "RelativeMonthly"], var.aks_maintenance_window_auto_upgrade.frequency)
+    error_message = "aks_maintenance_window_auto_upgrade.frequency must be \"Daily\", \"Weekly\", \"AbsoluteMonthly\", or \"RelativeMonthly\"."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_auto_upgrade == null || (var.aks_maintenance_window_auto_upgrade.interval == floor(var.aks_maintenance_window_auto_upgrade.interval) && var.aks_maintenance_window_auto_upgrade.interval >= 1 && var.aks_maintenance_window_auto_upgrade.interval <= lookup({ Daily = 7, Weekly = 4, AbsoluteMonthly = 6, RelativeMonthly = 6 }, var.aks_maintenance_window_auto_upgrade.frequency, 6))
+    error_message = "aks_maintenance_window_auto_upgrade.interval must be a whole number from 1 to 7 for \"Daily\" (days), 1 to 4 for \"Weekly\" (weeks), or 1 to 6 for \"AbsoluteMonthly\" and \"RelativeMonthly\" (months), the ranges the AKS maintenance configuration API accepts."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_auto_upgrade == null || (var.aks_maintenance_window_auto_upgrade.duration == floor(var.aks_maintenance_window_auto_upgrade.duration) && var.aks_maintenance_window_auto_upgrade.duration >= 4 && var.aks_maintenance_window_auto_upgrade.duration <= 24)
+    error_message = "aks_maintenance_window_auto_upgrade.duration must be a whole number of hours between 4 and 24 (inclusive)."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_auto_upgrade == null || can(regex("^([01][0-9]|2[0-3]):[0-5][0-9]$", var.aks_maintenance_window_auto_upgrade.start_time))
+    error_message = "aks_maintenance_window_auto_upgrade.start_time must be formatted \"HH:mm\" between \"00:00\" and \"23:59\" (e.g. \"02:00\"). The AKS API requires a start time."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_auto_upgrade == null || can(regex("^[+-][0-9]{2}:[0-5][0-9]$", var.aks_maintenance_window_auto_upgrade.utc_offset))
+    error_message = "aks_maintenance_window_auto_upgrade.utc_offset must be formatted \"+HH:mm\" or \"-HH:mm\" (e.g. \"+01:00\"), or omitted for \"+00:00\"."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_auto_upgrade == null || var.aks_maintenance_window_auto_upgrade.day_of_week == null || contains(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"], var.aks_maintenance_window_auto_upgrade.day_of_week)
+    error_message = "aks_maintenance_window_auto_upgrade.day_of_week must be null or a full weekday name (e.g. \"Monday\")."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_auto_upgrade == null || var.aks_maintenance_window_auto_upgrade.day_of_month == null || (var.aks_maintenance_window_auto_upgrade.day_of_month == floor(var.aks_maintenance_window_auto_upgrade.day_of_month) && var.aks_maintenance_window_auto_upgrade.day_of_month >= 1 && var.aks_maintenance_window_auto_upgrade.day_of_month <= 31)
+    error_message = "aks_maintenance_window_auto_upgrade.day_of_month must be null or a whole number between 1 and 31 (inclusive)."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_auto_upgrade == null || var.aks_maintenance_window_auto_upgrade.week_index == null || contains(["First", "Second", "Third", "Fourth", "Last"], var.aks_maintenance_window_auto_upgrade.week_index)
+    error_message = "aks_maintenance_window_auto_upgrade.week_index must be null, \"First\", \"Second\", \"Third\", \"Fourth\", or \"Last\"."
+  }
+
+  validation {
+    condition = var.aks_maintenance_window_auto_upgrade == null || (
+      (var.aks_maintenance_window_auto_upgrade.frequency != "Weekly" || var.aks_maintenance_window_auto_upgrade.day_of_week != null) &&
+      (var.aks_maintenance_window_auto_upgrade.frequency != "AbsoluteMonthly" || var.aks_maintenance_window_auto_upgrade.day_of_month != null) &&
+      (var.aks_maintenance_window_auto_upgrade.frequency != "RelativeMonthly" || (var.aks_maintenance_window_auto_upgrade.day_of_week != null && var.aks_maintenance_window_auto_upgrade.week_index != null))
+    )
+    error_message = "aks_maintenance_window_auto_upgrade is missing a selector for its frequency: \"Weekly\" needs day_of_week, \"AbsoluteMonthly\" needs day_of_month, and \"RelativeMonthly\" needs both day_of_week and week_index."
+  }
+
+  validation {
+    condition = var.aks_maintenance_window_auto_upgrade == null || (
+      (var.aks_maintenance_window_auto_upgrade.day_of_week == null || contains(["Weekly", "RelativeMonthly"], var.aks_maintenance_window_auto_upgrade.frequency)) &&
+      (var.aks_maintenance_window_auto_upgrade.day_of_month == null || var.aks_maintenance_window_auto_upgrade.frequency == "AbsoluteMonthly") &&
+      (var.aks_maintenance_window_auto_upgrade.week_index == null || var.aks_maintenance_window_auto_upgrade.frequency == "RelativeMonthly")
+    )
+    error_message = "aks_maintenance_window_auto_upgrade sets a selector its frequency does not use: day_of_week applies only to \"Weekly\" and \"RelativeMonthly\", day_of_month only to \"AbsoluteMonthly\", and week_index only to \"RelativeMonthly\". AKS ignores the others, so Terraform would show a change on every plan. Remove them."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_auto_upgrade == null || var.aks_maintenance_window_auto_upgrade.start_date == null || (can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", var.aks_maintenance_window_auto_upgrade.start_date)) && can(formatdate("YYYY", "${var.aks_maintenance_window_auto_upgrade.start_date}T00:00:00Z")))
+    error_message = "aks_maintenance_window_auto_upgrade.start_date must be null or a valid calendar date formatted \"YYYY-MM-DD\" (e.g. \"2027-01-04\")."
+  }
+
+  validation {
+    condition = var.aks_maintenance_window_auto_upgrade == null || alltrue([
+      for span in var.aks_maintenance_window_auto_upgrade.not_allowed :
+      can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", span.start)) && can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", span.end)) &&
+      can(formatdate("YYYY", "${span.start}T00:00:00Z")) && can(formatdate("YYYY", "${span.end}T00:00:00Z"))
+    ])
+    error_message = "aks_maintenance_window_auto_upgrade.not_allowed entries' start and end must be valid calendar dates formatted \"YYYY-MM-DD\" (e.g. \"2027-12-20\"). AKS stores blackouts as whole dates, so times of day are not accepted."
+  }
+
+  validation {
+    condition = var.aks_maintenance_window_auto_upgrade == null || alltrue([
+      for span in var.aks_maintenance_window_auto_upgrade.not_allowed :
+      try(timecmp("${span.end}T00:00:00Z", "${span.start}T00:00:00Z") >= 0, true)
+    ])
+    error_message = "aks_maintenance_window_auto_upgrade.not_allowed entries' end must be on or after their start."
+  }
+}
+
+variable "aks_maintenance_window_node_os" {
+  description = "Optional maintenance window restricting when AKS applies aks_node_os_upgrade_channel node OS upgrades (`maintenance_window_node_os`). Null (the default) lets Azure pick any time. Setting this creates an azurerm-managed `aksManagedNodeOSUpgradeSchedule` maintenance configuration, confirmable with `az aks maintenanceconfiguration show --cluster-name <cluster> -g <resource_group> -n aksManagedNodeOSUpgradeSchedule`. Same shape and rules as aks_maintenance_window_auto_upgrade: frequency is one of \"Daily\", \"Weekly\", \"AbsoluteMonthly\", or \"RelativeMonthly\". interval is the recurrence count for that frequency, within the ranges the AKS API accepts: 1-7 days for Daily, 1-4 weeks for Weekly, or 1-6 months for AbsoluteMonthly and RelativeMonthly. duration is the window length in whole hours (4-24). start_time (required, \"HH:mm\" from \"00:00\" to \"23:59\") is when the window opens, in the time zone utc_offset sets (\"+HH:mm\" or \"-HH:mm\", default \"+00:00\"). Each frequency takes exactly its own selectors and rejects the others: day_of_week (a full weekday name, e.g. \"Monday\") with \"Weekly\"; day_of_month (1-31) with \"AbsoluteMonthly\"; day_of_week plus week_index (\"First\", \"Second\", \"Third\", \"Fourth\", or \"Last\") with \"RelativeMonthly\"; none with \"Daily\". start_date (optional, a calendar date \"YYYY-MM-DD\") keeps the window inactive until that date. not_allowed lists blackout spans as calendar dates (start and end \"YYYY-MM-DD\", end on or after start, e.g. a release freeze): AKS stores blackouts as whole dates with no time of day, so times are not accepted. AKS can still run urgent or critical maintenance inside a blackout or outside the window. The window only schedules AKS-managed node OS upgrades (\"NodeImage\", the provider default, or \"SecurityPatch\"); it does not turn patching on, and it does not schedule the OS's own patching under \"Unmanaged\". Has no effect when create_aks = false. https://learn.microsoft.com/azure/aks/planned-maintenance."
+  type = object({
+    frequency    = string
+    interval     = number
+    duration     = number
+    start_time   = string
+    utc_offset   = optional(string, "+00:00")
+    day_of_week  = optional(string)
+    day_of_month = optional(number)
+    week_index   = optional(string)
+    start_date   = optional(string)
+    not_allowed = optional(list(object({
+      start = string
+      end   = string
+    })), [])
+  })
+  default = null
+
+  validation {
+    condition     = var.aks_maintenance_window_node_os == null || contains(["Daily", "Weekly", "AbsoluteMonthly", "RelativeMonthly"], var.aks_maintenance_window_node_os.frequency)
+    error_message = "aks_maintenance_window_node_os.frequency must be \"Daily\", \"Weekly\", \"AbsoluteMonthly\", or \"RelativeMonthly\"."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_node_os == null || (var.aks_maintenance_window_node_os.interval == floor(var.aks_maintenance_window_node_os.interval) && var.aks_maintenance_window_node_os.interval >= 1 && var.aks_maintenance_window_node_os.interval <= lookup({ Daily = 7, Weekly = 4, AbsoluteMonthly = 6, RelativeMonthly = 6 }, var.aks_maintenance_window_node_os.frequency, 6))
+    error_message = "aks_maintenance_window_node_os.interval must be a whole number from 1 to 7 for \"Daily\" (days), 1 to 4 for \"Weekly\" (weeks), or 1 to 6 for \"AbsoluteMonthly\" and \"RelativeMonthly\" (months), the ranges the AKS maintenance configuration API accepts."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_node_os == null || (var.aks_maintenance_window_node_os.duration == floor(var.aks_maintenance_window_node_os.duration) && var.aks_maintenance_window_node_os.duration >= 4 && var.aks_maintenance_window_node_os.duration <= 24)
+    error_message = "aks_maintenance_window_node_os.duration must be a whole number of hours between 4 and 24 (inclusive)."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_node_os == null || can(regex("^([01][0-9]|2[0-3]):[0-5][0-9]$", var.aks_maintenance_window_node_os.start_time))
+    error_message = "aks_maintenance_window_node_os.start_time must be formatted \"HH:mm\" between \"00:00\" and \"23:59\" (e.g. \"02:00\"). The AKS API requires a start time."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_node_os == null || can(regex("^[+-][0-9]{2}:[0-5][0-9]$", var.aks_maintenance_window_node_os.utc_offset))
+    error_message = "aks_maintenance_window_node_os.utc_offset must be formatted \"+HH:mm\" or \"-HH:mm\" (e.g. \"+01:00\"), or omitted for \"+00:00\"."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_node_os == null || var.aks_maintenance_window_node_os.day_of_week == null || contains(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"], var.aks_maintenance_window_node_os.day_of_week)
+    error_message = "aks_maintenance_window_node_os.day_of_week must be null or a full weekday name (e.g. \"Monday\")."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_node_os == null || var.aks_maintenance_window_node_os.day_of_month == null || (var.aks_maintenance_window_node_os.day_of_month == floor(var.aks_maintenance_window_node_os.day_of_month) && var.aks_maintenance_window_node_os.day_of_month >= 1 && var.aks_maintenance_window_node_os.day_of_month <= 31)
+    error_message = "aks_maintenance_window_node_os.day_of_month must be null or a whole number between 1 and 31 (inclusive)."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_node_os == null || var.aks_maintenance_window_node_os.week_index == null || contains(["First", "Second", "Third", "Fourth", "Last"], var.aks_maintenance_window_node_os.week_index)
+    error_message = "aks_maintenance_window_node_os.week_index must be null, \"First\", \"Second\", \"Third\", \"Fourth\", or \"Last\"."
+  }
+
+  validation {
+    condition = var.aks_maintenance_window_node_os == null || (
+      (var.aks_maintenance_window_node_os.frequency != "Weekly" || var.aks_maintenance_window_node_os.day_of_week != null) &&
+      (var.aks_maintenance_window_node_os.frequency != "AbsoluteMonthly" || var.aks_maintenance_window_node_os.day_of_month != null) &&
+      (var.aks_maintenance_window_node_os.frequency != "RelativeMonthly" || (var.aks_maintenance_window_node_os.day_of_week != null && var.aks_maintenance_window_node_os.week_index != null))
+    )
+    error_message = "aks_maintenance_window_node_os is missing a selector for its frequency: \"Weekly\" needs day_of_week, \"AbsoluteMonthly\" needs day_of_month, and \"RelativeMonthly\" needs both day_of_week and week_index."
+  }
+
+  validation {
+    condition = var.aks_maintenance_window_node_os == null || (
+      (var.aks_maintenance_window_node_os.day_of_week == null || contains(["Weekly", "RelativeMonthly"], var.aks_maintenance_window_node_os.frequency)) &&
+      (var.aks_maintenance_window_node_os.day_of_month == null || var.aks_maintenance_window_node_os.frequency == "AbsoluteMonthly") &&
+      (var.aks_maintenance_window_node_os.week_index == null || var.aks_maintenance_window_node_os.frequency == "RelativeMonthly")
+    )
+    error_message = "aks_maintenance_window_node_os sets a selector its frequency does not use: day_of_week applies only to \"Weekly\" and \"RelativeMonthly\", day_of_month only to \"AbsoluteMonthly\", and week_index only to \"RelativeMonthly\". AKS ignores the others, so Terraform would show a change on every plan. Remove them."
+  }
+
+  validation {
+    condition     = var.aks_maintenance_window_node_os == null || var.aks_maintenance_window_node_os.start_date == null || (can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", var.aks_maintenance_window_node_os.start_date)) && can(formatdate("YYYY", "${var.aks_maintenance_window_node_os.start_date}T00:00:00Z")))
+    error_message = "aks_maintenance_window_node_os.start_date must be null or a valid calendar date formatted \"YYYY-MM-DD\" (e.g. \"2027-01-04\")."
+  }
+
+  validation {
+    condition = var.aks_maintenance_window_node_os == null || alltrue([
+      for span in var.aks_maintenance_window_node_os.not_allowed :
+      can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", span.start)) && can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", span.end)) &&
+      can(formatdate("YYYY", "${span.start}T00:00:00Z")) && can(formatdate("YYYY", "${span.end}T00:00:00Z"))
+    ])
+    error_message = "aks_maintenance_window_node_os.not_allowed entries' start and end must be valid calendar dates formatted \"YYYY-MM-DD\" (e.g. \"2027-12-20\"). AKS stores blackouts as whole dates, so times of day are not accepted."
+  }
+
+  validation {
+    condition = var.aks_maintenance_window_node_os == null || alltrue([
+      for span in var.aks_maintenance_window_node_os.not_allowed :
+      try(timecmp("${span.end}T00:00:00Z", "${span.start}T00:00:00Z") >= 0, true)
+    ])
+    error_message = "aks_maintenance_window_node_os.not_allowed entries' end must be on or after their start."
+  }
+}
+
 # Consumed by database.tf (section 3).
 variable "postgres_subnet_id" {
   description = "Resource ID of the subnet the PostgreSQL Flexible Server is injected into. Must be delegated to `Microsoft.DBforPostgreSQL/flexibleServers` and contain no other workloads (Flexible Server consumes the entire subnet). Format: /subscriptions/<sub>/.../subnets/<name>."

@@ -255,3 +255,65 @@ run "accepts_partner_id_pid_partnercenter_form" {
     }
   }
 }
+
+# Checks only this example's own passthrough declarations: an example test
+# cannot read module.n8n's inputs. tests/defaults.tftest.hcl in the
+# repository root asserts that null inputs render no auto-upgrade channel,
+# the provider's "NodeImage" node OS channel, and no maintenance windows.
+run "large_tier_aks_upgrade_inputs_default_to_null" {
+  command = plan
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nlarge-tls-test.vault.azure.net/secrets/n8nlarge-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  assert {
+    condition = (
+      var.aks_automatic_upgrade_channel == null &&
+      var.aks_node_os_upgrade_channel == null &&
+      var.aks_maintenance_window_auto_upgrade == null &&
+      var.aks_maintenance_window_node_os == null
+    )
+    error_message = "This example's passthrough variables for the AKS upgrade inputs must default to null, the same as the root module's defaults."
+  }
+}
+
+# This run only proves the example plans with every AKS upgrade-channel
+# input set (an object shape or attribute-name mismatch would fail the plan
+# here, not silently drop the value). tflint's terraform_unused_declarations
+# rule fails CI if main.tf stops passing a value through to module.n8n, and
+# the root module's own test suite asserts the rendered
+# azurerm_kubernetes_cluster attributes.
+run "large_tier_accepts_aks_automatic_upgrade_inputs" {
+  command = plan
+
+  override_resource {
+    target          = module.tls_self_signed.azurerm_key_vault_certificate.self_signed
+    override_during = plan
+    values = {
+      secret_id = "https://n8nlarge-tls-test.vault.azure.net/secrets/n8nlarge-n8n-tls/0123456789abcdef0123456789abcdef"
+    }
+  }
+
+  variables {
+    aks_automatic_upgrade_channel = "patch"
+    aks_node_os_upgrade_channel   = "SecurityPatch"
+    aks_maintenance_window_auto_upgrade = {
+      frequency   = "Weekly"
+      interval    = 1
+      duration    = 4
+      start_time  = "02:00"
+      day_of_week = "Monday"
+    }
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "03:00"
+    }
+  }
+}

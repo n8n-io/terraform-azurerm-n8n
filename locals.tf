@@ -90,6 +90,18 @@ locals {
   # aks_kubernetes_version.
   aks_node_pool_orchestrator_version = var.aks_node_pools_follow_cluster_version ? var.aks_kubernetes_version : null
 
+  # Hand-maintained, deliberately conservative floor for
+  # check.aks_kubernetes_version_within_documented_support_floor (aks.tf,
+  # issue #95 acceptance criterion 5). Terraform cannot query Azure's live
+  # supported-versions window at plan time, so this is not derived from
+  # anything computable — update it by hand when
+  # https://learn.microsoft.com/azure/aks/supported-kubernetes-versions
+  # moves, and keep it at or below every version this module actively
+  # tests (the aks_kubernetes_version default and the keda_chart_version
+  # tested window are both minor 36 as of this writing) so a default
+  # configuration never trips the warning.
+  aks_kubernetes_minimum_supported_minor = 33
+
   # The aks_cluster UserAssigned identity (aks.tf) replaces SystemAssigned
   # for either of two reasons: a BYO private DNS zone (above), or KMS etcd
   # encryption, which AKS rejects on a SystemAssigned identity ("Azure Key

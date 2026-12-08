@@ -72,6 +72,72 @@ variable "aks_api_authorized_ip_ranges" {
   }
 }
 
+# Passthroughs for the root module's AKS platform-initiated upgrade inputs
+# (issue #95). Null (the default) matches the root module's own defaults, so
+# leaving them unset plans no change.
+
+# no validation: the root module validates the channel enum and its
+# cross-variable rules (aks_kubernetes_version minor-alias requirement,
+# node-image/node_os_upgrade_channel coupling).
+variable "aks_automatic_upgrade_channel" {
+  description = "Passed through to the root module's aks_automatic_upgrade_channel. Null (the default) keeps today's behavior (no AKS auto-upgrade channel). \"patch\", \"stable\", and \"rapid\" require aks_kubernetes_version to be a minor alias such as \"1.36\", never an exact patch such as \"1.36.5\"; the root module's default, \"1.36\", already is one. This example does not expose aks_kubernetes_version as its own input, so to pin or raise it (for example after \"stable\" or \"rapid\" moves the cluster to a newer minor) set `aks_kubernetes_version = \"1.37\"`, using the cluster's running minor, in the module \"n8n\" block of main.tf. See the root variable's description and docs/troubleshooting.md in the repository root before setting \"stable\" or \"rapid\"."
+  type        = string
+  default     = null
+}
+
+# no validation: the root module validates the channel enum and the
+# node-image coupling.
+variable "aks_node_os_upgrade_channel" {
+  description = "Passed through to the root module's aks_node_os_upgrade_channel. Null (the default) uses the azurerm provider default, \"NodeImage\", which existing clusters already run. See the root variable's description for what each channel does to nodes."
+  type        = string
+  default     = null
+}
+
+# no validation: the root module validates the object's shape and
+# cross-field rules (frequency/day_of_week/day_of_month/week_index
+# combinations, duration range, start_time format, not_allowed timestamps).
+variable "aks_maintenance_window_auto_upgrade" {
+  description = "Passed through to the root module's aks_maintenance_window_auto_upgrade. Null (the default) lets Azure pick any time for aks_automatic_upgrade_channel upgrades."
+  type = object({
+    frequency    = string
+    interval     = number
+    duration     = number
+    start_time   = string
+    utc_offset   = optional(string, "+00:00")
+    day_of_week  = optional(string)
+    day_of_month = optional(number)
+    week_index   = optional(string)
+    start_date   = optional(string)
+    not_allowed = optional(list(object({
+      start = string
+      end   = string
+    })), [])
+  })
+  default = null
+}
+
+# no validation: the root module validates the object's shape and
+# cross-field rules.
+variable "aks_maintenance_window_node_os" {
+  description = "Passed through to the root module's aks_maintenance_window_node_os. Null (the default) lets Azure pick any time for aks_node_os_upgrade_channel upgrades."
+  type = object({
+    frequency    = string
+    interval     = number
+    duration     = number
+    start_time   = string
+    utc_offset   = optional(string, "+00:00")
+    day_of_week  = optional(string)
+    day_of_month = optional(number)
+    week_index   = optional(string)
+    start_date   = optional(string)
+    not_allowed = optional(list(object({
+      start = string
+      end   = string
+    })), [])
+  })
+  default = null
+}
+
 variable "n8n_license_key" {
   description = "n8n Enterprise license activation key."
   type        = string
