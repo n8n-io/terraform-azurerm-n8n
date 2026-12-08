@@ -241,13 +241,18 @@ resource "azurerm_kubernetes_cluster" "n8n" {
   }
 
   # AKS platform-initiated upgrades (issue #95). automatic_upgrade_channel
-  # and node_os_upgrade_channel are plain Optional string attributes in this
-  # provider version (not Optional+Computed), so passing the variable
-  # through directly is byte-identical to omitting the attribute whenever it
-  # is null — unlike private_dns_zone_id above, no coalesce/explicit-value
-  # handling is needed here. See the variables.tf comment above
+  # has no provider default, so null omits it (Azure's "none").
+  # node_os_upgrade_channel has a provider schema default of "NodeImage",
+  # so null sends "NodeImage", the value every cluster this module created
+  # earlier already holds. See the variables.tf comment above
   # aks_automatic_upgrade_channel for the ignore_changes / minor-alias
   # decision this pairs with.
+  #
+  # The maintenance windows take calendar dates for start_date and
+  # not_allowed. The provider keeps only the date part of these RFC3339
+  # values and reads them back as midnight UTC, so the module appends
+  # "T00:00:00Z" itself: any other time of day would be dropped on apply and
+  # show as a change on every plan.
   automatic_upgrade_channel = var.aks_automatic_upgrade_channel
   node_os_upgrade_channel   = var.aks_node_os_upgrade_channel
 
@@ -263,14 +268,14 @@ resource "azurerm_kubernetes_cluster" "n8n" {
       week_index   = maintenance_window_auto_upgrade.value.week_index
       start_time   = maintenance_window_auto_upgrade.value.start_time
       utc_offset   = maintenance_window_auto_upgrade.value.utc_offset
-      start_date   = maintenance_window_auto_upgrade.value.start_date
+      start_date   = maintenance_window_auto_upgrade.value.start_date == null ? null : "${maintenance_window_auto_upgrade.value.start_date}T00:00:00Z"
 
       dynamic "not_allowed" {
         for_each = maintenance_window_auto_upgrade.value.not_allowed
 
         content {
-          start = not_allowed.value.start
-          end   = not_allowed.value.end
+          start = "${not_allowed.value.start}T00:00:00Z"
+          end   = "${not_allowed.value.end}T00:00:00Z"
         }
       }
     }
@@ -288,14 +293,14 @@ resource "azurerm_kubernetes_cluster" "n8n" {
       week_index   = maintenance_window_node_os.value.week_index
       start_time   = maintenance_window_node_os.value.start_time
       utc_offset   = maintenance_window_node_os.value.utc_offset
-      start_date   = maintenance_window_node_os.value.start_date
+      start_date   = maintenance_window_node_os.value.start_date == null ? null : "${maintenance_window_node_os.value.start_date}T00:00:00Z"
 
       dynamic "not_allowed" {
         for_each = maintenance_window_node_os.value.not_allowed
 
         content {
-          start = not_allowed.value.start
-          end   = not_allowed.value.end
+          start = "${not_allowed.value.start}T00:00:00Z"
+          end   = "${not_allowed.value.end}T00:00:00Z"
         }
       }
     }

@@ -106,7 +106,7 @@ variable "aks_automatic_upgrade_channel" {
 # no validation: the root module validates the channel enum and the
 # node-image coupling.
 variable "aks_node_os_upgrade_channel" {
-  description = "Passed through to the root module's aks_node_os_upgrade_channel. Null (the default) sends no value; Azure applies its own \"NodeImage\" default."
+  description = "Passed through to the root module's aks_node_os_upgrade_channel. Null (the default) uses the azurerm provider default, \"NodeImage\", which existing clusters already run. See the root variable's description for what each channel does to nodes."
   type        = string
   default     = null
 }
@@ -120,11 +120,11 @@ variable "aks_maintenance_window_auto_upgrade" {
     frequency    = string
     interval     = number
     duration     = number
+    start_time   = string
+    utc_offset   = optional(string, "+00:00")
     day_of_week  = optional(string)
     day_of_month = optional(number)
     week_index   = optional(string)
-    start_time   = optional(string)
-    utc_offset   = optional(string)
     start_date   = optional(string)
     not_allowed = optional(list(object({
       start = string
@@ -142,11 +142,11 @@ variable "aks_maintenance_window_node_os" {
     frequency    = string
     interval     = number
     duration     = number
+    start_time   = string
+    utc_offset   = optional(string, "+00:00")
     day_of_week  = optional(string)
     day_of_month = optional(number)
     week_index   = optional(string)
-    start_time   = optional(string)
-    utc_offset   = optional(string)
     start_date   = optional(string)
     not_allowed = optional(list(object({
       start = string

@@ -286,7 +286,14 @@ run "large_tier_accepts_aks_automatic_upgrade_inputs" {
       frequency   = "Weekly"
       interval    = 1
       duration    = 4
+      start_time  = "02:00"
       day_of_week = "Monday"
+    }
+    aks_maintenance_window_node_os = {
+      frequency  = "Daily"
+      interval   = 1
+      duration   = 4
+      start_time = "03:00"
     }
   }
 }
