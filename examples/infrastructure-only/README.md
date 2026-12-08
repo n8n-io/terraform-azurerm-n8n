@@ -162,7 +162,7 @@ tooling.
    CHART_VERSION=$(terraform output -raw n8n_chart_version)
 
    terraform output -raw n8n_helm_values |
-     helm upgrade --install n8n "$CHART_REPOSITORY" \
+     helm upgrade --install n8n "$CHART_REPOSITORY/n8n" \
        --version "$CHART_VERSION" --namespace "$NS" --values -
    ```
 
@@ -191,6 +191,10 @@ tooling.
    say where to route; reference the rewrite's name from step 5 in your
    Ingress annotations the way
    [`docs/ingress-options.md`](../../docs/ingress-options.md) describes.
+   Your Ingress also needs
+   `appgw.ingress.kubernetes.io/appgw-ssl-certificate: appgw-ssl-cert` — a
+   fixed constant naming the module's gateway listener certificate — or
+   AGIC prunes the Ingress and no traffic reaches n8n.
 
 7. To check the deployment with
    [`tests/scripts/smoke-test.sh`](../../tests/scripts/smoke-test.sh): step 2
@@ -205,8 +209,11 @@ tooling.
 ## Teardown
 
 Remove the cluster side first, while the controllers are running: stop
-Argo CD or Flux from recreating what you delete, then your Ingress, then
-n8n, then the `TriggerAuthentication` and KEDA. Then:
+Argo CD or Flux from recreating what you delete, then your Ingress, the
+webhook `HorizontalPodAutoscaler`, and both `PodDisruptionBudget`s, then
+n8n, then the AGIC rewrite custom resource, the `TriggerAuthentication`,
+and KEDA, then every Secret you created and the `n8n` and `keda`
+namespaces — deleting the namespaces removes anything left in them. Then:
 
 ```bash
 terraform destroy

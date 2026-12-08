@@ -1722,7 +1722,7 @@ ingress_paths=$(kubectl get ingress n8n-ingress -n "$NAMESPACE" \
 
 if [[ -z "$ingress_paths" ]]; then
   skip "Webhook route ownership (no 'n8n-ingress' in namespace '$NAMESPACE')"
-  info "Expected when create_ingress = false: you own the Ingress routes."
+  info "Expected when create_ingress = false or create_kubernetes_resources = false: you own the Ingress routes."
   info "Verify your own route all of: ${WEBHOOK_PREFIXES[*]} → $WEBHOOK_SVC"
 else
   for prefix in "${WEBHOOK_PREFIXES[@]}"; do

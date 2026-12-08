@@ -145,9 +145,20 @@ every `TF_VAR_*` before `terraform test`.
 
 ## 9. Live validation (separate approval; not required for 1-8)
 
-- [ ] 9.1 Default-path upgrade on `examples/small` in swedencentral: plan shows
+- [x] 9.1 Default-path upgrade on `examples/small` in swedencentral: plan shows
   only the `moved` blocks, pods and Secret versions unchanged, second plan empty.
-- [ ] 9.2 Infrastructure-only deploy of the new example: whole module applies
+  Verified live: the plan showed exactly the six `moved` blocks and nothing
+  else, pods/Secret resourceVersions/task-runner token were byte-identical
+  across the switch, the second plan was empty, and the smoke test passed.
+- [x] 9.2 Infrastructure-only deploy of the new example: whole module applies
   with no Kubernetes provider; follow the README to install KEDA, Secrets, and
   n8n; smoke test passes; documented teardown order leaves nothing behind. Run
   `tests/scripts/preflight-region-check.sh` first; tag with `sa-buddy`/`sa-dev`.
+  Verified live: the module applied with zero Kubernetes-API resources, the
+  second plan was empty, and the operator walkthrough worked end to end after
+  fixing two doc defects found during the run (a missing OCI chart-name
+  segment in the Helm install command, and an undocumented required Ingress
+  annotation for the module-managed Application Gateway listener
+  certificate) — both fixed in this change. Teardown in the documented order
+  left nothing Terraform-unaware behind once the order was completed (also
+  expanded in this change to name every operator-created object).

@@ -26,8 +26,13 @@ stay module-managed (`docs/infrastructure-only.md`); only the in-cluster
 operator's own Ingress attaches to the same module-managed gateway and must
 still reproduce every contract below (path-prefix ordering, session
 affinity, `N8N_PROXY_HOPS`), but applies the `n8n_appgw_rewrite_manifest`
-output verbatim instead of writing the `AzureApplicationGatewayRewrite`
-custom resource by hand. With `create_ingress = false` as well, there is no
+custom resource by hand. It must also carry
+`appgw.ingress.kubernetes.io/appgw-ssl-certificate: appgw-ssl-cert`, naming
+the module's gateway listener certificate — a fixed constant
+(`locals.tf`'s `appgw_ingress_default_annotations`), not exposed as a
+module output. Without it AGIC prunes the Ingress outright: no backend
+pool is ever created, so no traffic reaches n8n. With `create_ingress =
+false` as well, there is no
 module-managed gateway to attach to: the operator's Ingress is fully
 caller-owned, as in the `create_ingress = false` case above, and
 `n8n_appgw_rewrite_manifest` is `null`. See

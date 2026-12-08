@@ -128,7 +128,7 @@ After `terraform apply`:
 
 ```bash
 terraform output -raw n8n_helm_values |
-  helm upgrade --install n8n "$(terraform output -raw n8n_chart_repository)" \
+  helm upgrade --install n8n "$(terraform output -raw n8n_chart_repository)/n8n" \
     --version "$(terraform output -raw n8n_chart_version)" \
     --namespace "$(terraform output -raw n8n_namespace)" --values -
 ```
@@ -235,6 +235,15 @@ contract (path-prefix ordering, session affinity, `N8N_PROXY_HOPS`) that
 your Ingress must reproduce, since the module cannot enforce it on an object
 it does not create.
 
+Your Ingress must also carry
+`appgw.ingress.kubernetes.io/appgw-ssl-certificate: appgw-ssl-cert`, naming
+the module's Application Gateway listener certificate. Its value is a fixed
+constant (`locals.tf`'s `appgw_ingress_default_annotations`), not exposed as
+a module output — document it instead of discovering it from source, the
+same way the release name `n8n` above is documented as fixed. Without it,
+AGIC prunes the Ingress outright: no backend pool is ever created, so no
+traffic reaches n8n.
+
 The Application Gateway and the DNS A-records still exist in this mode
 (design decision 2): your Ingress attaches to the same gateway through the
 AGIC addon, and `n8n_domain` already resolves to it.
@@ -244,9 +253,15 @@ AGIC addon, and `n8n_domain` already resolves to it.
 Remove the cluster side first, while the controllers are running:
 
 1. Stop Argo CD or Flux from recreating what you delete.
-2. Delete your Ingress and uninstall n8n.
-3. Delete the KEDA `TriggerAuthentication` and uninstall KEDA.
-4. Run `terraform destroy`.
+2. Delete your Ingress, the webhook `HorizontalPodAutoscaler`, and both
+   `PodDisruptionBudget`s, then uninstall n8n.
+3. Delete the AGIC `AzureApplicationGatewayRewrite` custom resource, the
+   KEDA `TriggerAuthentication`, and uninstall KEDA.
+4. Delete every Secret you created (see
+   [Secrets the operator creates](#secrets-the-operator-creates)) and the
+   `n8n` and `keda` namespaces — deleting a namespace removes everything
+   still in it, so this step alone also covers anything above you missed.
+5. Run `terraform destroy`.
 
 Terraform does not know about anything an operator-installed controller
 created outside its own resources; the Application Gateway, DNS records, and
