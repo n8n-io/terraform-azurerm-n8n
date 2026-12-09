@@ -1154,7 +1154,7 @@ variable "azure_blob_connection_string" {
 
   validation {
     condition     = var.create_kubernetes_resources ? true : var.azure_blob_connection_string == null
-    error_message = "azure_blob_connection_string must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the value would reach nothing, and automatic workload-identity authentication already works there. Setting it would also turn on Shared Key access on the module-managed storage account."
+    error_message = "azure_blob_connection_string must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the value would reach nothing, and automatic workload-identity authentication already works there. With create_blob_storage = true, setting it would also turn on Shared Key access on the module-managed storage account."
   }
 }
 
@@ -1176,7 +1176,7 @@ variable "azure_blob_account_key" {
 
   validation {
     condition     = var.create_kubernetes_resources ? true : var.azure_blob_account_key == null
-    error_message = "azure_blob_account_key must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the value would reach nothing, and automatic workload-identity authentication already works there. Setting it would also turn on Shared Key access on the module-managed storage account."
+    error_message = "azure_blob_account_key must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the value would reach nothing, and automatic workload-identity authentication already works there. With create_blob_storage = true, setting it would also turn on Shared Key access on the module-managed storage account."
   }
 }
 

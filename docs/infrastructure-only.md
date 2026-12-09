@@ -298,9 +298,18 @@ inputs:
 - With `appgw_frontend_mode = "internal"`, add the annotation
   `appgw.ingress.kubernetes.io/use-private-ip: "true"`.
 
-The two path lists are the `n8n_test_webhook_path_prefixes` and
-`n8n_webhook_path_prefixes` outputs. Keep their order: test paths first,
-then webhook paths, then `/`.
+The paths and service names below are copies of the
+`n8n_test_webhook_path_prefixes`, `n8n_webhook_path_prefixes`,
+`n8n_service_name`, `n8n_webhook_service_name`, and `n8n_service_port`
+outputs for this module version. Those outputs are the source of truth:
+compare the manifest with them before you apply it, and again after every
+module upgrade, since a new n8n webhook path appears there first. Keep the
+order: test paths first, then webhook paths, then `/`.
+
+```bash
+terraform output -json n8n_test_webhook_path_prefixes
+terraform output -json n8n_webhook_path_prefixes
+```
 
 ```yaml
 apiVersion: autoscaling/v2
@@ -396,10 +405,11 @@ spec:
           - { path: /, pathType: Prefix, backend: { service: { name: n8n-main, port: { number: 5678 } } } }
 ```
 
-For the Ingress, use `n8n_service_name`, `n8n_webhook_service_name`,
-`n8n_service_port`, `n8n_webhook_path_prefixes`, and
-`n8n_test_webhook_path_prefixes` so it cannot drift from what n8n serves.
-See [`docs/ingress-options.md`](./ingress-options.md) for the full routing
+If you write or template your own Ingress instead, build it from
+`n8n_service_name`, `n8n_webhook_service_name`, `n8n_service_port`,
+`n8n_webhook_path_prefixes`, and `n8n_test_webhook_path_prefixes` so it
+cannot drift from what n8n serves. See
+[`docs/ingress-options.md`](./ingress-options.md) for the full routing
 contract (path-prefix ordering, session affinity, `N8N_PROXY_HOPS`) that
 your Ingress must reproduce, since the module cannot enforce it on an object
 it does not create.
