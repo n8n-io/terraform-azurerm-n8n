@@ -38,7 +38,7 @@ locals {
 }
 
 resource "kubernetes_deployment_v1" "redis_exporter" {
-  count = var.redis_exporter_enabled ? 1 : 0
+  count = var.create_kubernetes_resources && var.redis_exporter_enabled ? 1 : 0
 
   metadata {
     name      = "redis-exporter"
@@ -215,7 +215,7 @@ resource "kubernetes_deployment_v1" "redis_exporter" {
 }
 
 resource "kubernetes_service_v1" "redis_exporter" {
-  count = var.redis_exporter_enabled ? 1 : 0
+  count = var.create_kubernetes_resources && var.redis_exporter_enabled ? 1 : 0
 
   metadata {
     name      = "redis-exporter"

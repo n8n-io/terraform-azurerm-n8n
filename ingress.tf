@@ -339,10 +339,12 @@ resource "azurerm_role_assignment" "agic_addon_appgw_subnet_network_contributor"
 # so a caller-owned namespace (create_namespace = false) gets the same API
 # readiness gate. create_ingress requires create_aks, so the gate always exists
 # here.
-resource "kubectl_manifest" "appgw_rewrite_xff" {
-  count = var.create_ingress ? 1 : 0
-
-  yaml_body = yamlencode({
+locals {
+  # Extracted so n8n_appgw_rewrite_manifest (outputs.tf) can expose the same
+  # string the operator applies themselves in infrastructure-only mode
+  # (create_kubernetes_resources = false), where this resource has no
+  # instance.
+  appgw_rewrite_xff_yaml = yamlencode({
     apiVersion = "appgw.ingress.azure.io/v1beta1"
     kind       = "AzureApplicationGatewayRewrite"
     metadata = {
@@ -363,6 +365,12 @@ resource "kubectl_manifest" "appgw_rewrite_xff" {
       }]
     }
   })
+}
+
+resource "kubectl_manifest" "appgw_rewrite_xff" {
+  count = var.create_kubernetes_resources && var.create_ingress ? 1 : 0
+
+  yaml_body = local.appgw_rewrite_xff_yaml
 
   depends_on = [
     kubernetes_namespace.n8n,
@@ -379,7 +387,7 @@ resource "kubectl_manifest" "appgw_rewrite_xff" {
 # so this ordering is what keeps test webhooks on mains and production
 # webhooks off them.
 resource "kubernetes_ingress_v1" "n8n" {
-  count = var.create_ingress ? 1 : 0
+  count = var.create_kubernetes_resources && var.create_ingress ? 1 : 0
 
   metadata {
     name        = "n8n-ingress"
@@ -406,7 +414,7 @@ resource "kubernetes_ingress_v1" "n8n" {
 
               backend {
                 service {
-                  name = "${helm_release.n8n.name}-main"
+                  name = "${helm_release.n8n[0].name}-main"
                   port {
                     number = local.n8n_service_port
                   }
@@ -424,7 +432,7 @@ resource "kubernetes_ingress_v1" "n8n" {
 
               backend {
                 service {
-                  name = "${helm_release.n8n.name}-webhook-processor"
+                  name = "${helm_release.n8n[0].name}-webhook-processor"
                   port {
                     number = local.n8n_service_port
                   }
@@ -439,7 +447,7 @@ resource "kubernetes_ingress_v1" "n8n" {
 
             backend {
               service {
-                name = "${helm_release.n8n.name}-main"
+                name = "${helm_release.n8n[0].name}-main"
                 port {
                   number = local.n8n_service_port
                 }
@@ -495,9 +503,22 @@ check "appgw_private_ip_requires_internal_frontend" {
   }
 }
 
+# With create_kubernetes_resources = false the Application Gateway still
+# exists, so the gateway checks above still apply, but the module creates no
+# Kubernetes Ingress for ingress_annotations to land on. Only the annotation
+# checks are gated on that switch. create_ingress = false is already covered
+# by ingress_tuning_requires_module_managed_ingress, so this check only fires
+# on the infrastructure-only path to avoid a second warning there.
+check "ingress_annotations_require_module_managed_ingress" {
+  assert {
+    condition     = (var.create_ingress && !var.create_kubernetes_resources) ? length(var.ingress_annotations) == 0 : true
+    error_message = "ingress_annotations is set while create_kubernetes_resources is false, so the module creates no Kubernetes Ingress and the annotations are inert. Put them on your own Ingress instead (docs/infrastructure-only.md), or clear the input."
+  }
+}
+
 check "ingress_annotations_override_module_controls" {
   assert {
-    condition = var.create_ingress ? length(setintersection(
+    condition = (var.create_ingress && var.create_kubernetes_resources) ? length(setintersection(
       toset(keys(var.ingress_annotations)),
       local.appgw_ingress_control_annotation_names,
     )) == 0 : true

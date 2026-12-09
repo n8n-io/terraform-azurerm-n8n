@@ -15,7 +15,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 BASE="small"
-EXAMPLES=(medium large split-ingress worker-pools customer-managed-cluster customer-managed-redis customer-managed-storage customer-managed-everything)
+EXAMPLES=(medium large split-ingress worker-pools customer-managed-cluster customer-managed-redis customer-managed-storage customer-managed-everything infrastructure-only)
 
 names() {
   python3 -c "
@@ -65,11 +65,12 @@ ALLOW=$(cat <<'EOF_ALLOW'
 # tested live.
 -aks_node_pools_follow_cluster_version|medium large split-ingress worker-pools customer-managed-cluster customer-managed-redis customer-managed-storage customer-managed-everything
 # examples/small, medium, large, split-ingress, worker-pools,
-# customer-managed-redis, and customer-managed-storage all create their own
-# AKS cluster (create_aks = true, the default) and expose the AKS
-# platform-initiated upgrade inputs (issue #95). customer-managed-cluster and
-# customer-managed-everything set create_aks = false, so the inputs would
-# have no effect there; they deliberately leave them out.
+# customer-managed-redis, customer-managed-storage, and infrastructure-only
+# all create their own AKS cluster (create_aks = true, the default) and
+# expose the AKS platform-initiated upgrade inputs (issue #95).
+# customer-managed-cluster and customer-managed-everything set
+# create_aks = false, so the inputs would have no effect there; they
+# deliberately leave them out.
 -aks_automatic_upgrade_channel|customer-managed-cluster customer-managed-everything
 -aks_node_os_upgrade_channel|customer-managed-cluster customer-managed-everything
 -aks_maintenance_window_auto_upgrade|customer-managed-cluster customer-managed-everything
@@ -102,6 +103,12 @@ ALLOW=$(cat <<'EOF_ALLOW'
 # beside the pools as the control group for everything not pinned to one.
 +n8n_worker_keda_min_replicas|worker-pools
 +n8n_worker_keda_max_replicas|worker-pools
+# The module rejects a literal n8n_license_key when
+# create_kubernetes_resources = false (the operator owns every application
+# Secret in that mode), so infrastructure-only has no input for it and
+# instead exposes n8n_license_key_secret_ref, which small does not need.
+-n8n_license_key|infrastructure-only
++n8n_license_key_secret_ref|infrastructure-only
 EOF_ALLOW
 )
 

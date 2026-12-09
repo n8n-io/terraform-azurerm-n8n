@@ -11,6 +11,39 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
 
 ### Added
 
+- **New `create_kubernetes_resources` input (default `true`), porting
+  [terraform-aws-n8n#217](https://github.com/n8n-io/terraform-aws-n8n/pull/217)'s
+  infrastructure-only mode.** Set to `false` and the module makes no call to
+  the Kubernetes API: every `kubernetes_*`, `helm_release`, and
+  `kubectl_manifest` resource in the root and in `modules/controllers` has
+  zero instances, so a cluster operator installs KEDA and n8n with tooling
+  of their own (Helm, Argo CD, Flux). AKS, PostgreSQL, Redis, Blob storage,
+  the Application Gateway, WAF policy, DNS records, and every identity stay
+  module-managed — unlike AWS, Azure does not skip its Ingress-fronting
+  Azure resource in this mode, only the in-cluster Ingress object and the
+  AGIC rewrite custom resource. New outputs include sensitive
+  `n8n_helm_values` and non-sensitive `n8n_chart_repository`,
+  `n8n_chart_version`, `n8n_keda_trigger_authentication_manifest`, and
+  `n8n_appgw_rewrite_manifest`; they give the operator everything the module would
+  otherwise have applied itself. The module generates no encryption key or
+  task-runner token in this mode and rejects a literal
+  `n8n_license_key`/`n8n_encryption_key`/`azure_blob_connection_string`/
+  `azure_blob_account_key`/`n8n_otel_exporter_otlp_headers`/
+  `n8n_log_streaming_destinations`, since the module creates no Secret to
+  put them in, so they would reach nothing. New `n8n_otel_exporter_otlp_headers_secret_ref`
+  (ported from AWS) and `n8n_log_streaming_destinations_secret_ref` carry
+  credentials the operator keeps in their own Secret, in both modes.
+  Plan warnings flag inputs this mode ignores (`ingress_annotations`,
+  `existing_keda_prerequisites_confirmed`) and either new reference while
+  its feature is disabled.
+  **Toggling this off on a running deployment is destructive**: Terraform
+  uninstalls n8n and deletes the namespace and Secrets it created, with no
+  migration path. See
+  [`docs/infrastructure-only.md`](./docs/infrastructure-only.md) and
+  [`examples/infrastructure-only`](./examples/infrastructure-only/). No
+  existing default, input, or output changes; six `moved` blocks
+  (`refactoring.tf`) cover the resources that gained a `count`.
+
 - **Breaking: this module's Helm values now target the n8n chart's 2.0
   input schema** (env as per-component maps,
   [n8n-io/n8n-hosting#250](https://github.com/n8n-io/n8n-hosting/pull/250)),

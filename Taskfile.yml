@@ -13,7 +13,7 @@ vars:
   # enumerate the same 9-example set; docs matches too). An example this
   # wrapper never visits is, in practice, an example nobody validated
   # before pushing.
-  EXAMPLES: small medium large split-ingress worker-pools customer-managed-cluster customer-managed-redis customer-managed-storage customer-managed-everything
+  EXAMPLES: small medium large split-ingress worker-pools customer-managed-cluster customer-managed-redis customer-managed-storage customer-managed-everything infrastructure-only
   # The two TLS helpers and modules/controllers. Covered by validate/test/lint
   # (matching the CI matrix) but not by docs: their READMEs are hand-written,
   # with no <!-- BEGIN_TF_DOCS --> block for terraform-docs to check.

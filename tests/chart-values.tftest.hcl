@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 # Offline fixtures for tests/scripts/check-n8n-chart.sh. The script reads the
-# planned helm_release.n8n.values attribute from Terraform's verbose JSON test
+# planned helm_release.n8n[0].values attribute from Terraform's verbose JSON test
 # output, so these runs exercise the exact value assembled in n8n.tf.
 
 mock_provider "azurerm" {}
@@ -77,7 +77,7 @@ run "multi_main" {
   command = plan
 
   assert {
-    condition = yamldecode(helm_release.n8n.values[0]).env.webhookProcessor == {
+    condition = yamldecode(helm_release.n8n[0].values[0]).env.webhookProcessor == {
       EXECUTIONS_DATA_SAVE_ON_SUCCESS        = "all"
       EXECUTIONS_DATA_SAVE_ON_ERROR          = "all"
       EXECUTIONS_DATA_SAVE_ON_PROGRESS       = "false"
@@ -138,7 +138,7 @@ run "save_policy" {
   }
 
   assert {
-    condition = yamldecode(helm_release.n8n.values[0]).env.webhookProcessor == {
+    condition = yamldecode(helm_release.n8n[0].values[0]).env.webhookProcessor == {
       EXECUTIONS_DATA_SAVE_ON_SUCCESS        = "none"
       EXECUTIONS_DATA_SAVE_ON_ERROR          = "all"
       EXECUTIONS_DATA_SAVE_ON_PROGRESS       = "true"
@@ -159,7 +159,7 @@ run "save_policy_inverse" {
   }
 
   assert {
-    condition = yamldecode(helm_release.n8n.values[0]).env.webhookProcessor == {
+    condition = yamldecode(helm_release.n8n[0].values[0]).env.webhookProcessor == {
       EXECUTIONS_DATA_SAVE_ON_SUCCESS        = "all"
       EXECUTIONS_DATA_SAVE_ON_ERROR          = "none"
       EXECUTIONS_DATA_SAVE_ON_PROGRESS       = "false"
@@ -199,7 +199,7 @@ run "worker_pause" {
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).keda.worker.pause == true && yamldecode(helm_release.n8n.values[0]).keda.worker.pausedReplicaCount == 0
+    condition     = yamldecode(helm_release.n8n[0].values[0]).keda.worker.pause == true && yamldecode(helm_release.n8n[0].values[0]).keda.worker.pausedReplicaCount == 0
     error_message = "keda.worker.pause and pausedReplicaCount must carry the module inputs."
   }
 }
@@ -298,28 +298,28 @@ run "helm_atomic_is_off_by_default" {
   command = plan
 
   assert {
-    condition     = helm_release.n8n.atomic == false && helm_release.n8n.cleanup_on_fail == false
+    condition     = helm_release.n8n[0].atomic == false && helm_release.n8n[0].cleanup_on_fail == false
     error_message = "helm_release.n8n must default to atomic = false and cleanup_on_fail = false."
   }
 
   assert {
-    condition     = helm_release.n8n.wait == true
+    condition     = helm_release.n8n[0].wait == true
     error_message = "helm_release.n8n must still wait for the rollout, so a failed upgrade fails the apply instead of silently succeeding."
   }
 
   assert {
     condition = (
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).env.shared), "N8N_RUNNERS_TASK_TIMEOUT")
-      && yamldecode(helm_release.n8n.values[0]).env.taskRunner == {}
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).env.shared), "N8N_RUNNERS_TASK_TIMEOUT")
+      && yamldecode(helm_release.n8n[0].values[0]).env.taskRunner == {}
     )
     error_message = "With n8n_task_runner_timeout unset, N8N_RUNNERS_TASK_TIMEOUT must be in neither env.shared nor env.taskRunner, so n8n's own default applies."
   }
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).executions.pruning.enabled == true
-      && yamldecode(helm_release.n8n.values[0]).executions.pruning.maxAge == 336
-      && yamldecode(helm_release.n8n.values[0]).executions.pruning.maxCount == 10000
+      yamldecode(helm_release.n8n[0].values[0]).executions.pruning.enabled == true
+      && yamldecode(helm_release.n8n[0].values[0]).executions.pruning.maxAge == 336
+      && yamldecode(helm_release.n8n[0].values[0]).executions.pruning.maxCount == 10000
     )
     error_message = "Pruning must default to on, with n8n_pruning_max_age = 336 and n8n_pruning_max_count = 10000."
   }
@@ -333,7 +333,7 @@ run "helm_atomic_true_turns_on_atomic_only" {
   }
 
   assert {
-    condition     = helm_release.n8n.atomic == true && helm_release.n8n.cleanup_on_fail == false
+    condition     = helm_release.n8n[0].atomic == true && helm_release.n8n[0].cleanup_on_fail == false
     error_message = "n8n_helm_atomic = true must set atomic on helm_release.n8n and leave cleanup_on_fail off."
   }
 }
@@ -348,14 +348,14 @@ run "runner_timeout_and_pruning" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).env.shared["N8N_RUNNERS_TASK_TIMEOUT"] == "900"
-      && yamldecode(helm_release.n8n.values[0]).env.taskRunner["N8N_RUNNERS_TASK_TIMEOUT"] == "900"
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["N8N_RUNNERS_TASK_TIMEOUT"] == "900"
+      && yamldecode(helm_release.n8n[0].values[0]).env.taskRunner["N8N_RUNNERS_TASK_TIMEOUT"] == "900"
     )
     error_message = "n8n_task_runner_timeout must reach both env.shared (every n8n container) and env.taskRunner (the runner sidecar)."
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).executions.pruning.enabled == false
+    condition     = yamldecode(helm_release.n8n[0].values[0]).executions.pruning.enabled == false
     error_message = "n8n_pruning_enabled = false must reach executions.pruning.enabled."
   }
 }
@@ -382,8 +382,45 @@ run "secret_env" {
   assert {
     condition = (
       toset(local.n8n_secret_env_names) == toset(["N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY", "N8N_OTEL_EXPORTER_OTLP_HEADERS", "N8N_LOG_STREAMING_DESTINATIONS"]) &&
-      !strcontains(nonsensitive(helm_release.n8n.values[0]), "chart-check-marker")
+      !strcontains(nonsensitive(helm_release.n8n[0].values[0]), "chart-check-marker")
     )
     error_message = "The account key, OTLP headers and log-streaming destinations must reach the Helm values only as secretKeyRef references, never as literals."
+  }
+}
+
+run "infrastructure_only_external_services_custom_image" {
+  command = plan
+
+  variables {
+    create_kubernetes_resources = false
+    n8n_image_repository        = "registry.example.invalid/n8n"
+    n8n_image_tag               = "3.4.1"
+    n8n_task_runner_image_tag   = "3.4.1"
+    n8n_image_pull_secrets      = ["regcred"]
+    n8n_extra_ca_pem            = <<-EOT
+      -----BEGIN CERTIFICATE-----
+      MIIBhTCCASugAwIBAgIUdummydummydummydummydummydumMA0GCSqGSIb3DQEB
+      CwUAMBMxETAPBgNVBAMMCGR1bW15Y2EwHhcNMjQwMTAxMDAwMDAwWhcNMzQwMTAx
+      MDAwMDAwWjATMREwDwYDVQQDDAhkdW1teWNhMFwwDQYJKoZIhvcNAQEBBQADSwAw
+      SAJBAK8qdummykeydummykeydummykeydummykeydummykeydummykeydummykey
+      QIDAQABo1MwUTAdBgNVHQ4EFgQUdummydummydummydummydummydMB8GA1UdIwQY
+      MBaAFHRyJhRyJhRyJhRyJhRyJhRyJhRyJhMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZI
+      hvcNAQELBQADQQBdummydummydummydummydummydummydummydummydummydumm
+      -----END CERTIFICATE-----
+    EOT
+  }
+
+  assert {
+    condition     = length(helm_release.n8n) == 0
+    error_message = "create_kubernetes_resources = false must leave helm_release.n8n with zero instances."
+  }
+
+  assert {
+    condition = (
+      yamldecode(output.n8n_helm_values).image.repository == "registry.example.invalid/n8n" &&
+      yamldecode(output.n8n_helm_values).image.tag == "3.4.1" &&
+      yamldecode(output.n8n_helm_values).serviceAccount.create == false
+    )
+    error_message = "The exported values must carry the custom image repository/tag and disable the chart's own ServiceAccount when image pull Secrets are set, exactly as the module-managed release would render them."
   }
 }

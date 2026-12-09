@@ -6,7 +6,7 @@
 # This module therefore owns the webhook HPA directly while the chart renders
 # the independent main HPA. Workers remain queue-depth driven through KEDA.
 resource "kubernetes_horizontal_pod_autoscaler_v2" "n8n_webhook" {
-  count = var.n8n_webhook_hpa_enabled ? 1 : 0
+  count = var.create_kubernetes_resources && var.n8n_webhook_hpa_enabled ? 1 : 0
 
   metadata {
     name      = "n8n-webhook-processor"

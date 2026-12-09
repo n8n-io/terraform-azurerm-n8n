@@ -80,6 +80,47 @@ run "skeleton_plans_clean_with_defaults" {
     condition     = local.common_tags["Environment"] == "test"
     error_message = "local.common_tags must merge caller-supplied var.common_tags on top of the built-ins."
   }
+
+}
+
+# create_kubernetes_resources defaults to true: the n8n Helm release must
+# exist exactly once, and the values it receives must be byte-identical to
+# the n8n_helm_values output (design.md decision 3; add-infrastructure-only-mode
+# section 2.4). External database and Redis endpoints keep every value in
+# the comparison known at plan, matching terraform-aws-n8n's #217 equivalent
+# (nonsensitive() the output, because it is sensitive; the local itself is
+# not, so the asymmetry is deliberate).
+run "default_path_helm_values_match_release" {
+  command = plan
+
+  variables {
+    create_database            = false
+    postgres_external_host     = "postgres.external.example.com"
+    postgres_external_username = "n8n_app"
+    postgres_external_password = "synthetic-external-postgres-password"
+    create_redis               = false
+    redis_external_host        = "redis.external.example.com"
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_workload
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ntest-n8n-workload"
+      client_id    = "33333333-3333-3333-3333-333333333333"
+      principal_id = "44444444-4444-4444-4444-444444444444"
+    }
+  }
+
+  assert {
+    condition     = length(helm_release.n8n) == 1
+    error_message = "helm_release.n8n must have exactly one instance when create_kubernetes_resources = true (the default)."
+  }
+
+  assert {
+    condition     = local.n8n_helm_values == helm_release.n8n[0].values[0]
+    error_message = "local.n8n_helm_values (and therefore the n8n_helm_values output) must be byte-identical to the values helm_release.n8n[0] actually receives on the default path."
+  }
 }
 
 # ── Required-input rejection (fails at the variable boundary) ───────────────
@@ -4189,22 +4230,22 @@ run "postgres_ssl_ca_pem_reaches_the_chart_with_ssl_enabled" {
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).database.ssl.ca == "-----BEGIN CERTIFICATE-----\nMIIFake\n-----END CERTIFICATE-----"
+    condition     = yamldecode(helm_release.n8n[0].values[0]).database.ssl.ca == "-----BEGIN CERTIFICATE-----\nMIIFake\n-----END CERTIFICATE-----"
     error_message = "database.ssl.ca must carry the caller-supplied PEM, whitespace-trimmed."
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).database.ssl.enabled == true && yamldecode(helm_release.n8n.values[0]).database.ssl.rejectUnauthorized == true
+    condition     = yamldecode(helm_release.n8n[0].values[0]).database.ssl.enabled == true && yamldecode(helm_release.n8n[0].values[0]).database.ssl.rejectUnauthorized == true
     error_message = "verify-full must render database.ssl.enabled and rejectUnauthorized as true alongside the CA."
   }
 
   assert {
-    condition     = !contains(keys(yamldecode(helm_release.n8n.values[0]).env.shared), "DB_POSTGRESDB_SSL_CA_FILE") && !contains(keys(yamldecode(helm_release.n8n.values[0]).env.shared), "DB_POSTGRESDB_SSL_CA")
+    condition     = !contains(keys(yamldecode(helm_release.n8n[0].values[0]).env.shared), "DB_POSTGRESDB_SSL_CA_FILE") && !contains(keys(yamldecode(helm_release.n8n[0].values[0]).env.shared), "DB_POSTGRESDB_SSL_CA")
     error_message = "The CA must not be delivered through env.shared; DB_POSTGRESDB_SSL_CA comes from the chart ConfigMap only."
   }
 
   assert {
-    condition     = length([for v in yamldecode(helm_release.n8n.values[0]).extraVolumes : v if v.name == "postgres-ssl-ca"]) == 0 && !contains(keys(yamldecode(helm_release.n8n.values[0])), "podAnnotations")
+    condition     = length([for v in yamldecode(helm_release.n8n[0].values[0]).extraVolumes : v if v.name == "postgres-ssl-ca"]) == 0 && !contains(keys(yamldecode(helm_release.n8n[0].values[0])), "podAnnotations")
     error_message = "No module-managed CA volume or checksum podAnnotation may render; the chart's own checksum/config annotation rolls the pods on a CA change."
   }
 }
@@ -4234,7 +4275,7 @@ run "postgres_ssl_ca_pem_trimmed_value_is_stable" {
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).database.ssl.ca == "-----BEGIN CERTIFICATE-----\nMIIFake\n-----END CERTIFICATE-----"
+    condition     = yamldecode(helm_release.n8n[0].values[0]).database.ssl.ca == "-----BEGIN CERTIFICATE-----\nMIIFake\n-----END CERTIFICATE-----"
     error_message = "Leading and trailing whitespace must not change the rendered CA, so whitespace-only edits do not roll the pods."
   }
 }
@@ -4263,7 +4304,7 @@ run "postgres_ssl_ca_pem_null_renders_no_ca" {
   }
 
   assert {
-    condition     = !contains(keys(yamldecode(helm_release.n8n.values[0]).database.ssl), "ca")
+    condition     = !contains(keys(yamldecode(helm_release.n8n[0].values[0]).database.ssl), "ca")
     error_message = "database.ssl.ca must not render when postgres_ssl_ca_pem is null."
   }
 }
@@ -4391,12 +4432,12 @@ run "postgres_ssl_ca_pem_ignored_when_ssl_mode_is_disable" {
   }
 
   assert {
-    condition     = !contains(keys(yamldecode(helm_release.n8n.values[0]).database.ssl), "ca") && yamldecode(helm_release.n8n.values[0]).database.ssl.enabled == false
+    condition     = !contains(keys(yamldecode(helm_release.n8n[0].values[0]).database.ssl), "ca") && yamldecode(helm_release.n8n[0].values[0]).database.ssl.enabled == false
     error_message = "database.ssl.ca must not render when the effective ssl_mode is disable; a CA alone makes n8n turn on verified TLS."
   }
 
   assert {
-    condition     = length([for k in keys(yamldecode(helm_release.n8n.values[0]).env.shared) : k if startswith(k, "DB_POSTGRESDB_SSL")]) == 0
+    condition     = length([for k in keys(yamldecode(helm_release.n8n[0].values[0]).env.shared) : k if startswith(k, "DB_POSTGRESDB_SSL")]) == 0
     error_message = "No DB_POSTGRESDB_SSL_* entry may render in env.shared when the effective ssl_mode is disable."
   }
 
@@ -5522,12 +5563,12 @@ run "controllers_and_base_n8n_release_in_plan" {
   }
 
   assert {
-    condition     = random_password.n8n_task_runners_token.length == 48 && !random_password.n8n_task_runners_token.special
+    condition     = random_password.n8n_task_runners_token[0].length == 48 && !random_password.n8n_task_runners_token[0].special
     error_message = "The task-runner token must retain 48 base62 characters."
   }
 
   assert {
-    condition     = helm_release.n8n.version == "2.0.0" && var.n8n_image_tag == null && local.n8n_image_known_current && !local.n8n_needs_legacy_webhook_url_env
+    condition     = helm_release.n8n[0].version == "2.0.0" && var.n8n_image_tag == null && local.n8n_image_known_current && !local.n8n_needs_legacy_webhook_url_env
     error_message = "The base release must pin chart 2.0.0 and leave n8n_image_tag null, so the chart's appVersion runs, counts as known current, and needs no legacy WEBHOOK_URL."
   }
 
@@ -5542,17 +5583,17 @@ run "controllers_and_base_n8n_release_in_plan" {
   }
 
   assert {
-    condition     = kubernetes_secret_v1.n8n_env.metadata[0].name == "n8n-env-secret" && length(try(nonsensitive(kubernetes_secret_v1.n8n_env.data), {})) == 0 && length(local.n8n_secret_env_names) == 0 && !contains(keys(local.n8n_pod_annotations), "checksum/env-secret")
+    condition     = kubernetes_secret_v1.n8n_env[0].metadata[0].name == "n8n-env-secret" && length(try(nonsensitive(kubernetes_secret_v1.n8n_env[0].data), {})) == 0 && length(local.n8n_secret_env_names) == 0 && !contains(keys(local.n8n_pod_annotations), "checksum/env-secret")
     error_message = "With no credential-bearing environment input set, n8n-env-secret must still exist (so its presence never depends on an apply-time value) but hold no keys, and no checksum/env-secret annotation may render."
   }
 
   assert {
-    condition     = helm_release.n8n.wait && !helm_release.n8n.atomic && !helm_release.n8n.cleanup_on_fail && helm_release.n8n.timeout == 600
+    condition     = helm_release.n8n[0].wait && !helm_release.n8n[0].atomic && !helm_release.n8n[0].cleanup_on_fail && helm_release.n8n[0].timeout == 600
     error_message = "The n8n release must wait for the rollout at the 600-second timeout, and default to atomic = false / cleanup_on_fail = false (n8n_helm_atomic, issue #97)."
   }
 
   assert {
-    condition     = time_sleep.n8n_helm_settle.create_duration == "60s"
+    condition     = time_sleep.n8n_helm_settle[0].create_duration == "60s"
     error_message = "The Helm settle gate must retain its safe default."
   }
 
@@ -5605,10 +5646,10 @@ run "external_authenticated_redis_is_shared_by_n8n_and_keda" {
 
   assert {
     condition = (
-      strcontains(helm_release.n8n.values[0], "\"host\": \"redis.external.example.com\"") &&
-      length(yamldecode(helm_release.n8n.values[0]).keda.worker.triggers) == 2 &&
+      strcontains(helm_release.n8n[0].values[0], "\"host\": \"redis.external.example.com\"") &&
+      length(yamldecode(helm_release.n8n[0].values[0]).keda.worker.triggers) == 2 &&
       alltrue([
-        for trigger in yamldecode(helm_release.n8n.values[0]).keda.worker.triggers :
+        for trigger in yamldecode(helm_release.n8n[0].values[0]).keda.worker.triggers :
         trigger.metadata.address == "redis.external.example.com:6379" &&
         trigger.metadata.enableTLS == "false" &&
         trigger.authenticationRef.name == local.n8n_redis_keda_auth_name
@@ -5618,30 +5659,30 @@ run "external_authenticated_redis_is_shared_by_n8n_and_keda" {
   }
 
   assert {
-    condition     = strcontains(helm_release.n8n.values[0], "\"passwordSecret\":") && !strcontains(helm_release.n8n.values[0], "synthetic-external-redis-password")
+    condition     = strcontains(helm_release.n8n[0].values[0], "\"passwordSecret\":") && !strcontains(helm_release.n8n[0].values[0], "synthetic-external-redis-password")
     error_message = "The n8n Helm values must reference the Redis Secret without embedding its password."
   }
 
   assert {
     condition = (
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).image), "tag") &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners.image), "tag")
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).image), "tag") &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).taskRunners.image), "tag")
     )
     error_message = "With n8n_image_tag null (the default), neither image.tag nor taskRunners.image.tag may be sent, so both images follow the chart's appVersion."
   }
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).multiMain.setup.keyTtl == 10 &&
-      yamldecode(helm_release.n8n.values[0]).multiMain.setup.checkInterval == 3
+      yamldecode(helm_release.n8n[0].values[0]).multiMain.setup.keyTtl == 10 &&
+      yamldecode(helm_release.n8n[0].values[0]).multiMain.setup.checkInterval == 3
     )
     error_message = "The chart values must pin the Redis migration-leader timing safeguards."
   }
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).license.existingSecret.name == "n8n-license-secret" &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).license), "activationKey")
+      yamldecode(helm_release.n8n[0].values[0]).license.existingSecret.name == "n8n-license-secret" &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).license), "activationKey")
     )
     error_message = "The chart must consume the license from a Secret rather than embedding it in Helm values."
   }
@@ -5677,7 +5718,7 @@ run "external_unauthenticated_redis_omits_authentication_references" {
   }
 
   assert {
-    condition     = strcontains(helm_release.n8n.values[0], "\"authenticationRef\":") && strcontains(helm_release.n8n.values[0], "\"name\": \"\"")
+    condition     = strcontains(helm_release.n8n[0].values[0], "\"authenticationRef\":") && strcontains(helm_release.n8n[0].values[0], "\"name\": \"\"")
     error_message = "The KEDA trigger must leave authenticationRef empty for unauthenticated Redis."
   }
 }
@@ -5737,7 +5778,7 @@ run "helm_release_revision_output_reads_the_metadata_object" {
 
   assert {
     condition     = output.n8n_helm_release_revision == 7
-    error_message = "n8n_helm_release_revision must read the revision from helm_release.n8n.metadata, a single object on the helm provider 3.x."
+    error_message = "n8n_helm_release_revision must read the revision from helm_release.n8n[0].metadata, a single object on the helm provider 3.x."
   }
 }
 
@@ -5902,13 +5943,13 @@ run "runtime_controls_defaults_render_in_helm_values" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).config.timezone == "UTC" &&
-      yamldecode(helm_release.n8n.values[0]).env.shared["N8N_LOG_LEVEL"] == "info" &&
-      yamldecode(helm_release.n8n.values[0]).env.shared["N8N_LOG_OUTPUT"] == "console" &&
-      yamldecode(helm_release.n8n.values[0]).webhook.url == "https://n8n.example.com" &&
-      yamldecode(helm_release.n8n.values[0]).editor.url == "https://n8n.example.com" &&
-      yamldecode(helm_release.n8n.values[0]).env.shared["N8N_PROXY_HOPS"] == "1" &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).env.shared), "WEBHOOK_URL")
+      yamldecode(helm_release.n8n[0].values[0]).config.timezone == "UTC" &&
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["N8N_LOG_LEVEL"] == "info" &&
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["N8N_LOG_OUTPUT"] == "console" &&
+      yamldecode(helm_release.n8n[0].values[0]).webhook.url == "https://n8n.example.com" &&
+      yamldecode(helm_release.n8n[0].values[0]).editor.url == "https://n8n.example.com" &&
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["N8N_PROXY_HOPS"] == "1" &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).env.shared), "WEBHOOK_URL")
     )
     error_message = "Timezone, logging, canonical webhook/editor URLs, and one trusted proxy hop must render into the shared chart configuration without the deprecated WEBHOOK_URL name."
   }
@@ -5927,18 +5968,18 @@ run "runtime_controls_defaults_render_in_helm_values" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).resources.main.requests.cpu == "1000m" &&
-      yamldecode(helm_release.n8n.values[0]).resources.main.requests.memory == "2Gi" &&
-      yamldecode(helm_release.n8n.values[0]).resources.main.limits.cpu == "2000m" &&
-      yamldecode(helm_release.n8n.values[0]).resources.main.limits.memory == "4Gi" &&
-      yamldecode(helm_release.n8n.values[0]).resources.worker.requests.cpu == "500m" &&
-      yamldecode(helm_release.n8n.values[0]).resources.worker.requests.memory == "1Gi" &&
-      yamldecode(helm_release.n8n.values[0]).resources.worker.limits.cpu == "1000m" &&
-      yamldecode(helm_release.n8n.values[0]).resources.worker.limits.memory == "2Gi" &&
-      yamldecode(helm_release.n8n.values[0]).resources.webhookProcessor.requests.cpu == "300m" &&
-      yamldecode(helm_release.n8n.values[0]).resources.webhookProcessor.requests.memory == "512Mi" &&
-      yamldecode(helm_release.n8n.values[0]).resources.webhookProcessor.limits.cpu == "800m" &&
-      yamldecode(helm_release.n8n.values[0]).resources.webhookProcessor.limits.memory == "1Gi"
+      yamldecode(helm_release.n8n[0].values[0]).resources.main.requests.cpu == "1000m" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.main.requests.memory == "2Gi" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.main.limits.cpu == "2000m" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.main.limits.memory == "4Gi" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.worker.requests.cpu == "500m" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.worker.requests.memory == "1Gi" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.worker.limits.cpu == "1000m" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.worker.limits.memory == "2Gi" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.webhookProcessor.requests.cpu == "300m" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.webhookProcessor.requests.memory == "512Mi" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.webhookProcessor.limits.cpu == "800m" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.webhookProcessor.limits.memory == "1Gi"
     )
     error_message = "Every per-pod CPU and memory default must render for all three n8n pod families."
   }
@@ -5957,18 +5998,18 @@ run "runtime_controls_defaults_render_in_helm_values" {
 
   assert {
     condition = (
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).queueMode), "workerConcurrency") &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).executions), "concurrency") &&
-      yamldecode(helm_release.n8n.values[0]).executions.timeout == 7200 &&
-      yamldecode(helm_release.n8n.values[0]).executions.timeoutMax == 7200 &&
-      yamldecode(helm_release.n8n.values[0]).env.worker.N8N_CONCURRENCY_PRODUCTION_LIMIT == "100" &&
-      yamldecode(helm_release.n8n.values[0]).executions.pruning.enabled &&
-      yamldecode(helm_release.n8n.values[0]).executions.pruning.maxAge == 336 &&
-      yamldecode(helm_release.n8n.values[0]).executions.pruning.maxCount == 10000 &&
-      yamldecode(helm_release.n8n.values[0]).executions.data.saveOnError == "all" &&
-      yamldecode(helm_release.n8n.values[0]).executions.data.saveOnSuccess == "all" &&
-      !yamldecode(helm_release.n8n.values[0]).executions.data.saveOnProgress &&
-      yamldecode(helm_release.n8n.values[0]).executions.data.saveManualExecutions
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).queueMode), "workerConcurrency") &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).executions), "concurrency") &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.timeout == 7200 &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.timeoutMax == 7200 &&
+      yamldecode(helm_release.n8n[0].values[0]).env.worker.N8N_CONCURRENCY_PRODUCTION_LIMIT == "100" &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.pruning.enabled &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.pruning.maxAge == 336 &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.pruning.maxCount == 10000 &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.data.saveOnError == "all" &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.data.saveOnSuccess == "all" &&
+      !yamldecode(helm_release.n8n[0].values[0]).executions.data.saveOnProgress &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.data.saveManualExecutions
     )
     error_message = "Worker concurrency, execution limits, and pruning controls must render into chart-native values."
   }
@@ -5977,12 +6018,12 @@ run "runtime_controls_defaults_render_in_helm_values" {
     condition = (
       var.n8n_termination_grace_period == 60 &&
       var.n8n_prestop_sleep == 10 &&
-      yamldecode(helm_release.n8n.values[0]).lifecycle.main.terminationGracePeriodSeconds == 60 &&
-      yamldecode(helm_release.n8n.values[0]).lifecycle.worker.terminationGracePeriodSeconds == 60 &&
-      yamldecode(helm_release.n8n.values[0]).lifecycle.webhookProcessor.terminationGracePeriodSeconds == 60 &&
-      yamldecode(helm_release.n8n.values[0]).lifecycle.main.preStop.command[2] == "sleep 10" &&
-      yamldecode(helm_release.n8n.values[0]).lifecycle.worker.preStop.command[2] == "sleep 10" &&
-      yamldecode(helm_release.n8n.values[0]).lifecycle.webhookProcessor.preStop.command[2] == "sleep 10"
+      yamldecode(helm_release.n8n[0].values[0]).lifecycle.main.terminationGracePeriodSeconds == 60 &&
+      yamldecode(helm_release.n8n[0].values[0]).lifecycle.worker.terminationGracePeriodSeconds == 60 &&
+      yamldecode(helm_release.n8n[0].values[0]).lifecycle.webhookProcessor.terminationGracePeriodSeconds == 60 &&
+      yamldecode(helm_release.n8n[0].values[0]).lifecycle.main.preStop.command[2] == "sleep 10" &&
+      yamldecode(helm_release.n8n[0].values[0]).lifecycle.worker.preStop.command[2] == "sleep 10" &&
+      yamldecode(helm_release.n8n[0].values[0]).lifecycle.webhookProcessor.preStop.command[2] == "sleep 10"
     )
     error_message = "All pod families must receive the default 60-second termination grace and 10-second preStop drain."
   }
@@ -6004,15 +6045,15 @@ run "runtime_controls_defaults_render_in_helm_values" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).taskRunners.enabled &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners.image), "tag") &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners), "nativePythonRunner") &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.launcher.autoShutdownTimeout == 15 &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.resources.requests.cpu == "200m" &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.resources.requests.memory == "512Mi" &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.resources.limits.cpu == "1" &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.resources.limits.memory == "1Gi" &&
-      yamldecode(helm_release.n8n.values[0]).env.shared["N8N_RUNNERS_TASK_REQUEST_TIMEOUT"] == "300"
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.enabled &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).taskRunners.image), "tag") &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).taskRunners), "nativePythonRunner") &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.launcher.autoShutdownTimeout == 15 &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.resources.requests.cpu == "200m" &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.resources.requests.memory == "512Mi" &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.resources.limits.cpu == "1" &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.resources.limits.memory == "1Gi" &&
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["N8N_RUNNERS_TASK_REQUEST_TIMEOUT"] == "300"
     )
     error_message = "Task-runner enablement, an omitted image tag (the chart's appVersion), no nativePythonRunner key (removed on chart 2.0.0), resources, and timeouts must render into Helm values."
   }
@@ -6031,8 +6072,8 @@ run "runtime_controls_defaults_render_in_helm_values" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).env.shared["N8N_LICENSE_DETACH_FLOATING_ON_SHUTDOWN"] == "false" &&
-      length([for k in keys(yamldecode(helm_release.n8n.values[0]).env.shared) : k if contains([
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["N8N_LICENSE_DETACH_FLOATING_ON_SHUTDOWN"] == "false" &&
+      length([for k in keys(yamldecode(helm_release.n8n[0].values[0]).env.shared) : k if contains([
         "N8N_TEMPLATES_ENABLED",
         "N8N_PERSONALIZATION_ENABLED",
         "N8N_REINSTALL_MISSING_PACKAGES",
@@ -6069,7 +6110,7 @@ run "n8n_proxy_hops_override_renders_in_helm_values" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).env.shared["N8N_PROXY_HOPS"] == "2"
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["N8N_PROXY_HOPS"] == "2"
     )
     error_message = "n8n_proxy_hops must override the rendered N8N_PROXY_HOPS value for a caller-owned ingress with extra proxy hops."
   }
@@ -6101,7 +6142,7 @@ run "n8n_proxy_hops_accepts_zero" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).env.shared["N8N_PROXY_HOPS"] == "0"
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["N8N_PROXY_HOPS"] == "0"
     )
     error_message = "n8n_proxy_hops = 0 must be accepted and render N8N_PROXY_HOPS=0 for a deployment with no HTTP proxy in front of n8n."
   }
@@ -6138,8 +6179,8 @@ run "omits_webhook_url_override_by_default" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).webhook.url == "https://n8n.example.com" &&
-      yamldecode(helm_release.n8n.values[0]).editor.url == "https://n8n.example.com"
+      yamldecode(helm_release.n8n[0].values[0]).webhook.url == "https://n8n.example.com" &&
+      yamldecode(helm_release.n8n[0].values[0]).editor.url == "https://n8n.example.com"
     )
     error_message = "A null n8n_webhook_url must retain https://<n8n_domain> as both the webhook and editor base URLs."
   }
@@ -6171,8 +6212,8 @@ run "accepts_split_editor_and_webhook_hosts" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).webhook.url == "https://hooks.example.com" &&
-      yamldecode(helm_release.n8n.values[0]).editor.url == "https://admin.example.com"
+      yamldecode(helm_release.n8n[0].values[0]).webhook.url == "https://hooks.example.com" &&
+      yamldecode(helm_release.n8n[0].values[0]).editor.url == "https://admin.example.com"
     )
     error_message = "A supplied n8n_webhook_url must advertise the public webhook host while the editor base URL stays on n8n_domain."
   }
@@ -6203,7 +6244,7 @@ run "accepts_webhook_url_with_valid_port_and_base_path" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).webhook.url == "https://hooks.example.com:8443/n8n/"
+      yamldecode(helm_release.n8n[0].values[0]).webhook.url == "https://hooks.example.com:8443/n8n/"
     )
     error_message = "A caller-supplied webhook URL with a valid port and base path must be preserved as-is."
   }
@@ -6349,13 +6390,13 @@ run "execution_save_policy_defaults" {
       var.n8n_executions_data_save_on_error == "all" &&
       var.n8n_executions_data_save_on_progress == false &&
       var.n8n_executions_data_save_manual_executions == true &&
-      yamldecode(helm_release.n8n.values[0]).executions.data.saveOnSuccess == "all" &&
-      yamldecode(helm_release.n8n.values[0]).executions.data.saveOnError == "all" &&
-      !yamldecode(helm_release.n8n.values[0]).executions.data.saveOnProgress &&
-      yamldecode(helm_release.n8n.values[0]).executions.data.saveManualExecutions &&
-      yamldecode(helm_release.n8n.values[0]).executions.pruning.enabled &&
-      yamldecode(helm_release.n8n.values[0]).executions.pruning.maxAge == 336 &&
-      yamldecode(helm_release.n8n.values[0]).executions.pruning.maxCount == 10000
+      yamldecode(helm_release.n8n[0].values[0]).executions.data.saveOnSuccess == "all" &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.data.saveOnError == "all" &&
+      !yamldecode(helm_release.n8n[0].values[0]).executions.data.saveOnProgress &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.data.saveManualExecutions &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.pruning.enabled &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.pruning.maxAge == 336 &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.pruning.maxCount == 10000
     )
     error_message = "Execution-save policy inputs must default to all/all/false/true and leave pruning/storage settings unchanged."
   }
@@ -6389,10 +6430,10 @@ run "execution_save_policy_null_falls_back_to_default" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).executions.data.saveOnSuccess == "all" &&
-      yamldecode(helm_release.n8n.values[0]).executions.data.saveOnError == "all" &&
-      !yamldecode(helm_release.n8n.values[0]).executions.data.saveOnProgress &&
-      yamldecode(helm_release.n8n.values[0]).executions.data.saveManualExecutions
+      yamldecode(helm_release.n8n[0].values[0]).executions.data.saveOnSuccess == "all" &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.data.saveOnError == "all" &&
+      !yamldecode(helm_release.n8n[0].values[0]).executions.data.saveOnProgress &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.data.saveManualExecutions
     )
     error_message = "An explicit null for any execution-save policy input must fall back to its declared default."
   }
@@ -6424,8 +6465,8 @@ run "independent_execution_save_success_and_error_policies" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).executions.data.saveOnSuccess == "none" &&
-      yamldecode(helm_release.n8n.values[0]).executions.data.saveOnError == "all"
+      yamldecode(helm_release.n8n[0].values[0]).executions.data.saveOnSuccess == "none" &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.data.saveOnError == "all"
     )
     error_message = "n8n_executions_data_save_on_success and n8n_executions_data_save_on_error must be settable independently of each other."
   }
@@ -6457,11 +6498,11 @@ run "both_execution_save_policy_booleans_toggle" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).executions.data.saveOnProgress == true &&
-      yamldecode(helm_release.n8n.values[0]).executions.data.saveManualExecutions == false &&
-      yamldecode(helm_release.n8n.values[0]).executions.pruning.enabled &&
-      yamldecode(helm_release.n8n.values[0]).executions.pruning.maxAge == 336 &&
-      yamldecode(helm_release.n8n.values[0]).executions.pruning.maxCount == 10000
+      yamldecode(helm_release.n8n[0].values[0]).executions.data.saveOnProgress == true &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.data.saveManualExecutions == false &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.pruning.enabled &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.pruning.maxAge == 336 &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.pruning.maxCount == 10000
     )
     error_message = "Both execution-save policy booleans must be independently overridable without altering pruning defaults."
   }
@@ -6561,43 +6602,43 @@ run "runtime_control_overrides_render_in_helm_values" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).config.timezone == "Europe/Berlin" &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).queueMode), "workerConcurrency") &&
-      yamldecode(helm_release.n8n.values[0]).executions.timeout == -1 &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).env.worker), "N8N_CONCURRENCY_PRODUCTION_LIMIT") &&
-      yamldecode(helm_release.n8n.values[0]).executions.pruning.maxCount == 0
+      yamldecode(helm_release.n8n[0].values[0]).config.timezone == "Europe/Berlin" &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).queueMode), "workerConcurrency") &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.timeout == -1 &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).env.worker), "N8N_CONCURRENCY_PRODUCTION_LIMIT") &&
+      yamldecode(helm_release.n8n[0].values[0]).executions.pruning.maxCount == 0
     )
     error_message = "Runtime overrides must flow through chart-native timezone, execution, and pruning values; queueMode.workerConcurrency must never render (removed tombstone), and n8n_execution_concurrency_limit = -1 must omit N8N_CONCURRENCY_PRODUCTION_LIMIT from env.worker entirely."
   }
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).resources.main.requests.cpu == "1100m" &&
-      yamldecode(helm_release.n8n.values[0]).resources.main.requests.memory == "3Gi" &&
-      yamldecode(helm_release.n8n.values[0]).resources.main.limits.cpu == "2100m" &&
-      yamldecode(helm_release.n8n.values[0]).resources.main.limits.memory == "5Gi" &&
-      yamldecode(helm_release.n8n.values[0]).resources.worker.requests.cpu == "600m" &&
-      yamldecode(helm_release.n8n.values[0]).resources.worker.requests.memory == "1536Mi" &&
-      yamldecode(helm_release.n8n.values[0]).resources.worker.limits.cpu == "1100m" &&
-      yamldecode(helm_release.n8n.values[0]).resources.worker.limits.memory == "3Gi" &&
-      yamldecode(helm_release.n8n.values[0]).resources.webhookProcessor.requests.cpu == "400m" &&
-      yamldecode(helm_release.n8n.values[0]).resources.webhookProcessor.requests.memory == "768Mi" &&
-      yamldecode(helm_release.n8n.values[0]).resources.webhookProcessor.limits.cpu == "900m" &&
-      yamldecode(helm_release.n8n.values[0]).resources.webhookProcessor.limits.memory == "1536Mi"
+      yamldecode(helm_release.n8n[0].values[0]).resources.main.requests.cpu == "1100m" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.main.requests.memory == "3Gi" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.main.limits.cpu == "2100m" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.main.limits.memory == "5Gi" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.worker.requests.cpu == "600m" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.worker.requests.memory == "1536Mi" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.worker.limits.cpu == "1100m" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.worker.limits.memory == "3Gi" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.webhookProcessor.requests.cpu == "400m" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.webhookProcessor.requests.memory == "768Mi" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.webhookProcessor.limits.cpu == "900m" &&
+      yamldecode(helm_release.n8n[0].values[0]).resources.webhookProcessor.limits.memory == "1536Mi"
     )
     error_message = "Every main, worker, and webhook resource override must flow into Helm values."
   }
 
   assert {
     condition = (
-      !yamldecode(helm_release.n8n.values[0]).taskRunners.enabled &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners.image), "tag") &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners), "nativePythonRunner") &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.launcher.autoShutdownTimeout == 0 &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.resources.requests.cpu == "250m" &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.resources.requests.memory == "640Mi" &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.resources.limits.cpu == "1200m" &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.resources.limits.memory == "1280Mi"
+      !yamldecode(helm_release.n8n[0].values[0]).taskRunners.enabled &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).taskRunners.image), "tag") &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).taskRunners), "nativePythonRunner") &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.launcher.autoShutdownTimeout == 0 &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.resources.requests.cpu == "250m" &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.resources.requests.memory == "640Mi" &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.resources.limits.cpu == "1200m" &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.resources.limits.memory == "1280Mi"
     )
     error_message = "Task-runner enablement, an omitted image tag (the chart's appVersion), no nativePythonRunner key (removed on chart 2.0.0), and auto-shutdown override must render."
   }
@@ -6614,7 +6655,7 @@ run "runtime_control_overrides_render_in_helm_values" {
         N8N_REINSTALL_MISSING_PACKAGES          = "true"
         N8N_COMMUNITY_PACKAGES_PREVENT_LOADING  = "true"
         N8N_COMMUNITY_PACKAGES_REGISTRY         = "https://npm.internal.example.com:4873/repository/npm"
-      } : lookup(yamldecode(helm_release.n8n.values[0]).env.shared, name, null) == value
+      } : lookup(yamldecode(helm_release.n8n[0].values[0]).env.shared, name, null) == value
     ])
     error_message = "Every environment-backed runtime override must render on all n8n pod families through env.shared."
   }
@@ -6841,13 +6882,13 @@ run "custom_image_volumes_and_environment_render_on_all_pods" {
 
   assert {
     condition = (
-      helm_release.n8n.timeout == 900 &&
-      yamldecode(helm_release.n8n.values[0]).image.repository == "registry.internal:5000/n8n/custom" &&
-      yamldecode(helm_release.n8n.values[0]).image.tag == "3.4.1-custom" &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.image.tag == "3.4.1" &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.image.repository == "registry.internal:5000/n8n/runners" &&
-      !yamldecode(helm_release.n8n.values[0]).serviceAccount.create &&
-      yamldecode(helm_release.n8n.values[0]).serviceAccount.name == "n8n-enterprise-pull"
+      helm_release.n8n[0].timeout == 900 &&
+      yamldecode(helm_release.n8n[0].values[0]).image.repository == "registry.internal:5000/n8n/custom" &&
+      yamldecode(helm_release.n8n[0].values[0]).image.tag == "3.4.1-custom" &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.image.tag == "3.4.1" &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.image.repository == "registry.internal:5000/n8n/runners" &&
+      !yamldecode(helm_release.n8n[0].values[0]).serviceAccount.create &&
+      yamldecode(helm_release.n8n[0].values[0]).serviceAccount.name == "n8n-enterprise-pull"
     )
     error_message = "Custom application and runner images (including the runner's own repository), Helm timeout, and external ServiceAccount selection must render into Helm values."
   }
@@ -6866,10 +6907,10 @@ run "custom_image_volumes_and_environment_render_on_all_pods" {
 
   assert {
     condition = (
-      length(yamldecode(helm_release.n8n.values[0]).extraVolumes) == 3 &&
-      length(yamldecode(helm_release.n8n.values[0]).extraVolumeMounts) == 3 &&
-      yamldecode(helm_release.n8n.values[0]).env.shared["N8N_CUSTOM_EXTENSIONS"] == "/opt/n8n-nodes" &&
-      yamldecode(helm_release.n8n.values[0]).env.shared["N8N_DEFAULT_LOCALE"] == "de"
+      length(yamldecode(helm_release.n8n[0].values[0]).extraVolumes) == 3 &&
+      length(yamldecode(helm_release.n8n[0].values[0]).extraVolumeMounts) == 3 &&
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["N8N_CUSTOM_EXTENSIONS"] == "/opt/n8n-nodes" &&
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["N8N_DEFAULT_LOCALE"] == "de"
     )
     error_message = "Top-level all-pod volumes, the extension path, and safe additional environment values must render once in the shared chart contract."
   }
@@ -7100,10 +7141,10 @@ run "credentials_overwrite_secret_ref_wires_default_key" {
   # silently drop the env entry, the volume, or the mount from the release.
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).env.shared["CREDENTIALS_OVERWRITE_DATA_FILE"] == "/etc/n8n/credentials-overwrite/credentials-overwrite.json" &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).env.shared), "CREDENTIALS_OVERWRITE_DATA") &&
-      one([for volume in yamldecode(helm_release.n8n.values[0]).extraVolumes : volume.secret.secretName if volume.name == "credentials-overwrite"]) == "n8n-credentials-overwrite" &&
-      one([for mount in yamldecode(helm_release.n8n.values[0]).extraVolumeMounts : mount.readOnly if mount.name == "credentials-overwrite"]) == true
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["CREDENTIALS_OVERWRITE_DATA_FILE"] == "/etc/n8n/credentials-overwrite/credentials-overwrite.json" &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).env.shared), "CREDENTIALS_OVERWRITE_DATA") &&
+      one([for volume in yamldecode(helm_release.n8n[0].values[0]).extraVolumes : volume.secret.secretName if volume.name == "credentials-overwrite"]) == "n8n-credentials-overwrite" &&
+      one([for mount in yamldecode(helm_release.n8n[0].values[0]).extraVolumeMounts : mount.readOnly if mount.name == "credentials-overwrite"]) == true
     )
     error_message = "The rendered Helm values must carry CREDENTIALS_OVERWRITE_DATA_FILE, the credentials-overwrite Secret volume, and its read-only mount, and must not carry CREDENTIALS_OVERWRITE_DATA."
   }
@@ -7212,7 +7253,7 @@ run "credentials_overwrite_escape_hatch_remains_valid_when_reference_is_null" {
   assert {
     condition = (
       length(local.n8n_credentials_overwrite_env) == 0 &&
-      contains(keys(yamldecode(helm_release.n8n.values[0]).env.shared), "CREDENTIALS_OVERWRITE_DATA_FILE")
+      contains(keys(yamldecode(helm_release.n8n[0].values[0]).env.shared), "CREDENTIALS_OVERWRITE_DATA_FILE")
     )
     error_message = "With the Secret reference unset, the module must not emit its own CREDENTIALS_OVERWRITE_DATA_FILE next to the caller's escape-hatch entry."
   }
@@ -7275,8 +7316,8 @@ run "worker_extra_env_renders_only_on_worker" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).env.worker["N8N_WORKER_CUSTOM_TUNING_FLAG"] == "10" &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).env.shared), "N8N_WORKER_CUSTOM_TUNING_FLAG")
+      yamldecode(helm_release.n8n[0].values[0]).env.worker["N8N_WORKER_CUSTOM_TUNING_FLAG"] == "10" &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).env.shared), "N8N_WORKER_CUSTOM_TUNING_FLAG")
     )
     error_message = "n8n_worker_extra_env must render under env.worker and nowhere else."
   }
@@ -7304,7 +7345,7 @@ run "worker_extra_env_omitted_by_default" {
     }
   }
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).env.worker == { N8N_CONCURRENCY_PRODUCTION_LIMIT = "100" }
+    condition     = yamldecode(helm_release.n8n[0].values[0]).env.worker == { N8N_CONCURRENCY_PRODUCTION_LIMIT = "100" }
     error_message = "env.worker must render only N8N_CONCURRENCY_PRODUCTION_LIMIT (from the n8n_execution_concurrency_limit default, 100) when n8n_worker_extra_env is empty (the default)."
   }
 }
@@ -7657,8 +7698,8 @@ run "accepts_a_255_character_repository_path_behind_a_registry" {
 
   assert {
     condition = (
-      length(yamldecode(helm_release.n8n.values[0]).image.repository) == 276 &&
-      length(yamldecode(helm_release.n8n.values[0]).taskRunners.image.repository) == 276
+      length(yamldecode(helm_release.n8n[0].values[0]).image.repository) == 276 &&
+      length(yamldecode(helm_release.n8n[0].values[0]).taskRunners.image.repository) == 276
     )
     error_message = "A 255-character path behind a registry host must pass validation and render for both the application and runner images."
   }
@@ -7688,8 +7729,8 @@ run "runner_repository_is_omitted_from_helm_values_when_null" {
 
   assert {
     condition = (
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners.image), "repository") &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).taskRunners.image), "tag")
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).taskRunners.image), "repository") &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).taskRunners.image), "tag")
     )
     error_message = "With n8n_task_runner_image_repository null, taskRunners.image must omit repository so the chart's n8nio/runners default applies, and with n8n_image_tag also null the tag must be omitted so the runner follows the chart's appVersion."
   }
@@ -7780,26 +7821,26 @@ run "azure_binary_defaults_and_disabled_observability_render" {
         N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_NAME     = "n8ntestn8nfiles"
         N8N_EXTERNAL_STORAGE_AZURE_CONTAINER_NAME   = "n8n-data"
         N8N_EXTERNAL_STORAGE_AZURE_AUTH_AUTO_DETECT = "true"
-      } : lookup(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared, name, null) == value
+      } : lookup(yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared, name, null) == value
     ])
     error_message = "Azure binary defaults and DefaultAzureCredential settings must render through the all-pod environment contract."
   }
 
   assert {
-    condition     = !contains(keys(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared), "N8N_AVAILABLE_BINARY_DATA_MODES")
+    condition     = !contains(keys(yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared), "N8N_AVAILABLE_BINARY_DATA_MODES")
     error_message = "N8N_AVAILABLE_BINARY_DATA_MODES must not render; n8n 2.x ignores it and logs it as deprecated."
   }
 
   assert {
     condition = length([
-      for k in keys(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared) : k
+      for k in keys(yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared) : k
       if k == "N8N_METRICS" || startswith(k, "N8N_OTEL_") || startswith(k, "N8N_LOG_STREAMING_")
     ]) == 0
     error_message = "Metrics, OpenTelemetry, and log-streaming variables must be absent at their disabled defaults."
   }
 
   assert {
-    condition     = yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS"] == "true"
+    condition     = yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared["N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS"] == "true"
     error_message = "N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS must always render true now that no shared-filesystem mode exists."
   }
 }
@@ -7850,8 +7891,8 @@ run "azure_execution_mode_is_independent_from_binary_mode" {
 
   assert {
     condition = (
-      yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_DEFAULT_BINARY_DATA_MODE"] == "database" &&
-      yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_EXECUTION_DATA_STORAGE_MODE"] == "azure" &&
+      yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared["N8N_DEFAULT_BINARY_DATA_MODE"] == "database" &&
+      yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared["N8N_EXECUTION_DATA_STORAGE_MODE"] == "azure" &&
       local.n8n_azure_storage_enabled &&
       length(azurerm_storage_management_policy.n8n_binary) == 0
     )
@@ -7903,11 +7944,11 @@ run "connection_string_auth_takes_precedence" {
 
   assert {
     condition = (
-      yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING"] == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING", optional = true } } &&
-      nonsensitive(kubernetes_secret_v1.n8n_env.data["N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING"]) == "DefaultEndpointsProtocol=https;AccountName=n8ntestn8nfiles;AccountKey=synthetic" &&
-      !strcontains(nonsensitive(helm_release.n8n.values[0]), "AccountKey=synthetic") &&
-      contains(keys(yamldecode(nonsensitive(helm_release.n8n.values[0])).podAnnotations), "checksum/env-secret") &&
-      length([for k in keys(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared) : k if contains([
+      yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared["N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING"] == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING", optional = true } } &&
+      nonsensitive(kubernetes_secret_v1.n8n_env[0].data["N8N_EXTERNAL_STORAGE_AZURE_CONNECTION_STRING"]) == "DefaultEndpointsProtocol=https;AccountName=n8ntestn8nfiles;AccountKey=synthetic" &&
+      !strcontains(nonsensitive(helm_release.n8n[0].values[0]), "AccountKey=synthetic") &&
+      contains(keys(yamldecode(nonsensitive(helm_release.n8n[0].values[0])).podAnnotations), "checksum/env-secret") &&
+      length([for k in keys(yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared) : k if contains([
         "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_NAME",
         "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY",
         "N8N_EXTERNAL_STORAGE_AZURE_AUTH_AUTO_DETECT",
@@ -8018,7 +8059,7 @@ run "retained_azure_read_access_scopes_role_to_existing_container" {
 }
 
 # The three runs below decode the rendered Helm values, so they use external
-# PostgreSQL/Redis and an identity override to keep helm_release.n8n.values
+# PostgreSQL/Redis and an identity override to keep helm_release.n8n[0].values
 # known at plan time (see AGENTS.md).
 run "retained_azure_read_access_renders_existing_container_connection" {
   command = plan
@@ -8059,7 +8100,7 @@ run "retained_azure_read_access_renders_existing_container_connection" {
         N8N_EXTERNAL_STORAGE_AZURE_CONTAINER_NAME   = "existing-container"
         N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_NAME     = "existingaccount"
         N8N_EXTERNAL_STORAGE_AZURE_AUTH_AUTO_DETECT = "true"
-      } : lookup(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared, name, null) == value
+      } : lookup(yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared, name, null) == value
     ])
     error_message = "Retained Azure read access on a caller-managed container must render that container's connection with workload-identity auto-detection while both write modes are database."
   }
@@ -8094,12 +8135,12 @@ run "retained_azure_read_access_renders_account_key_connection" {
   assert {
     condition = (
       length(azurerm_role_assignment.n8n_blob_data_contributor) == 0 &&
-      lookup(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared, "N8N_EXTERNAL_STORAGE_AZURE_CONTAINER_NAME", null) == "n8n-data" &&
-      lookup(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared, "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY", null) == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY", optional = true } } &&
-      nonsensitive(keys(kubernetes_secret_v1.n8n_env.data)) == tolist(["N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY"]) &&
-      nonsensitive(kubernetes_secret_v1.n8n_env.data["N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY"]) == "synthetic-storage-account-key" &&
-      !strcontains(nonsensitive(helm_release.n8n.values[0]), "synthetic-storage-account-key") &&
-      !contains(keys(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared), "N8N_EXTERNAL_STORAGE_AZURE_AUTH_AUTO_DETECT")
+      lookup(yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared, "N8N_EXTERNAL_STORAGE_AZURE_CONTAINER_NAME", null) == "n8n-data" &&
+      lookup(yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared, "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY", null) == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY", optional = true } } &&
+      nonsensitive(keys(kubernetes_secret_v1.n8n_env[0].data)) == tolist(["N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY"]) &&
+      nonsensitive(kubernetes_secret_v1.n8n_env[0].data["N8N_EXTERNAL_STORAGE_AZURE_ACCOUNT_KEY"]) == "synthetic-storage-account-key" &&
+      !strcontains(nonsensitive(helm_release.n8n[0].values[0]), "synthetic-storage-account-key") &&
+      !contains(keys(yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared), "N8N_EXTERNAL_STORAGE_AZURE_AUTH_AUTO_DETECT")
     )
     error_message = "Retained Azure read access with account-key authentication must render the container, the account key only as a secretKeyRef to n8n-env-secret, no auto-detection, and no workload-identity role assignment."
   }
@@ -8131,7 +8172,7 @@ run "database_only_modes_render_no_azure_connection" {
 
   assert {
     condition = length([
-      for k in keys(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared) : k
+      for k in keys(yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared) : k
       if startswith(k, "N8N_EXTERNAL_STORAGE_AZURE_")
     ]) == 0
     error_message = "Without an Azure mode or azure_blob_retain_read_access, no Azure storage connection variable may render."
@@ -8330,21 +8371,21 @@ run "observability_controls_render_on_all_pods" {
         N8N_OTEL_TRACES_INJECT_OUTBOUND    = "false"
         N8N_OTEL_TRACES_PRODUCTION_ONLY    = "false"
         N8N_LOG_STREAMING_MANAGED_BY_ENV   = "true"
-      } : lookup(yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared, name, null) == value
+      } : lookup(yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared, name, null) == value
     ])
     error_message = "Metrics and every OpenTelemetry control must render through the shared all-pod environment list."
   }
 
   assert {
     condition = (
-      yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_OTEL_EXPORTER_OTLP_HEADERS"] == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_OTEL_EXPORTER_OTLP_HEADERS", optional = true } } &&
-      yamldecode(nonsensitive(helm_release.n8n.values[0])).env.shared["N8N_LOG_STREAMING_DESTINATIONS"] == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_LOG_STREAMING_DESTINATIONS", optional = true } } &&
-      toset(nonsensitive(keys(kubernetes_secret_v1.n8n_env.data))) == toset(["N8N_OTEL_EXPORTER_OTLP_HEADERS", "N8N_LOG_STREAMING_DESTINATIONS"]) &&
-      nonsensitive(kubernetes_secret_v1.n8n_env.data["N8N_OTEL_EXPORTER_OTLP_HEADERS"]) == "authorization=Bearer synthetic-token" &&
-      kubernetes_secret_v1.n8n_env.metadata[0].name == "n8n-env-secret" &&
-      !strcontains(nonsensitive(helm_release.n8n.values[0]), "synthetic-token") &&
-      !strcontains(nonsensitive(helm_release.n8n.values[0]), "synthetic-log-token") &&
-      !strcontains(nonsensitive(helm_release.n8n.values[0]), "sentry.example.com")
+      yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared["N8N_OTEL_EXPORTER_OTLP_HEADERS"] == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_OTEL_EXPORTER_OTLP_HEADERS", optional = true } } &&
+      yamldecode(nonsensitive(helm_release.n8n[0].values[0])).env.shared["N8N_LOG_STREAMING_DESTINATIONS"] == { secretKeyRef = { name = "n8n-env-secret", key = "N8N_LOG_STREAMING_DESTINATIONS", optional = true } } &&
+      toset(nonsensitive(keys(kubernetes_secret_v1.n8n_env[0].data))) == toset(["N8N_OTEL_EXPORTER_OTLP_HEADERS", "N8N_LOG_STREAMING_DESTINATIONS"]) &&
+      nonsensitive(kubernetes_secret_v1.n8n_env[0].data["N8N_OTEL_EXPORTER_OTLP_HEADERS"]) == "authorization=Bearer synthetic-token" &&
+      kubernetes_secret_v1.n8n_env[0].metadata[0].name == "n8n-env-secret" &&
+      !strcontains(nonsensitive(helm_release.n8n[0].values[0]), "synthetic-token") &&
+      !strcontains(nonsensitive(helm_release.n8n[0].values[0]), "synthetic-log-token") &&
+      !strcontains(nonsensitive(helm_release.n8n[0].values[0]), "sentry.example.com")
     )
     error_message = "OTLP headers and log-streaming destinations can carry credentials: they must reach env.shared only as secretKeyRefs to n8n-env-secret, which holds the values, and never appear as literals in the Helm values (chart 2.0 writes literals into ConfigMaps)."
   }
@@ -8361,9 +8402,9 @@ run "observability_controls_render_on_all_pods" {
 
   assert {
     condition = (
-      strcontains(nonsensitive(kubernetes_secret_v1.n8n_env.data["N8N_LOG_STREAMING_DESTINATIONS"]), "\"type\":\"webhook\"") &&
-      strcontains(nonsensitive(kubernetes_secret_v1.n8n_env.data["N8N_LOG_STREAMING_DESTINATIONS"]), "\"type\":\"syslog\"") &&
-      strcontains(nonsensitive(kubernetes_secret_v1.n8n_env.data["N8N_LOG_STREAMING_DESTINATIONS"]), "\"type\":\"sentry\"")
+      strcontains(nonsensitive(kubernetes_secret_v1.n8n_env[0].data["N8N_LOG_STREAMING_DESTINATIONS"]), "\"type\":\"webhook\"") &&
+      strcontains(nonsensitive(kubernetes_secret_v1.n8n_env[0].data["N8N_LOG_STREAMING_DESTINATIONS"]), "\"type\":\"syslog\"") &&
+      strcontains(nonsensitive(kubernetes_secret_v1.n8n_env[0].data["N8N_LOG_STREAMING_DESTINATIONS"]), "\"type\":\"sentry\"")
     )
     error_message = "Typed webhook, syslog, and Sentry destinations must be JSON encoded into N8N_LOG_STREAMING_DESTINATIONS."
   }
@@ -8403,7 +8444,7 @@ run "warns_when_otel_tuning_is_disabled" {
   expect_failures = [check.otel_tuning_requires_master_switch]
 
   assert {
-    condition     = length(try(nonsensitive(kubernetes_secret_v1.n8n_env.data), {})) == 0 && length(local.n8n_secret_env_names) == 0
+    condition     = length(try(nonsensitive(kubernetes_secret_v1.n8n_env[0].data), {})) == 0 && length(local.n8n_secret_env_names) == 0
     error_message = "Inert OTLP headers (n8n_otel_enabled = false) must not reach n8n-env-secret."
   }
 }
@@ -8420,8 +8461,38 @@ run "warns_when_log_streaming_destinations_are_ui_managed" {
   expect_failures = [check.log_streaming_destinations_require_managed_by_env]
 
   assert {
-    condition     = length(try(nonsensitive(kubernetes_secret_v1.n8n_env.data), {})) == 0 && length(local.n8n_secret_env_names) == 0
+    condition     = length(try(nonsensitive(kubernetes_secret_v1.n8n_env[0].data), {})) == 0 && length(local.n8n_secret_env_names) == 0
     error_message = "Inert log-streaming destinations (n8n_log_streaming_managed_by_env = false) must not reach n8n-env-secret."
+  }
+}
+
+run "warns_when_otel_headers_secret_ref_is_disabled" {
+  command = plan
+
+  variables {
+    n8n_otel_exporter_otlp_headers_secret_ref = { name = "caller-otel-headers" }
+  }
+
+  expect_failures = [check.otel_tuning_requires_master_switch]
+
+  assert {
+    condition     = length(local.n8n_caller_secret_env_refs) == 0
+    error_message = "An inert OTLP headers reference (n8n_otel_enabled = false) must not render a secretKeyRef."
+  }
+}
+
+run "warns_when_log_streaming_destinations_secret_ref_is_ui_managed" {
+  command = plan
+
+  variables {
+    n8n_log_streaming_destinations_secret_ref = { name = "caller-log-streaming" }
+  }
+
+  expect_failures = [check.log_streaming_destinations_require_managed_by_env]
+
+  assert {
+    condition     = length(local.n8n_caller_secret_env_refs) == 0
+    error_message = "An inert log-streaming reference (n8n_log_streaming_managed_by_env = false) must not render a secretKeyRef."
   }
 }
 
@@ -8482,16 +8553,16 @@ run "workload_autoscalers_and_replica_floors_render" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).hpa.main.enabled &&
-      yamldecode(helm_release.n8n.values[0]).hpa.main.minReplicas == 2 &&
-      yamldecode(helm_release.n8n.values[0]).hpa.main.maxReplicas == 6 &&
-      yamldecode(helm_release.n8n.values[0]).hpa.main.targetCPUUtilizationPercentage == 60
+      yamldecode(helm_release.n8n[0].values[0]).hpa.main.enabled &&
+      yamldecode(helm_release.n8n[0].values[0]).hpa.main.minReplicas == 2 &&
+      yamldecode(helm_release.n8n[0].values[0]).hpa.main.maxReplicas == 6 &&
+      yamldecode(helm_release.n8n[0].values[0]).hpa.main.targetCPUUtilizationPercentage == 60
     )
     error_message = "The chart-managed main HPA must use the configured floor, ceiling, and CPU target."
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).hpa.webhookProcessor.enabled == false
+    condition     = yamldecode(helm_release.n8n[0].values[0]).hpa.webhookProcessor.enabled == false
     error_message = "hpa.webhookProcessor.enabled must be false: chart 2.0 renders its own n8n-webhook-processor HPA by default, which collides on name with the Terraform-managed HPA scaling.tf owns."
   }
 
@@ -8516,20 +8587,20 @@ run "workload_autoscalers_and_replica_floors_render" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).multiMain.replicas == 2 &&
-      yamldecode(helm_release.n8n.values[0]).queueMode.workerReplicaCount == 1 &&
-      yamldecode(helm_release.n8n.values[0]).webhookProcessor.replicaCount == 2
+      yamldecode(helm_release.n8n[0].values[0]).multiMain.replicas == 2 &&
+      yamldecode(helm_release.n8n[0].values[0]).queueMode.workerReplicaCount == 1 &&
+      yamldecode(helm_release.n8n[0].values[0]).webhookProcessor.replicaCount == 2
     )
     error_message = "Every Helm deployment replica count must equal its matching autoscaler floor."
   }
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).keda.worker.minReplicaCount == 1 &&
-      yamldecode(helm_release.n8n.values[0]).keda.worker.maxReplicaCount == 10 &&
-      length(yamldecode(helm_release.n8n.values[0]).keda.worker.triggers) == 2 &&
-      toset([for trigger in yamldecode(helm_release.n8n.values[0]).keda.worker.triggers : trigger.metadata.listName]) == toset(["bull:jobs:wait", "bull:jobs:active"]) &&
-      alltrue([for trigger in yamldecode(helm_release.n8n.values[0]).keda.worker.triggers : trigger.metadata.listLength == "5"])
+      yamldecode(helm_release.n8n[0].values[0]).keda.worker.minReplicaCount == 1 &&
+      yamldecode(helm_release.n8n[0].values[0]).keda.worker.maxReplicaCount == 10 &&
+      length(yamldecode(helm_release.n8n[0].values[0]).keda.worker.triggers) == 2 &&
+      toset([for trigger in yamldecode(helm_release.n8n[0].values[0]).keda.worker.triggers : trigger.metadata.listName]) == toset(["bull:jobs:wait", "bull:jobs:active"]) &&
+      alltrue([for trigger in yamldecode(helm_release.n8n[0].values[0]).keda.worker.triggers : trigger.metadata.listLength == "5"])
     )
     error_message = "Worker KEDA must own only the worker Deployment and scale from both queue lists using the configured jobs-per-replica target."
   }
@@ -8563,9 +8634,9 @@ run "raised_autoscaler_floors_drive_helm_replica_counts" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).multiMain.replicas == 3 &&
-      yamldecode(helm_release.n8n.values[0]).queueMode.workerReplicaCount == 5 &&
-      yamldecode(helm_release.n8n.values[0]).webhookProcessor.replicaCount == 4 &&
+      yamldecode(helm_release.n8n[0].values[0]).multiMain.replicas == 3 &&
+      yamldecode(helm_release.n8n[0].values[0]).queueMode.workerReplicaCount == 5 &&
+      yamldecode(helm_release.n8n[0].values[0]).webhookProcessor.replicaCount == 4 &&
       kubernetes_horizontal_pod_autoscaler_v2.n8n_webhook[0].spec[0].min_replicas == 4 &&
       kubernetes_horizontal_pod_autoscaler_v2.n8n_webhook[0].spec[0].behavior[0].scale_up[0].stabilization_window_seconds == 300
     )
@@ -8606,7 +8677,7 @@ run "rejects_inverted_worker_autoscaler_range" {
   expect_failures = [var.n8n_worker_keda_min_replicas]
 }
 
-# External database and Redis keep helm_release.n8n.values known at plan time;
+# External database and Redis keep helm_release.n8n[0].values known at plan time;
 # the module-managed Redis hostname is only known after apply.
 run "omits_worker_pause_annotations_by_default" {
   command = plan
@@ -8631,7 +8702,7 @@ run "omits_worker_pause_annotations_by_default" {
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).keda.worker.pause == false && yamldecode(helm_release.n8n.values[0]).keda.worker.pausedReplicaCount == null
+    condition     = yamldecode(helm_release.n8n[0].values[0]).keda.worker.pause == false && yamldecode(helm_release.n8n[0].values[0]).keda.worker.pausedReplicaCount == null
     error_message = "Worker KEDA autoscaling must not be paused by default, with no held replica count."
   }
 }
@@ -8661,7 +8732,7 @@ run "renders_paused_worker_autoscaling_with_a_held_count" {
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).keda.worker.pause == true && yamldecode(helm_release.n8n.values[0]).keda.worker.pausedReplicaCount == 0
+    condition     = yamldecode(helm_release.n8n[0].values[0]).keda.worker.pause == true && yamldecode(helm_release.n8n[0].values[0]).keda.worker.pausedReplicaCount == 0
     error_message = "n8n_worker_keda_pause and n8n_worker_keda_paused_replica_count must reach keda.worker.pause / pausedReplicaCount, including a zero hold count."
   }
 }
@@ -8968,13 +9039,13 @@ run "default_main_topology_is_multi_main" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).multiMain.enabled == true &&
-      yamldecode(helm_release.n8n.values[0]).multiMain.replicas == 2 &&
-      yamldecode(helm_release.n8n.values[0]).replicaCount == 2 &&
-      yamldecode(helm_release.n8n.values[0]).strategy == {} &&
-      yamldecode(helm_release.n8n.values[0]).pdb.minAvailable == 1 &&
-      yamldecode(helm_release.n8n.values[0]).hpa.main.minReplicas == 2 &&
-      yamldecode(helm_release.n8n.values[0]).hpa.main.maxReplicas == 6 &&
+      yamldecode(helm_release.n8n[0].values[0]).multiMain.enabled == true &&
+      yamldecode(helm_release.n8n[0].values[0]).multiMain.replicas == 2 &&
+      yamldecode(helm_release.n8n[0].values[0]).replicaCount == 2 &&
+      yamldecode(helm_release.n8n[0].values[0]).strategy == {} &&
+      yamldecode(helm_release.n8n[0].values[0]).pdb.minAvailable == 1 &&
+      yamldecode(helm_release.n8n[0].values[0]).hpa.main.minReplicas == 2 &&
+      yamldecode(helm_release.n8n[0].values[0]).hpa.main.maxReplicas == 6 &&
       local.n8n_main_hpa_effective_max_replicas == 6
     )
     error_message = "Leaving main topology inputs unchanged must preserve multi-main, its floor/ceiling, chart rollout defaults, and a PDB protecting one replica."
@@ -9007,13 +9078,13 @@ run "single_main_with_higher_ceiling_clamps_effective_maximum" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).multiMain.enabled == false &&
-      yamldecode(helm_release.n8n.values[0]).replicaCount == 1 &&
-      yamldecode(helm_release.n8n.values[0]).strategy.type == "Recreate" &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).strategy), "rollingUpdate") &&
-      yamldecode(helm_release.n8n.values[0]).pdb.minAvailable == 0 &&
-      yamldecode(helm_release.n8n.values[0]).hpa.main.minReplicas == 1 &&
-      yamldecode(helm_release.n8n.values[0]).hpa.main.maxReplicas == 1 &&
+      yamldecode(helm_release.n8n[0].values[0]).multiMain.enabled == false &&
+      yamldecode(helm_release.n8n[0].values[0]).replicaCount == 1 &&
+      yamldecode(helm_release.n8n[0].values[0]).strategy.type == "Recreate" &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).strategy), "rollingUpdate") &&
+      yamldecode(helm_release.n8n[0].values[0]).pdb.minAvailable == 0 &&
+      yamldecode(helm_release.n8n[0].values[0]).hpa.main.minReplicas == 1 &&
+      yamldecode(helm_release.n8n[0].values[0]).hpa.main.maxReplicas == 1 &&
       local.n8n_main_hpa_effective_max_replicas == 1
     )
     error_message = "A main minimum of 1 must select single-main, disable multi-main, clamp the HPA/effective ceiling to 1 regardless of the configured maximum, use Recreate without rollingUpdate, and allow voluntary eviction through a zero-minimum PDB."
@@ -9046,12 +9117,12 @@ run "restoring_multi_main_replicas_reverts_all_safeguards" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).multiMain.enabled == true &&
-      yamldecode(helm_release.n8n.values[0]).multiMain.replicas == 3 &&
-      yamldecode(helm_release.n8n.values[0]).replicaCount == 3 &&
-      yamldecode(helm_release.n8n.values[0]).strategy == {} &&
-      yamldecode(helm_release.n8n.values[0]).pdb.minAvailable == 1 &&
-      yamldecode(helm_release.n8n.values[0]).hpa.main.maxReplicas == 10 &&
+      yamldecode(helm_release.n8n[0].values[0]).multiMain.enabled == true &&
+      yamldecode(helm_release.n8n[0].values[0]).multiMain.replicas == 3 &&
+      yamldecode(helm_release.n8n[0].values[0]).replicaCount == 3 &&
+      yamldecode(helm_release.n8n[0].values[0]).strategy == {} &&
+      yamldecode(helm_release.n8n[0].values[0]).pdb.minAvailable == 1 &&
+      yamldecode(helm_release.n8n[0].values[0]).hpa.main.maxReplicas == 10 &&
       local.n8n_main_hpa_effective_max_replicas == 10
     )
     error_message = "Raising the main minimum back above 1 must restore multi-main, its configured ceiling, chart rollout behavior, and a PDB minimum of 1."
@@ -9083,7 +9154,7 @@ run "single_main_retains_default_floating_license_detach" {
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).env.shared["N8N_LICENSE_DETACH_FLOATING_ON_SHUTDOWN"] == "false"
+    condition     = yamldecode(helm_release.n8n[0].values[0]).env.shared["N8N_LICENSE_DETACH_FLOATING_ON_SHUTDOWN"] == "false"
     error_message = "Single-main must retain the same N8N_LICENSE_DETACH_FLOATING_ON_SHUTDOWN=false default as multi-main."
   }
 }
@@ -9111,7 +9182,7 @@ run "multi_main_retains_default_floating_license_detach" {
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).env.shared["N8N_LICENSE_DETACH_FLOATING_ON_SHUTDOWN"] == "false"
+    condition     = yamldecode(helm_release.n8n[0].values[0]).env.shared["N8N_LICENSE_DETACH_FLOATING_ON_SHUTDOWN"] == "false"
     error_message = "Multi-main (the default) must render N8N_LICENSE_DETACH_FLOATING_ON_SHUTDOWN=false."
   }
 }
@@ -10168,7 +10239,7 @@ run "accepts_n8n_chart_repository_with_a_dns_host_and_port" {
   }
 
   assert {
-    condition     = helm_release.n8n.repository == "oci://registry-1.internal.example.com:5000/n8n-helm-chart"
+    condition     = helm_release.n8n[0].repository == "oci://registry-1.internal.example.com:5000/n8n-helm-chart"
     error_message = "A hyphenated multi-label host with a port is a valid mirror URL."
   }
 }
@@ -10182,7 +10253,7 @@ run "accepts_n8n_chart_repository_with_a_port_or_ipv6_host" {
   }
 
   assert {
-    condition     = helm_release.n8n.repository == "oci://[2001:db8::1]:5000/n8n-helm-chart" && !local.n8n_chart_is_upstream
+    condition     = helm_release.n8n[0].repository == "oci://[2001:db8::1]:5000/n8n-helm-chart" && !local.n8n_chart_is_upstream
     error_message = "A bracketed IPv6 host with a port is a valid mirror URL and must count as a custom repository."
   }
 }
@@ -10797,8 +10868,8 @@ run "passes_custom_n8n_chart_repository_to_the_helm_release" {
   }
 
   assert {
-    condition     = helm_release.n8n.repository == "oci://mirror.example.com/n8n-helm-chart"
-    error_message = "helm_release.n8n.repository must follow n8n_chart_repository, not stay hardcoded to the upstream GHCR path."
+    condition     = helm_release.n8n[0].repository == "oci://mirror.example.com/n8n-helm-chart"
+    error_message = "helm_release.n8n[0].repository must follow n8n_chart_repository, not stay hardcoded to the upstream GHCR path."
   }
 }
 
@@ -10846,7 +10917,7 @@ run "caller_managed_namespace_creates_no_namespace_resource" {
   }
 
   assert {
-    condition     = helm_release.n8n.namespace == "platform-n8n"
+    condition     = helm_release.n8n[0].namespace == "platform-n8n"
     error_message = "The n8n Helm release must target the caller-managed namespace when create_namespace = false."
   }
 
@@ -10904,7 +10975,7 @@ run "disabled_webhook_hpa_creates_no_hpa_resource" {
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).webhookProcessor.replicaCount == var.n8n_webhook_hpa_min_replicas
+    condition     = yamldecode(helm_release.n8n[0].values[0]).webhookProcessor.replicaCount == var.n8n_webhook_hpa_min_replicas
     error_message = "The chart-rendered webhook replica floor must still be set to n8n_webhook_hpa_min_replicas when the module-managed HPA is disabled."
   }
 }
@@ -11355,10 +11426,10 @@ run "accepts_postgres_runtime_timing_on_external_database" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).env.shared["DB_POSTGRESDB_CONNECTION_TIMEOUT"] == "45000" &&
-      yamldecode(helm_release.n8n.values[0]).env.shared["DB_PING_TIMEOUT_MS"] == "15000" &&
-      yamldecode(helm_release.n8n.values[0]).env.shared["DB_PING_INTERVAL_SECONDS"] == "5" &&
-      yamldecode(helm_release.n8n.values[0]).env.shared["DB_PING_MAX_FAILURES_BEFORE_RECOVERY"] == "6" &&
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["DB_POSTGRESDB_CONNECTION_TIMEOUT"] == "45000" &&
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["DB_PING_TIMEOUT_MS"] == "15000" &&
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["DB_PING_INTERVAL_SECONDS"] == "5" &&
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["DB_PING_MAX_FAILURES_BEFORE_RECOVERY"] == "6" &&
       length(azurerm_postgresql_flexible_server.n8n) == 0
     )
     error_message = "All four PostgreSQL timing overrides must render on the external database path without creating a managed Flexible Server."
@@ -11390,8 +11461,8 @@ run "accepts_postgres_connection_timeout_zero" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).env.shared["DB_POSTGRESDB_CONNECTION_TIMEOUT"] == "0" &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).env.shared), "DB_PING_TIMEOUT_MS")
+      yamldecode(helm_release.n8n[0].values[0]).env.shared["DB_POSTGRESDB_CONNECTION_TIMEOUT"] == "0" &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).env.shared), "DB_PING_TIMEOUT_MS")
     )
     error_message = "An explicit zero connection timeout must render as DB_POSTGRESDB_CONNECTION_TIMEOUT=0 without implying the independently configured ping timeout."
   }
@@ -11501,11 +11572,11 @@ run "renders_queue_worker_settings_on_redis_worker_block" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).redis.worker.lockDuration == 90000 &&
-      yamldecode(helm_release.n8n.values[0]).redis.worker.lockRenewTime == 15000 &&
-      yamldecode(helm_release.n8n.values[0]).redis.worker.stalledInterval == 45000 &&
+      yamldecode(helm_release.n8n[0].values[0]).redis.worker.lockDuration == 90000 &&
+      yamldecode(helm_release.n8n[0].values[0]).redis.worker.lockRenewTime == 15000 &&
+      yamldecode(helm_release.n8n[0].values[0]).redis.worker.stalledInterval == 45000 &&
       length([
-        for k in keys(yamldecode(helm_release.n8n.values[0]).env.shared) : k
+        for k in keys(yamldecode(helm_release.n8n[0].values[0]).env.shared) : k
         if startswith(k, "QUEUE_WORKER_")
       ]) == 0
     )
@@ -11536,7 +11607,7 @@ run "omits_redis_worker_block_when_unset" {
   }
 
   assert {
-    condition     = !contains(keys(yamldecode(helm_release.n8n.values[0]).redis), "worker")
+    condition     = !contains(keys(yamldecode(helm_release.n8n[0].values[0]).redis), "worker")
     error_message = "redis.worker must be omitted entirely when every worker timing input is null, so the chart's own defaults apply."
   }
 }
@@ -11865,7 +11936,7 @@ run "renders_node_heap_ceiling_on_helm_values" {
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).env.shared["NODE_OPTIONS"] == "--max-old-space-size=768"
+    condition     = yamldecode(helm_release.n8n[0].values[0]).env.shared["NODE_OPTIONS"] == "--max-old-space-size=768"
     error_message = "env.shared must render NODE_OPTIONS=--max-old-space-size=768 when n8n_node_max_old_space_size_mb is set."
   }
 }
@@ -11996,9 +12067,9 @@ run "renders_task_runner_custom_config_on_helm_values" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).taskRunners.customConfig.enabled == true &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.customConfig.configMapName == "n8n-task-runner-launcher" &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.customConfig.configMapKey == "n8n-task-runners.json"
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.customConfig.enabled == true &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.customConfig.configMapName == "n8n-task-runner-launcher" &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.customConfig.configMapKey == "n8n-task-runners.json"
     )
     error_message = "taskRunners.customConfig must render the caller's ConfigMap reference on the chart values."
   }
@@ -12153,7 +12224,7 @@ run "renders_dns_config_on_helm_values" {
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).dnsConfig.options == [{ name = "ndots", value = "1" }]
+    condition     = yamldecode(helm_release.n8n[0].values[0]).dnsConfig.options == [{ name = "ndots", value = "1" }]
     error_message = "dnsConfig.options must render the caller's ndots option on the chart values shared by all three pod families."
   }
 }
@@ -12437,15 +12508,15 @@ run "license_cert_secret_ref_creates_no_managed_secret" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).license.enabled == true &&
-      contains(keys(yamldecode(helm_release.n8n.values[0]).license), "existingSecret") == false &&
-      contains(keys(yamldecode(helm_release.n8n.values[0]).license), "activationKey") == false
+      yamldecode(helm_release.n8n[0].values[0]).license.enabled == true &&
+      contains(keys(yamldecode(helm_release.n8n[0].values[0]).license), "existingSecret") == false &&
+      contains(keys(yamldecode(helm_release.n8n[0].values[0]).license), "activationKey") == false
     )
     error_message = "The cert path must keep license.enabled = true (multi-main setup detection depends on it) while omitting existingSecret and activationKey, which only ever map to N8N_LICENSE_ACTIVATION_KEY."
   }
 
   assert {
-    condition = yamldecode(helm_release.n8n.values[0]).env.shared.N8N_LICENSE_CERT == {
+    condition = yamldecode(helm_release.n8n[0].values[0]).env.shared.N8N_LICENSE_CERT == {
       secretKeyRef = {
         name = "platform-n8n-license-cert"
         key  = "cert"
@@ -13052,7 +13123,7 @@ run "redis_exporter_cpu_demand_increases_by_exactly_its_request" {
 }
 
 # ── Worker pools (n8n_worker_pools) ──────────────────────────────────────────
-# helm_release.n8n.values is unknown at plan time, so these assert against
+# helm_release.n8n[0].values is unknown at plan time, so these assert against
 # local.n8n_worker_groups, the list the chart's queueMode.workerGroups is built
 # from, the same way the rest of this file tests chart wiring it cannot reach
 # directly.
@@ -13725,7 +13796,7 @@ run "worker_pools_keep_redis_username_out_of_scaler_metadata" {
     n8n_worker_pools = [{ name = "gpu", min_replicas = 1, max_replicas = 4 }]
   }
 
-  # Makes helm_release.n8n.values plan-known so the rendered-values
+  # Makes helm_release.n8n[0].values plan-known so the rendered-values
   # cross-check below can decode it.
   override_resource {
     target          = azurerm_user_assigned_identity.n8n_workload
@@ -13753,9 +13824,9 @@ run "worker_pools_keep_redis_username_out_of_scaler_metadata" {
   # of them noticing.
   assert {
     condition = alltrue([
-      for trigger in yamldecode(helm_release.n8n.values[0]).keda.worker.triggers :
-      trigger.metadata.enableTLS == yamldecode(helm_release.n8n.values[0]).queueMode.workerGroups[0].keda.triggerMetadata.enableTLS &&
-      trigger.authenticationRef.name == yamldecode(helm_release.n8n.values[0]).queueMode.workerGroups[0].keda.authenticationRef.name
+      for trigger in yamldecode(helm_release.n8n[0].values[0]).keda.worker.triggers :
+      trigger.metadata.enableTLS == yamldecode(helm_release.n8n[0].values[0]).queueMode.workerGroups[0].keda.triggerMetadata.enableTLS &&
+      trigger.authenticationRef.name == yamldecode(helm_release.n8n[0].values[0]).queueMode.workerGroups[0].keda.authenticationRef.name
     ])
     error_message = "a pool's enableTLS and authenticationRef.name must match the default worker's triggers exactly in the rendered Helm values"
   }
@@ -14226,8 +14297,8 @@ run "explicit_image_tag_renders_on_both_images" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).image.tag == "3.4.1" &&
-      yamldecode(helm_release.n8n.values[0]).taskRunners.image.tag == "3.4.1" &&
+      yamldecode(helm_release.n8n[0].values[0]).image.tag == "3.4.1" &&
+      yamldecode(helm_release.n8n[0].values[0]).taskRunners.image.tag == "3.4.1" &&
       !local.n8n_image_known_current && !local.n8n_image_version_unknown && !local.n8n_needs_legacy_webhook_url_env
     )
     error_message = "A pinned n8n_image_tag must render as image.tag and, with no runner tag, taskRunners.image.tag, exactly as before the null default, and decide WEBHOOK_URL from the tag itself."
@@ -14328,9 +14399,9 @@ run "extra_ca_default_omits_bundle" {
   assert {
     condition = (
       length(kubernetes_secret_v1.n8n_ca_bundle) == 0 &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0]).env.shared), "NODE_EXTRA_CA_CERTS") &&
-      length([for v in yamldecode(helm_release.n8n.values[0]).extraVolumes : v if v.name == "ca-bundle"]) == 0 &&
-      !contains(keys(yamldecode(helm_release.n8n.values[0])), "podAnnotations")
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).env.shared), "NODE_EXTRA_CA_CERTS") &&
+      length([for v in yamldecode(helm_release.n8n[0].values[0]).extraVolumes : v if v.name == "ca-bundle"]) == 0 &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0])), "podAnnotations")
     )
     error_message = "Without n8n_extra_ca_pem no Secret, env var, volume, or podAnnotations key may render."
   }
@@ -14369,17 +14440,17 @@ run "extra_ca_renders_secret_volume_mount_and_env" {
 
   assert {
     condition = (
-      yamldecode(helm_release.n8n.values[0]).env.shared.NODE_EXTRA_CA_CERTS == "/etc/n8n-certs/ca-bundle.crt" &&
-      one([for v in yamldecode(helm_release.n8n.values[0]).extraVolumes : v.secret.secretName if v.name == "ca-bundle"]) == "n8n-ca-bundle-secret" &&
-      one([for m in yamldecode(helm_release.n8n.values[0]).extraVolumeMounts : m if m.name == "ca-bundle"]).mountPath == "/etc/n8n-certs/ca-bundle.crt" &&
-      one([for m in yamldecode(helm_release.n8n.values[0]).extraVolumeMounts : m if m.name == "ca-bundle"]).readOnly == true &&
-      one([for m in yamldecode(helm_release.n8n.values[0]).extraVolumeMounts : m if m.name == "ca-bundle"]).subPath == "ca.crt"
+      yamldecode(helm_release.n8n[0].values[0]).env.shared.NODE_EXTRA_CA_CERTS == "/etc/n8n-certs/ca-bundle.crt" &&
+      one([for v in yamldecode(helm_release.n8n[0].values[0]).extraVolumes : v.secret.secretName if v.name == "ca-bundle"]) == "n8n-ca-bundle-secret" &&
+      one([for m in yamldecode(helm_release.n8n[0].values[0]).extraVolumeMounts : m if m.name == "ca-bundle"]).mountPath == "/etc/n8n-certs/ca-bundle.crt" &&
+      one([for m in yamldecode(helm_release.n8n[0].values[0]).extraVolumeMounts : m if m.name == "ca-bundle"]).readOnly == true &&
+      one([for m in yamldecode(helm_release.n8n[0].values[0]).extraVolumeMounts : m if m.name == "ca-bundle"]).subPath == "ca.crt"
     )
     error_message = "The bundle must mount read-only at /etc/n8n-certs/ca-bundle.crt and NODE_EXTRA_CA_CERTS must point at it."
   }
 
   assert {
-    condition     = yamldecode(helm_release.n8n.values[0]).podAnnotations["checksum/extra-ca"] == sha256("-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----")
+    condition     = yamldecode(helm_release.n8n[0].values[0]).podAnnotations["checksum/extra-ca"] == sha256("-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----")
     error_message = "A set PEM must render a checksum/extra-ca pod annotation (the trimmed PEM's SHA-256) so a changed PEM rolls every pod."
   }
 }
@@ -14411,8 +14482,8 @@ run "extra_ca_keeps_caller_volumes_alongside_bundle" {
 
   assert {
     condition = (
-      [for v in yamldecode(helm_release.n8n.values[0]).extraVolumes : v.name] == ["scratch", "ca-bundle"] &&
-      [for m in yamldecode(helm_release.n8n.values[0]).extraVolumeMounts : m.name] == ["scratch", "ca-bundle"]
+      [for v in yamldecode(helm_release.n8n[0].values[0]).extraVolumes : v.name] == ["scratch", "ca-bundle"] &&
+      [for m in yamldecode(helm_release.n8n[0].values[0]).extraVolumeMounts : m.name] == ["scratch", "ca-bundle"]
     )
     error_message = "Caller volumes and mounts must keep their order with the CA bundle appended last."
   }
@@ -14579,4 +14650,170 @@ run "worker_pdb_can_be_disabled_independently" {
     condition     = length(kubernetes_pod_disruption_budget_v1.n8n_worker) == 0 && length(kubernetes_pod_disruption_budget_v1.n8n_webhook) == 1
     error_message = "n8n_worker_pdb_enabled = false must drop only the worker budget."
   }
+}
+
+# ── New *_secret_ref mutual-exclusivity and reserved-name coverage ────────
+# (add-infrastructure-only-mode section 3.1): the two new refs are legal in
+# both modes, so these rules apply here, not only in
+# tests/infrastructure-only.tftest.hcl.
+
+run "rejects_otel_headers_literal_and_secret_ref_together" {
+  command = plan
+
+  variables {
+    n8n_otel_enabled                          = true
+    n8n_otel_exporter_otlp_headers            = "authorization=Bearer token"
+    n8n_otel_exporter_otlp_headers_secret_ref = { name = "caller-otel-secret" }
+  }
+
+  expect_failures = [var.n8n_otel_exporter_otlp_headers_secret_ref]
+}
+
+run "rejects_malformed_otel_headers_secret_ref_name" {
+  command = plan
+
+  variables {
+    n8n_otel_enabled                          = true
+    n8n_otel_exporter_otlp_headers_secret_ref = { name = "Invalid_Name!" }
+  }
+
+  expect_failures = [var.n8n_otel_exporter_otlp_headers_secret_ref]
+}
+
+run "accepts_otel_headers_secret_ref_default_key" {
+  command = plan
+
+  variables {
+    n8n_otel_enabled                          = true
+    n8n_otel_exporter_otlp_headers_secret_ref = { name = "caller-otel-secret" }
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_workload
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ntest-n8n-workload"
+      client_id    = "33333333-3333-3333-3333-333333333333"
+      principal_id = "44444444-4444-4444-4444-444444444444"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_postgresql_flexible_server.n8n
+    override_during = plan
+    values = {
+      id   = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.DBforPostgreSQL/flexibleServers/n8ntest-postgres"
+      fqdn = "n8ntest-postgres.postgres.database.azure.com"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_managed_redis.n8n
+    override_during = plan
+    values = {
+      id       = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.Cache/redisEnterprise/n8ntest-redis"
+      hostname = "n8ntest-redis.region.redisenterprise.cache.azure.net"
+      default_database = {
+        port               = 10000
+        primary_access_key = "synthetic-managed-redis-access-key"
+      }
+    }
+  }
+
+  assert {
+    condition     = var.n8n_otel_exporter_otlp_headers_secret_ref.key == "headers"
+    error_message = "n8n_otel_exporter_otlp_headers_secret_ref.key must default to \"headers\" when omitted."
+  }
+
+  assert {
+    condition     = yamldecode(helm_release.n8n[0].values[0]).env.shared.N8N_OTEL_EXPORTER_OTLP_HEADERS.secretKeyRef == { name = "caller-otel-secret", key = "headers" }
+    error_message = "n8n_otel_exporter_otlp_headers_secret_ref must render as a non-optional secretKeyRef on the default path too."
+  }
+}
+
+run "rejects_log_streaming_destinations_literal_and_secret_ref_together" {
+  command = plan
+
+  variables {
+    n8n_log_streaming_managed_by_env = true
+    n8n_log_streaming_destinations = [
+      { type = "webhook", url = "https://example.com/hook" },
+    ]
+    n8n_log_streaming_destinations_secret_ref = { name = "caller-log-streaming-secret" }
+  }
+
+  expect_failures = [var.n8n_log_streaming_destinations]
+}
+
+run "rejects_malformed_log_streaming_destinations_secret_ref_key" {
+  command = plan
+
+  variables {
+    n8n_log_streaming_managed_by_env          = true
+    n8n_log_streaming_destinations_secret_ref = { name = "caller-log-streaming-secret", key = ".." }
+  }
+
+  expect_failures = [var.n8n_log_streaming_destinations_secret_ref]
+}
+
+run "accepts_log_streaming_destinations_secret_ref_default_key" {
+  command = plan
+
+  variables {
+    n8n_log_streaming_managed_by_env          = true
+    n8n_log_streaming_destinations_secret_ref = { name = "caller-log-streaming-secret" }
+  }
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.n8n_workload
+    override_during = plan
+    values = {
+      id           = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/n8ntest-n8n-workload"
+      client_id    = "33333333-3333-3333-3333-333333333333"
+      principal_id = "44444444-4444-4444-4444-444444444444"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_postgresql_flexible_server.n8n
+    override_during = plan
+    values = {
+      id   = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.DBforPostgreSQL/flexibleServers/n8ntest-postgres"
+      fqdn = "n8ntest-postgres.postgres.database.azure.com"
+    }
+  }
+
+  override_resource {
+    target          = azurerm_managed_redis.n8n
+    override_during = plan
+    values = {
+      id       = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/n8ntest-rg/providers/Microsoft.Cache/redisEnterprise/n8ntest-redis"
+      hostname = "n8ntest-redis.region.redisenterprise.cache.azure.net"
+      default_database = {
+        port               = 10000
+        primary_access_key = "synthetic-managed-redis-access-key"
+      }
+    }
+  }
+
+  assert {
+    condition     = var.n8n_log_streaming_destinations_secret_ref.key == "destinations"
+    error_message = "n8n_log_streaming_destinations_secret_ref.key must default to \"destinations\" when omitted."
+  }
+
+  assert {
+    condition     = yamldecode(helm_release.n8n[0].values[0]).env.shared.N8N_LOG_STREAMING_DESTINATIONS.secretKeyRef == { name = "caller-log-streaming-secret", key = "destinations" }
+    error_message = "n8n_log_streaming_destinations_secret_ref must render as a non-optional secretKeyRef on the default path too."
+  }
+}
+
+run "rejects_azure_blob_connection_string_with_account_key" {
+  command = plan
+
+  variables {
+    azure_blob_connection_string = "DefaultEndpointsProtocol=https;AccountName=x;AccountKey=y"
+    azure_blob_account_key       = "z"
+  }
+
+  expect_failures = [var.azure_blob_account_key]
 }

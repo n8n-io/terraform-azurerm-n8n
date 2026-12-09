@@ -47,6 +47,7 @@ DIRS=(
   examples/customer-managed-redis
   examples/customer-managed-storage
   examples/customer-managed-everything
+  examples/infrastructure-only
 )
 
 for dir in "${DIRS[@]}"; do

@@ -1,0 +1,41 @@
+# Copy to terraform.tfvars and replace every placeholder.
+
+n8n_domain           = "n8n.example.com"
+public_dns_zone_name = "example.com"
+
+# Exactly one of the two license references below, or neither: with neither
+# set, the operator creates the Secret n8n-license-secret with the key
+# license-key themselves (see the n8n_helm_values output's license.existingSecret).
+# n8n_license_key_secret_ref = { name = "n8n-license-secret" }
+
+# Offline license activation instead of a key (air-gapped clusters):
+# n8n_license_cert_secret_ref = { name = "n8n-license-cert" }
+
+# Restrict the AKS API to operator and CI egress addresses in production.
+# aks_api_authorized_ip_ranges = ["203.0.113.10/32"]
+
+# Upgrade only the AKS control plane on a version change, and upgrade the node
+# pools out of band with `az aks nodepool upgrade`.
+# aks_node_pools_follow_cluster_version = false
+
+# Change this if another deployment already uses the same Azure names.
+# friendly_name_prefix = "n8ninfra"
+
+# Outbound TLS-inspecting proxy (see docs/tls-proxy.md). n8n_extra_env is one
+# list: if you also pin N8N_INSTANCE_ID above, merge both into a single
+# n8n_extra_env assignment instead of uncommenting two.
+# n8n_extra_ca_pem = <<-PEM
+# -----BEGIN CERTIFICATE-----
+# ...proxy CA certificate...
+# -----END CERTIFICATE-----
+# PEM
+# n8n_extra_env = [
+#   { name = "HTTPS_PROXY", value = "http://proxy.corp.example:3128" },
+#   { name = "HTTP_PROXY", value = "http://proxy.corp.example:3128" },
+#   { name = "NO_PROXY", value = "localhost,127.0.0.1,.svc,.cluster.local,.privatelink.postgres.database.azure.com,.blob.core.windows.net" },
+# ]
+
+# common_tags = {
+#   Environment = "production"
+#   Owner       = "platform-team"
+# }

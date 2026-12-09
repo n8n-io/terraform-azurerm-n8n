@@ -15,6 +15,8 @@
 # stable resource address avoids a count expression derived from a sensitive or
 # same-plan-computed external password.
 resource "kubectl_manifest" "keda_trigger_authentication" {
+  count = var.create_kubernetes_resources ? 1 : 0
+
   yaml_body = local.keda_trigger_authentication_yaml
 
   depends_on = [
