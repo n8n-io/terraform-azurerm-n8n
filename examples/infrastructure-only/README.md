@@ -73,11 +73,18 @@ your domain registrar so `n8n_domain` resolves publicly.
 These steps use `kubectl` and `helm`. Use the equivalent in your own
 tooling.
 
-1. Connect to the cluster:
+1. Connect to the cluster. The `kubectl_config_command` output runs
+   `az aks get-credentials --overwrite-existing`, which writes to your
+   default kubeconfig (`~/.kube/config`) unless you pass `--file`. Use a
+   separate file so your other cluster contexts stay untouched:
 
    ```bash
-   $(terraform output -raw kubectl_config_command)
+   export KUBECONFIG="$HOME/.kube/n8n-infrastructure-only"
+   $(terraform output -raw kubectl_config_command) --file "$KUBECONFIG"
    ```
+
+   Run the later steps in the same shell, so `kubectl` and `helm` use this
+   file.
 
 2. Install KEDA, then apply the `TriggerAuthentication` the chart's worker
    `ScaledObject` references:
@@ -122,7 +129,10 @@ tooling.
    **Back up `$SECRETS_DIR/encryption-key` now**, before creating any
    Secret, to your password manager or secret store. It is the key n8n
    encrypts every stored credential with, and losing it makes them all
-   unreadable. Then create the Secrets:
+   unreadable. Terraform does not hold a copy: the `n8n_encryption_key`
+   output is always null in this mode, so `terraform output` leaves it out
+   and `terraform output -raw n8n_encryption_key` fails. Then create the
+   Secrets:
 
    ```bash
    kubectl -n "$NS" create secret generic n8n-encryption-secret \
@@ -190,20 +200,16 @@ tooling.
 
 6. Create the webhook autoscaler, the two PodDisruptionBudgets, and your own
    Ingress attached to the module-managed Application Gateway through AGIC.
-   See
    [Objects outside the chart](../../docs/infrastructure-only.md#objects-outside-the-chart)
-   and [`docs/ingress-options.md`](../../docs/ingress-options.md) for the
-   path-prefix ordering, session affinity, and `N8N_PROXY_HOPS` contract
-   your Ingress must reproduce. The `n8n_service_name`,
-   `n8n_webhook_service_name`, `n8n_service_port`,
-   `n8n_webhook_path_prefixes`, and `n8n_test_webhook_path_prefixes` outputs
-   say where to route; reference the rewrite's name from step 5 in your
-   Ingress annotations the way
-   [`docs/ingress-options.md`](../../docs/ingress-options.md) describes.
-   Your Ingress also needs
-   `appgw.ingress.kubernetes.io/appgw-ssl-certificate: appgw-ssl-cert` — a
-   fixed constant naming the module's gateway listener certificate — or
-   AGIC prunes the Ingress and no traffic reaches n8n.
+   has a ready-to-apply manifest for all four with this example's values.
+   Replace the host with your `n8n_domain`, then apply it with
+   `kubectl apply -f`. The Ingress in it already carries the annotations
+   AGIC needs, including `appgw-ssl-certificate: appgw-ssl-cert` (without
+   it, AGIC prunes the Ingress and no traffic reaches n8n) and the rewrite
+   from step 5. If you write your own Ingress instead, see
+   [`docs/ingress-options.md`](../../docs/ingress-options.md) for the
+   path-prefix ordering, session affinity, and `N8N_PROXY_HOPS` contract it
+   must reproduce.
 
 7. To check the deployment with
    [`tests/scripts/smoke-test.sh`](../../tests/scripts/smoke-test.sh): step 2

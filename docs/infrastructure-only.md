@@ -280,6 +280,122 @@ render with these values:
 | Worker disruption budget | The same, selecting worker pods | [`n8n.tf`](../n8n.tf) |
 | Ingress | One AGIC Ingress routing the webhook path prefixes to `n8n_webhook_service_name` and everything else to `n8n_service_name`, both on `n8n_service_port` | [`ingress.tf`](../ingress.tf), [`locals.tf`](../locals.tf) |
 
+The manifest below reproduces all four objects with the module defaults.
+Replace `n8n.example.com` with your `n8n_domain`, and `n8n` in each
+`namespace` with the `n8n_namespace` output if you changed it. Then apply it
+with `kubectl apply -f`. Adjust these values if you changed the matching
+inputs:
+
+- `minReplicas` and `maxReplicas`: `n8n_webhook_hpa_min_replicas` (default
+  2) and `n8n_webhook_hpa_max_replicas` (default 8). Keep `minReplicas`
+  equal to `n8n_webhook_hpa_min_replicas`, because the values use it as the
+  webhook Deployment's replica count.
+- `averageUtilization`: `n8n_webhook_hpa_cpu_threshold` (default 65).
+- `stabilizationWindowSeconds`: `n8n_webhook_hpa_scale_up_stabilization_window_seconds`
+  (default 0).
+- One `rules` entry per host: repeat the whole entry for each value in
+  `n8n_additional_domains`.
+- With `appgw_frontend_mode = "internal"`, add the annotation
+  `appgw.ingress.kubernetes.io/use-private-ip: "true"`.
+
+The two path lists are the `n8n_test_webhook_path_prefixes` and
+`n8n_webhook_path_prefixes` outputs. Keep their order: test paths first,
+then webhook paths, then `/`.
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: n8n-webhook-processor
+  namespace: n8n
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: n8n-webhook-processor
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      selectPolicy: Max
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 15
+        - type: Pods
+          value: 4
+          periodSeconds: 15
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: n8n-webhook-processor
+  namespace: n8n
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: n8n
+      app.kubernetes.io/instance: n8n
+      app.kubernetes.io/component: webhook-processor
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: n8n-worker
+  namespace: n8n
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: n8n
+      app.kubernetes.io/instance: n8n
+      app.kubernetes.io/component: worker
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: n8n-ingress
+  namespace: n8n
+  annotations:
+    appgw.ingress.kubernetes.io/ssl-redirect: "true"
+    appgw.ingress.kubernetes.io/backend-protocol: "http"
+    appgw.ingress.kubernetes.io/appgw-ssl-certificate: "appgw-ssl-cert"
+    appgw.ingress.kubernetes.io/request-timeout: "300"
+    appgw.ingress.kubernetes.io/connection-draining: "true"
+    appgw.ingress.kubernetes.io/connection-draining-timeout: "30"
+    appgw.ingress.kubernetes.io/cookie-based-affinity: "true"
+    appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource: "n8n-strip-xff-port"
+spec:
+  ingressClassName: azure-application-gateway
+  rules:
+    - host: n8n.example.com
+      http:
+        paths:
+          # Test paths first, to the main pods (n8n_test_webhook_path_prefixes).
+          - { path: /webhook-test, pathType: Prefix, backend: { service: { name: n8n-main, port: { number: 5678 } } } }
+          - { path: /form-test, pathType: Prefix, backend: { service: { name: n8n-main, port: { number: 5678 } } } }
+          - { path: /mcp-test, pathType: Prefix, backend: { service: { name: n8n-main, port: { number: 5678 } } } }
+          # Then production webhook paths, to the webhook processors (n8n_webhook_path_prefixes).
+          - { path: /webhook, pathType: Prefix, backend: { service: { name: n8n-webhook-processor, port: { number: 5678 } } } }
+          - { path: /webhook-waiting, pathType: Prefix, backend: { service: { name: n8n-webhook-processor, port: { number: 5678 } } } }
+          - { path: /form, pathType: Prefix, backend: { service: { name: n8n-webhook-processor, port: { number: 5678 } } } }
+          - { path: /form-waiting, pathType: Prefix, backend: { service: { name: n8n-webhook-processor, port: { number: 5678 } } } }
+          - { path: /mcp, pathType: Prefix, backend: { service: { name: n8n-webhook-processor, port: { number: 5678 } } } }
+          - { path: /webhook-waiting-slack, pathType: Prefix, backend: { service: { name: n8n-webhook-processor, port: { number: 5678 } } } }
+          - { path: /webhook-waiting-telegram, pathType: Prefix, backend: { service: { name: n8n-webhook-processor, port: { number: 5678 } } } }
+          # Everything else, to the main pods.
+          - { path: /, pathType: Prefix, backend: { service: { name: n8n-main, port: { number: 5678 } } } }
+```
+
 For the Ingress, use `n8n_service_name`, `n8n_webhook_service_name`,
 `n8n_service_port`, `n8n_webhook_path_prefixes`, and
 `n8n_test_webhook_path_prefixes` so it cannot drift from what n8n serves.
