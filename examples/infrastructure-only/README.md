@@ -62,8 +62,8 @@ terraform apply
 ```
 
 There is no `n8n_license_key` input. The module rejects a literal license
-key in this mode, because it would be stored in Terraform state with
-nothing reading it.
+key in this mode, because it creates no Secret to put it in, so the key
+would reach nothing.
 
 Delegate the zone's name servers (`public_dns_zone_name_servers` output) at
 your domain registrar so `n8n_domain` resolves publicly.

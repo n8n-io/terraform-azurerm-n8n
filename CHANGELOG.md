@@ -29,8 +29,8 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   task-runner token in this mode and rejects a literal
   `n8n_license_key`/`n8n_encryption_key`/`azure_blob_connection_string`/
   `azure_blob_account_key`/`n8n_otel_exporter_otlp_headers`/
-  `n8n_log_streaming_destinations`, since nothing would read them back out
-  of Terraform state. New `n8n_otel_exporter_otlp_headers_secret_ref`
+  `n8n_log_streaming_destinations`, since the module creates no Secret to
+  put them in, so they would reach nothing. New `n8n_otel_exporter_otlp_headers_secret_ref`
   (ported from AWS) and `n8n_log_streaming_destinations_secret_ref` carry
   credentials the operator keeps in their own Secret, in both modes.
   Plan warnings flag inputs this mode ignores (`ingress_annotations`,

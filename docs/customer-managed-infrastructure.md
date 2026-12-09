@@ -432,8 +432,8 @@ this mode, since the operator owns KEDA by construction. Unlike the
 per-layer switches, the module generates no n8n encryption key and no
 task-runner token in this mode, and rejects a literal license key,
 encryption key, Blob connection string/account key, OTLP headers, or
-log-streaming destinations outright, because nothing would read them back
-out of Terraform state. See
+log-streaming destinations outright, because the module creates no Secret
+to put them in, so they would reach nothing. See
 [`docs/infrastructure-only.md`](./infrastructure-only.md) for the full
 reference (what the module still creates, the Secrets and manifests the
 operator creates and applies, the KEDA/AGIC rewrite outputs, and the

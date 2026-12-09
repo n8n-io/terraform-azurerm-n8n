@@ -1154,7 +1154,7 @@ variable "azure_blob_connection_string" {
 
   validation {
     condition     = var.create_kubernetes_resources ? true : var.azure_blob_connection_string == null
-    error_message = "azure_blob_connection_string must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, and automatic workload-identity authentication already works there, so the value would be stored in Terraform state and used by nothing."
+    error_message = "azure_blob_connection_string must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the value would reach nothing, and automatic workload-identity authentication already works there. Setting it would also turn on Shared Key access on the module-managed storage account."
   }
 }
 
@@ -1176,7 +1176,7 @@ variable "azure_blob_account_key" {
 
   validation {
     condition     = var.create_kubernetes_resources ? true : var.azure_blob_account_key == null
-    error_message = "azure_blob_account_key must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, and automatic workload-identity authentication already works there, so the value would be stored in Terraform state and used by nothing."
+    error_message = "azure_blob_account_key must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the value would reach nothing, and automatic workload-identity authentication already works there. Setting it would also turn on Shared Key access on the module-managed storage account."
   }
 }
 
@@ -1898,7 +1898,7 @@ variable "n8n_otel_exporter_otlp_headers" {
 
   validation {
     condition     = var.create_kubernetes_resources ? true : var.n8n_otel_exporter_otlp_headers == null
-    error_message = "n8n_otel_exporter_otlp_headers must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the value would be stored in Terraform state and used by nothing. Use n8n_otel_exporter_otlp_headers_secret_ref to name a Secret you create yourself instead."
+    error_message = "n8n_otel_exporter_otlp_headers must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the value would reach nothing. Use n8n_otel_exporter_otlp_headers_secret_ref to name a Secret you create yourself instead."
   }
 }
 
@@ -2112,7 +2112,7 @@ variable "n8n_log_streaming_destinations" {
 
   validation {
     condition     = var.create_kubernetes_resources ? true : length(var.n8n_log_streaming_destinations) == 0
-    error_message = "n8n_log_streaming_destinations must be empty when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the destinations would be stored in Terraform state and used by nothing. Use n8n_log_streaming_destinations_secret_ref to name a Secret you create yourself instead."
+    error_message = "n8n_log_streaming_destinations must be empty when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the destinations would reach nothing. Use n8n_log_streaming_destinations_secret_ref to name a Secret you create yourself instead."
   }
 
   validation {
@@ -3897,7 +3897,7 @@ variable "n8n_license_key" {
 
   validation {
     condition     = var.create_kubernetes_resources ? true : var.n8n_license_key == null
-    error_message = "n8n_license_key must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the key would be stored in Terraform state and used by nothing. Create the Secret n8n-license-secret with the key license-key yourself, or name your own Secret with n8n_license_key_secret_ref or n8n_license_cert_secret_ref. See docs/infrastructure-only.md."
+    error_message = "n8n_license_key must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the key would reach nothing. Create the Secret n8n-license-secret with the key license-key yourself, or name your own Secret with n8n_license_key_secret_ref or n8n_license_cert_secret_ref. See docs/infrastructure-only.md."
   }
 }
 
@@ -3919,7 +3919,7 @@ variable "n8n_encryption_key" {
 
   validation {
     condition     = var.create_kubernetes_resources ? true : var.n8n_encryption_key == null
-    error_message = "n8n_encryption_key must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the key would be stored in Terraform state and used by nothing. Put the key into the Secret n8n-encryption-secret under N8N_ENCRYPTION_KEY yourself, or name your own Secret with n8n_encryption_key_secret_ref. When restoring a database, it must be the key that database's credentials were encrypted under. See docs/infrastructure-only.md."
+    error_message = "n8n_encryption_key must be null when create_kubernetes_resources = false. The module creates no Kubernetes Secret in that mode, so the key would reach nothing. Put the key into the Secret n8n-encryption-secret under N8N_ENCRYPTION_KEY yourself, or name your own Secret with n8n_encryption_key_secret_ref. When restoring a database, it must be the key that database's credentials were encrypted under. See docs/infrastructure-only.md."
   }
 }
 

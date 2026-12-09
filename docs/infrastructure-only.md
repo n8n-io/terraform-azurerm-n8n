@@ -33,8 +33,8 @@ For a runnable configuration and a step-by-step walkthrough, see
 - **The operator owns every application Secret.** The module generates no
   n8n encryption key and no task-runner token in this mode, and rejects a
   literal license key, encryption key, Blob connection string/account key,
-  OTLP headers, or non-empty log-streaming destinations outright — each
-  would otherwise sit in Terraform state with nothing reading it. See
+  OTLP headers, or non-empty log-streaming destinations outright, because
+  the module creates no Secret to put them in, so each would reach nothing. See
   [Secrets the operator creates](#secrets-the-operator-creates).
 - **Azure keeps the Application Gateway and DNS.** Unlike some other clouds'
   equivalent modes, this one does not skip the gateway, its public IP, its
@@ -262,6 +262,11 @@ annotations in the values. Create `n8n-enterprise-pull` yourself with:
 
 Without the annotation, the pods get no workload identity, and n8n cannot
 authenticate to Blob storage.
+
+The values also set the pod label `azure.workload.identity/use: "true"`
+(`podLabels`). If you edit the values before installing, keep that label:
+without it, Blob access fails the same way it does without the
+annotation.
 
 ## Objects outside the chart
 
