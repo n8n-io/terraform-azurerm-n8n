@@ -33,6 +33,9 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   of Terraform state. New `n8n_otel_exporter_otlp_headers_secret_ref`
   (ported from AWS) and `n8n_log_streaming_destinations_secret_ref` carry
   credentials the operator keeps in their own Secret, in both modes.
+  Plan warnings flag inputs this mode ignores (`ingress_annotations`,
+  `existing_keda_prerequisites_confirmed`) and either new reference while
+  its feature is disabled.
   **Toggling this off on a running deployment is destructive**: Terraform
   uninstalls n8n and deletes the namespace and Secrets it created, with no
   migration path. See

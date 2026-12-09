@@ -944,6 +944,7 @@ check "otel_tuning_requires_master_switch" {
     condition = var.n8n_otel_enabled ? true : (
       var.n8n_otel_exporter_otlp_endpoint == null &&
       var.n8n_otel_exporter_otlp_headers == null &&
+      var.n8n_otel_exporter_otlp_headers_secret_ref == null &&
       var.n8n_otel_exporter_service_name == null &&
       var.n8n_otel_traces_sample_rate == null &&
       var.n8n_otel_traces_include_node_spans == null &&
@@ -956,8 +957,8 @@ check "otel_tuning_requires_master_switch" {
 
 check "log_streaming_destinations_require_managed_by_env" {
   assert {
-    condition     = var.n8n_log_streaming_managed_by_env ? true : length(var.n8n_log_streaming_destinations) == 0
-    error_message = "n8n_log_streaming_destinations is set while n8n_log_streaming_managed_by_env is false, so the destination JSON will not reach the pods. Enable environment management or clear the inert destinations."
+    condition     = var.n8n_log_streaming_managed_by_env ? true : (length(var.n8n_log_streaming_destinations) == 0 && var.n8n_log_streaming_destinations_secret_ref == null)
+    error_message = "n8n_log_streaming_destinations or n8n_log_streaming_destinations_secret_ref is set while n8n_log_streaming_managed_by_env is false, so the destination JSON will not reach the pods. Enable environment management or clear the inert destinations."
   }
 }
 

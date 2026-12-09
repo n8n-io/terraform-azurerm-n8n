@@ -655,6 +655,74 @@ run "infrastructure_only_license_references_are_optional" {
   }
 }
 
+# ── Infrastructure-only: ignored-input diagnostics ────────────────────────
+
+# The module creates no Kubernetes Ingress in this mode, so ingress_annotations
+# has nothing to land on. Only ingress_annotations_require_module_managed_ingress
+# warns: the override check reads the same switch and stays silent, so a
+# module-control annotation does not draw a second, misleading warning about
+# an Ingress that does not exist.
+run "infrastructure_only_warns_that_ingress_annotations_are_inert" {
+  command = plan
+
+  variables {
+    create_kubernetes_resources = false
+    ingress_annotations = {
+      "appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource" = "platform-rewrite"
+    }
+  }
+
+  expect_failures = [check.ingress_annotations_require_module_managed_ingress]
+
+  assert {
+    condition     = length(kubernetes_ingress_v1.n8n) == 0
+    error_message = "Infrastructure-only mode must create no Kubernetes Ingress for ingress_annotations to land on."
+  }
+}
+
+# With create_ingress = false as well, the existing gateway-tuning check
+# already reports the inert annotations, so the new check stays silent and
+# the caller sees one warning, not two.
+run "infrastructure_only_without_ingress_warns_once_about_annotations" {
+  command = plan
+
+  variables {
+    create_kubernetes_resources = false
+    create_ingress              = false
+    ingress_annotations         = { "example.com/team" = "platform" }
+  }
+
+  expect_failures = [check.ingress_tuning_requires_module_managed_ingress]
+}
+
+# The new check fires only in infrastructure-only mode: on the default path
+# the annotations reach the module's Ingress, so it must stay silent there.
+run "default_path_does_not_warn_that_ingress_annotations_are_inert" {
+  command = plan
+
+  variables {
+    n8n_license_key     = "test-license-key-not-real"
+    ingress_annotations = { "example.com/team" = "platform" }
+  }
+
+  assert {
+    condition     = length(kubernetes_ingress_v1.n8n) == 1
+    error_message = "The default path must keep the module's Ingress for ingress_annotations to land on."
+  }
+}
+
+run "infrastructure_only_warns_that_the_keda_attestation_is_ignored" {
+  command = plan
+
+  variables {
+    create_kubernetes_resources           = false
+    install_keda                          = false
+    existing_keda_prerequisites_confirmed = true
+  }
+
+  expect_failures = [check.existing_keda_prerequisites_ignored_when_module_managed]
+}
+
 # ── Mutation checks (section 5.3) ─────────────────────────────────────────
 # Each existing passing run above kills a removed guard. Listed here for
 # the reviewer; `terraform test` only proves the current code, not the

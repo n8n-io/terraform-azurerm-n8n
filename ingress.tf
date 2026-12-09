@@ -503,9 +503,22 @@ check "appgw_private_ip_requires_internal_frontend" {
   }
 }
 
+# With create_kubernetes_resources = false the Application Gateway still
+# exists, so the gateway checks above still apply, but the module creates no
+# Kubernetes Ingress for ingress_annotations to land on. Only the annotation
+# checks are gated on that switch. create_ingress = false is already covered
+# by ingress_tuning_requires_module_managed_ingress, so this check only fires
+# on the infrastructure-only path to avoid a second warning there.
+check "ingress_annotations_require_module_managed_ingress" {
+  assert {
+    condition     = (var.create_ingress && !var.create_kubernetes_resources) ? length(var.ingress_annotations) == 0 : true
+    error_message = "ingress_annotations is set while create_kubernetes_resources is false, so the module creates no Kubernetes Ingress and the annotations are inert. Put them on your own Ingress instead (docs/infrastructure-only.md), or clear the input."
+  }
+}
+
 check "ingress_annotations_override_module_controls" {
   assert {
-    condition = var.create_ingress ? length(setintersection(
+    condition = (var.create_ingress && var.create_kubernetes_resources) ? length(setintersection(
       toset(keys(var.ingress_annotations)),
       local.appgw_ingress_control_annotation_names,
     )) == 0 : true

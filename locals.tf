@@ -968,7 +968,11 @@ check "existing_blob_reference_ignored_when_module_managed" {
 
 check "existing_keda_prerequisites_ignored_when_module_managed" {
   assert {
-    condition     = var.install_keda ? !var.existing_keda_prerequisites_confirmed : true
-    error_message = "existing_keda_prerequisites_confirmed is set while install_keda is true, so the module installs and manages KEDA itself and the attestation is ignored. Set install_keda = false to use the existing installation, or clear the inert attestation."
+    condition = (var.install_keda || !var.create_kubernetes_resources) ? !var.existing_keda_prerequisites_confirmed : true
+    error_message = var.create_kubernetes_resources ? (
+      "existing_keda_prerequisites_confirmed is set while install_keda is true, so the module installs and manages KEDA itself and the attestation is ignored. Set install_keda = false to use the existing installation, or clear the inert attestation."
+      ) : (
+      "existing_keda_prerequisites_confirmed is set while create_kubernetes_resources is false, so the module installs no KEDA and creates no TriggerAuthentication, and the attestation is ignored. The cluster operator owns KEDA in this mode; clear the inert attestation."
+    )
   }
 }

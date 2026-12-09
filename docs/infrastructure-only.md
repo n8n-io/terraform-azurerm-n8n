@@ -159,7 +159,7 @@ and n8n-3.x checks only cover that version.
 | --- | --- | --- |
 | Release name | `n8n` | Service and Deployment names in this page derive from it. |
 | Namespace | The `n8n_namespace` output | The workload identity's federated credential binds this namespace. |
-| ServiceAccount | Set by the values: `n8n-enterprise`, or `n8n-enterprise-pull` when `n8n_image_pull_secrets` is set | The same federated credential binds this name. With `n8n_image_pull_secrets` set you create this ServiceAccount yourself. |
+| ServiceAccount | Set by the values: `n8n-enterprise`, or `n8n-enterprise-pull` when `n8n_image_pull_secrets` is set | The same federated credential binds this name. With `n8n_image_pull_secrets` set you create this ServiceAccount yourself, with the workload identity annotation (see [Secrets the operator creates](#secrets-the-operator-creates)). |
 
 The values file needs care:
 
@@ -197,9 +197,14 @@ still resolves the right client (see AGENTS.md delta 3 and
 terraform output -raw n8n_appgw_rewrite_manifest | kubectl apply -f -
 ```
 
-Reference both manifests from your own Ingress annotations the same way the
-module does: `appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource`
-pointing at the rewrite's name.
+When Redis authentication is enabled, the chart's worker `ScaledObject`
+references the `TriggerAuthentication` by name, so you only apply it. With
+unauthenticated external Redis the scaler references none, and applying the
+manifest is harmless.
+
+Your own Ingress references the rewrite through an annotation, the same way
+the module's Ingress does:
+`appgw.ingress.kubernetes.io/rewrite-rule-set-custom-resource: n8n-strip-xff-port`.
 
 ## Secrets the operator creates
 
@@ -218,8 +223,8 @@ Helm values hold only the names and keys.
 | `n8n-db-secret` | `password` | The `postgres_admin_password` output | `postgres_password_secret_ref` is not set |
 | `n8n-redis-secret` | `password` (omit when `redis_password_secret_ref` is set), and `username` | The `redis_primary_access_key` output for `password` (`redis_external_password` on external Redis), and `redis_external_username` for `username` | `redis_password_secret_ref` is not set, or `redis_external_username` is set |
 | `n8n-ca-bundle-secret` | `ca.crt` | The PEM you passed as `n8n_extra_ca_pem` | `n8n_extra_ca_pem` is set |
-| The name in `n8n_otel_exporter_otlp_headers_secret_ref` | Its `key` | Your OTLP headers | `n8n_otel_exporter_otlp_headers_secret_ref` is set |
-| The name in `n8n_log_streaming_destinations_secret_ref` | Its `key` | Your log-streaming destinations | `n8n_log_streaming_destinations_secret_ref` is set |
+| The name in `n8n_otel_exporter_otlp_headers_secret_ref` | Its `key` | Your OTLP headers | `n8n_otel_exporter_otlp_headers_secret_ref` is set and `n8n_otel_enabled = true` |
+| The name in `n8n_log_streaming_destinations_secret_ref` | Its `key` | Your log-streaming destinations | `n8n_log_streaming_destinations_secret_ref` is set and `n8n_log_streaming_managed_by_env = true` |
 
 No `n8n-env-secret` appears in this mode's list: on the default path it
 carries every other credential-bearing environment variable, but in this
@@ -229,9 +234,34 @@ either rejected as literals or moved to a `*_secret_ref`.
 
 Generate the encryption key only once, and **back it up before creating the
 Secret**: n8n encrypts every stored credential with it, and a key generated
-again on a retry no longer matches. With `n8n_image_pull_secrets` set, the
-values tell the chart not to create a ServiceAccount: create
-`n8n-enterprise-pull` yourself and attach the pull Secrets to it.
+again on a retry no longer matches.
+
+n8n reads the OTLP headers and log-streaming destinations Secrets as
+environment variables when a pod starts. Changing either Secret's value
+later does not restart the pods, so after you rotate one, restart the n8n
+Deployments:
+
+```bash
+kubectl -n "$(terraform output -raw n8n_namespace)" rollout restart deployment \
+  -l app.kubernetes.io/instance=n8n
+```
+
+This does not apply to the encryption key: changing it makes every stored
+credential unreadable, so never rotate it by replacing the Secret.
+
+With `n8n_image_pull_secrets` set, the values tell the chart not to create a
+ServiceAccount, so the chart also does not apply the ServiceAccount
+annotations in the values. Create `n8n-enterprise-pull` yourself with:
+
+- the pull Secrets as its `imagePullSecrets`,
+- the annotation `azure.workload.identity/client-id`, set to the client ID
+  string at `serviceAccount.annotations["azure.workload.identity/client-id"]`
+  in the `n8n_helm_values` output (also available as the module's
+  `n8n_workload_uami_client_id` output, if your root re-exports it),
+- `automountServiceAccountToken: true`.
+
+Without the annotation, the pods get no workload identity, and n8n cannot
+authenticate to Blob storage.
 
 ## Objects outside the chart
 
@@ -243,7 +273,7 @@ render with these values:
 | Webhook autoscaler | A `HorizontalPodAutoscaler` named `n8n-webhook-processor`, CPU-based, between `n8n_webhook_hpa_min_replicas` and `n8n_webhook_hpa_max_replicas` | [`scaling.tf`](../scaling.tf) |
 | Webhook disruption budget | A `PodDisruptionBudget` with `maxUnavailable: 1` selecting the webhook-processor pods | [`n8n.tf`](../n8n.tf) |
 | Worker disruption budget | The same, selecting worker pods | [`n8n.tf`](../n8n.tf) |
-| Ingress | One AGIC Ingress routing the webhook path prefixes to `n8n_webhook_service_name` and everything else to `n8n_service_name`, both on `n8n_service_port` | [`n8n.tf`](../n8n.tf), [`locals.tf`](../locals.tf) |
+| Ingress | One AGIC Ingress routing the webhook path prefixes to `n8n_webhook_service_name` and everything else to `n8n_service_name`, both on `n8n_service_port` | [`ingress.tf`](../ingress.tf), [`locals.tf`](../locals.tf) |
 
 For the Ingress, use `n8n_service_name`, `n8n_webhook_service_name`,
 `n8n_service_port`, `n8n_webhook_path_prefixes`, and

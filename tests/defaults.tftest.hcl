@@ -8466,6 +8466,36 @@ run "warns_when_log_streaming_destinations_are_ui_managed" {
   }
 }
 
+run "warns_when_otel_headers_secret_ref_is_disabled" {
+  command = plan
+
+  variables {
+    n8n_otel_exporter_otlp_headers_secret_ref = { name = "caller-otel-headers" }
+  }
+
+  expect_failures = [check.otel_tuning_requires_master_switch]
+
+  assert {
+    condition     = length(local.n8n_caller_secret_env_refs) == 0
+    error_message = "An inert OTLP headers reference (n8n_otel_enabled = false) must not render a secretKeyRef."
+  }
+}
+
+run "warns_when_log_streaming_destinations_secret_ref_is_ui_managed" {
+  command = plan
+
+  variables {
+    n8n_log_streaming_destinations_secret_ref = { name = "caller-log-streaming" }
+  }
+
+  expect_failures = [check.log_streaming_destinations_require_managed_by_env]
+
+  assert {
+    condition     = length(local.n8n_caller_secret_env_refs) == 0
+    error_message = "An inert log-streaming reference (n8n_log_streaming_managed_by_env = false) must not render a secretKeyRef."
+  }
+}
+
 run "rejects_storage_and_observability_environment_overrides" {
   command = plan
 

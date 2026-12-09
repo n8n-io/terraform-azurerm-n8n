@@ -1249,7 +1249,7 @@ variable "appgw_subnet_id" {
 # ── Application Gateway ingress ──────────────────────────────────────────
 
 variable "create_ingress" {
-  description = "Create the module-managed Application Gateway, AGIC addon integration, Kubernetes Ingress, and eligible application DNS records. True by default. Set false for caller-owned routing such as split public-webhook and internal-admin gateways; AKS, n8n Services, and service-discovery outputs remain available. Must be false when create_aks = false — the module cannot manage the AGIC addon or Application Gateway on an AKS cluster it does not own."
+  description = "Create the module-managed Application Gateway, AGIC addon integration, Kubernetes Ingress, and eligible application DNS records. True by default. With create_kubernetes_resources = false, only the Kubernetes Ingress and its AGIC rewrite custom resource are skipped; the Application Gateway, AGIC addon, and DNS records still follow this input. Set false for caller-owned routing such as split public-webhook and internal-admin gateways; AKS, n8n Services, and service-discovery outputs remain available. Must be false when create_aks = false — the module cannot manage the AGIC addon or Application Gateway on an AKS cluster it does not own."
   type        = bool
   default     = true
 
@@ -1917,6 +1917,10 @@ variable "n8n_otel_exporter_otlp_headers_secret_ref" {
     when n8n_otel_enabled is true and the OTLP collector requires headers;
     when it is needed and create_kubernetes_resources is false, this is the
     only way to supply them, since the literal input is rejected there.
+    Ignored, with a plan warning, when n8n_otel_enabled is false. Changing
+    the Secret's value does not restart the pods: run a rollout restart of
+    the n8n Deployments (label app.kubernetes.io/instance=n8n) after
+    rotating it.
   EOT
 
   type = object({
@@ -2130,8 +2134,11 @@ variable "n8n_log_streaming_destinations_secret_ref" {
     create_kubernetes_resources = false and n8n_log_streaming_managed_by_env
     is true, since n8n's Log Streaming UI otherwise goes read-only with no
     destinations and the module has no literal to fall back to in that mode.
-    Accepted whether or not create_kubernetes_resources is true. Ignored when
-    n8n_log_streaming_managed_by_env is false.
+    Accepted whether or not create_kubernetes_resources is true. Ignored, with
+    a plan warning, when n8n_log_streaming_managed_by_env is false. Changing
+    the Secret's value does not restart the pods: run a rollout restart of
+    the n8n Deployments (label app.kubernetes.io/instance=n8n) after
+    rotating it.
   EOT
 
   type = object({
@@ -2314,7 +2321,7 @@ variable "n8n_webhook_memory_limit" {
 # installs no Prometheus, ServiceMonitor, or other monitoring backend.
 
 variable "redis_exporter_enabled" {
-  description = "When true, create a single-replica Redis queue metrics exporter Deployment and an internal ClusterIP Service on port 9121 in the effective n8n namespace. Independent of n8n_metrics_enabled. The module installs no Prometheus, ServiceMonitor, or other monitoring backend — scraping and discovery remain caller-owned. Disabled by default, in which case neither resource is created."
+  description = "When true, create a single-replica Redis queue metrics exporter Deployment and an internal ClusterIP Service on port 9121 in the effective n8n namespace. Independent of n8n_metrics_enabled. The module installs no Prometheus, ServiceMonitor, or other monitoring backend — scraping and discovery remain caller-owned. Disabled by default, in which case neither resource is created. Overridden when create_kubernetes_resources = false: neither resource is created, whatever this is set to."
   type        = bool
   default     = false
   nullable    = false
@@ -2738,7 +2745,7 @@ variable "n8n_prestop_sleep" {
 }
 
 variable "n8n_webhook_pdb_enabled" {
-  description = "When true (the default), the module creates a PodDisruptionBudget with maxUnavailable = 1 for the webhook-processor Deployment, so a voluntary node drain (AKS node-image or Kubernetes upgrade, cluster-autoscaler scale-down, kubectl drain) evicts at most one webhook processor at a time. The n8n chart renders a budget for the main pods only (checked on 1.16.0), so without this every webhook processor can be stopped at once. maxUnavailable rather than minAvailable, so a single-replica Deployment can still be evicted: with n8n_webhook_hpa_min_replicas = 1 the budget permits evicting the only replica and protects nothing. With several replicas, a replica that is already unavailable (for example Pending) blocks further evictions until it recovers. Set to false to manage your own budget. Voluntary-disruption guard only: if a budget still blocks a node drain when the AKS drain timeout expires (30 minutes unless the node pool sets another), AKS fails a user-initiated upgrade with UpgradeFailed unless the upgrade is forced or the node pool's undrainable-node behavior is set to Cordon; a platform-initiated upgrade drains normally first and overrides the budget only when that drain times out or fails."
+  description = "When true (the default), the module creates a PodDisruptionBudget with maxUnavailable = 1 for the webhook-processor Deployment, so a voluntary node drain (AKS node-image or Kubernetes upgrade, cluster-autoscaler scale-down, kubectl drain) evicts at most one webhook processor at a time. The n8n chart renders a budget for the main pods only (checked on 1.16.0), so without this every webhook processor can be stopped at once. maxUnavailable rather than minAvailable, so a single-replica Deployment can still be evicted: with n8n_webhook_hpa_min_replicas = 1 the budget permits evicting the only replica and protects nothing. With several replicas, a replica that is already unavailable (for example Pending) blocks further evictions until it recovers. Set to false to manage your own budget. Voluntary-disruption guard only: if a budget still blocks a node drain when the AKS drain timeout expires (30 minutes unless the node pool sets another), AKS fails a user-initiated upgrade with UpgradeFailed unless the upgrade is forced or the node pool's undrainable-node behavior is set to Cordon; a platform-initiated upgrade drains normally first and overrides the budget only when that drain times out or fails. Overridden when create_kubernetes_resources = false: the module then creates no budget, whatever this is set to."
   type        = bool
   default     = true
   nullable    = false
@@ -2747,7 +2754,7 @@ variable "n8n_webhook_pdb_enabled" {
 }
 
 variable "n8n_worker_pdb_enabled" {
-  description = "When true (the default), the module creates a PodDisruptionBudget with maxUnavailable = 1 for the default worker Deployment, so a voluntary node drain evicts at most one worker at a time. The n8n chart renders a budget for the main pods only (checked on 1.16.0). maxUnavailable rather than minAvailable, because minAvailable = 1 on a one-replica Deployment blocks every voluntary eviction and stalls drains: at the default n8n_worker_keda_min_replicas = 1 the budget therefore protects nothing until KEDA scales to two or more workers; raising the floor to 2 makes it effective at the cost of one more pod. Evicted workers still depend on n8n_termination_grace_period for in-flight executions. n8n_worker_pools Deployments are not covered. Set to false to manage your own budget."
+  description = "When true (the default), the module creates a PodDisruptionBudget with maxUnavailable = 1 for the default worker Deployment, so a voluntary node drain evicts at most one worker at a time. The n8n chart renders a budget for the main pods only (checked on 1.16.0). maxUnavailable rather than minAvailable, because minAvailable = 1 on a one-replica Deployment blocks every voluntary eviction and stalls drains: at the default n8n_worker_keda_min_replicas = 1 the budget therefore protects nothing until KEDA scales to two or more workers; raising the floor to 2 makes it effective at the cost of one more pod. Evicted workers still depend on n8n_termination_grace_period for in-flight executions. n8n_worker_pools Deployments are not covered. Set to false to manage your own budget. Overridden when create_kubernetes_resources = false: the module then creates no budget, whatever this is set to."
   type        = bool
   default     = true
   nullable    = false
@@ -4094,7 +4101,7 @@ variable "existing_blob_prerequisites_confirmed" {
 }
 
 variable "create_namespace" {
-  description = "When true (the default), the module creates the n8n Kubernetes namespace named by n8n_namespace. Set to false to deploy into an existing namespace the caller already created — the module never deletes a caller-owned namespace. Kept as a static boolean rather than inferring ownership from a nullable reference because count expressions cannot depend on values computed at apply time."
+  description = "When true (the default), the module creates the n8n Kubernetes namespace named by n8n_namespace. Set to false to deploy into an existing namespace the caller already created — the module never deletes a caller-owned namespace. Overridden when create_kubernetes_resources = false: the module then creates no namespace, whatever this is set to. Kept as a static boolean rather than inferring ownership from a nullable reference because count expressions cannot depend on values computed at apply time."
   type        = bool
   default     = true
   nullable    = false
@@ -4120,7 +4127,7 @@ variable "n8n_namespace" {
 }
 
 variable "install_keda" {
-  description = "When true (the default), the module installs KEDA into the cluster through modules/controllers (namespace plus Helm release). Set to false when KEDA is already installed — either by a direct caller of modules/controllers or by another process — existing_keda_prerequisites_confirmed must then be true. The chart-rendered worker ScaledObject and the root TriggerAuthentication are unaffected by this switch."
+  description = "When true (the default), the module installs KEDA into the cluster through modules/controllers (namespace plus Helm release). Set to false when KEDA is already installed — either by a direct caller of modules/controllers or by another process — existing_keda_prerequisites_confirmed must then be true while create_kubernetes_resources = true. The chart-rendered worker ScaledObject and the root TriggerAuthentication are unaffected by this switch. Overridden when create_kubernetes_resources = false: the module then installs no KEDA, whatever this is set to."
   type        = bool
   default     = true
   nullable    = false
@@ -4163,14 +4170,14 @@ variable "keda_chart_repository" {
 }
 
 variable "n8n_webhook_hpa_enabled" {
-  description = "When true (the default), the module creates the webhook-processor HPA in scaling.tf. Set to false when a caller manages webhook-processor scaling independently — the chart still sets webhook replicas to n8n_webhook_hpa_min_replicas so the caller has a stable deployment to scale, and every webhook service output remains available."
+  description = "When true (the default), the module creates the webhook-processor HPA in scaling.tf. Set to false when a caller manages webhook-processor scaling independently — the chart still sets webhook replicas to n8n_webhook_hpa_min_replicas so the caller has a stable deployment to scale, and every webhook service output remains available. Overridden when create_kubernetes_resources = false: the module then creates no HPA, whatever this is set to."
   type        = bool
   default     = true
   nullable    = false
 }
 
 variable "n8n_license_key_secret_ref" {
-  description = "Existing Kubernetes Secret name and key holding the n8n Enterprise license key, for callers who manage this credential outside Terraform. Mutually exclusive with n8n_license_key and n8n_license_cert_secret_ref — exactly one of the three must be set. The module does not read the Secret's value; Terraform renders only the name and key into the n8n chart."
+  description = "Existing Kubernetes Secret name and key holding the n8n Enterprise license key, for callers who manage this credential outside Terraform. Mutually exclusive with n8n_license_key and n8n_license_cert_secret_ref — exactly one of the three must be set, except when create_kubernetes_resources = false, where n8n_license_key must be null and this input is optional (with neither reference set, the Helm values name the fixed Secret n8n-license-secret). The module does not read the Secret's value; Terraform renders only the name and key into the n8n chart."
   type = object({
     name = string
     key  = string
@@ -4184,7 +4191,7 @@ variable "n8n_license_key_secret_ref" {
 }
 
 variable "n8n_license_cert_secret_ref" {
-  description = "Existing Kubernetes Secret name and key holding a base64-encoded n8n Enterprise offline license certificate (N8N_LICENSE_CERT), for air-gapped or egress-restricted clusters that cannot reach n8n's license server to activate var.n8n_license_key. Mutually exclusive with n8n_license_key and n8n_license_key_secret_ref — exactly one of the three must be set. The module does not read the Secret's value; Terraform renders only the name and key into the shared env.shared map as a {secretKeyRef} value (n8n.tf, local.n8n_license_cert_env), not into the chart's license.existingSecret block, which only ever maps to N8N_LICENSE_ACTIVATION_KEY. license.enabled still renders true on this path because the chart also gates N8N_MULTI_MAIN_SETUP_ENABLED on license.enabled, independent of which credential backs it."
+  description = "Existing Kubernetes Secret name and key holding a base64-encoded n8n Enterprise offline license certificate (N8N_LICENSE_CERT), for air-gapped or egress-restricted clusters that cannot reach n8n's license server to activate var.n8n_license_key. Mutually exclusive with n8n_license_key and n8n_license_key_secret_ref — exactly one of the three must be set, except when create_kubernetes_resources = false, where n8n_license_key must be null and this input is optional. The module does not read the Secret's value; Terraform renders only the name and key into the shared env.shared map as a {secretKeyRef} value (n8n.tf, local.n8n_license_cert_env), not into the chart's license.existingSecret block, which only ever maps to N8N_LICENSE_ACTIVATION_KEY. license.enabled still renders true on this path because the chart also gates N8N_MULTI_MAIN_SETUP_ENABLED on license.enabled, independent of which credential backs it."
   type = object({
     name = string
     key  = string
