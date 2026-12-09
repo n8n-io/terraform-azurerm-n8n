@@ -226,7 +226,7 @@ output "n8n_chart_version" {
 }
 
 output "n8n_keda_trigger_authentication_manifest" {
-  description = "KEDA TriggerAuthentication manifest, as one YAML string, that the module applies as kubectl_manifest.keda_trigger_authentication. Meant for infrastructure-only mode (create_kubernetes_resources = false), where that resource has no instance: apply this manifest yourself (`kubectl apply -f <(terraform output -raw n8n_keda_trigger_authentication_manifest)`) after installing KEDA and before installing n8n from n8n_helm_values, since the chart-rendered worker ScaledObject references it by name. Points at the Redis Secret name and key n8n_helm_values also names — the operator creates both. Not sensitive: it contains only a Secret name and key, never a credential value."
+  description = "KEDA TriggerAuthentication manifest, as one YAML string, that the module applies as kubectl_manifest.keda_trigger_authentication. Meant for infrastructure-only mode (create_kubernetes_resources = false), where that resource has no instance: apply this manifest yourself (`kubectl apply -f <(terraform output -raw n8n_keda_trigger_authentication_manifest)`) after installing KEDA and before installing n8n from n8n_helm_values, since the chart-rendered worker ScaledObject references it by name. When Redis authentication is enabled, it points at the Redis Secret name and key n8n_helm_values also names — the operator creates both; for unauthenticated external Redis, the manifest carries no secretTargetRef and the ScaledObject's authenticationRef is empty. Not sensitive: it contains only a Secret name and key, never a credential value."
   value       = local.keda_trigger_authentication_yaml
 }
 
