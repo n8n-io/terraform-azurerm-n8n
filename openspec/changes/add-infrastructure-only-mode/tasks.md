@@ -153,7 +153,7 @@ every `TF_VAR_*` before `terraform test`.
 - [x] 9.2 Infrastructure-only deploy of the new example: whole module applies
   with no Kubernetes provider; follow the README to install KEDA, Secrets, and
   n8n; smoke test passes; documented teardown order leaves nothing behind. Run
-  `tests/scripts/preflight-region-check.sh` first; tag with `sa-buddy`/`sa-dev`.
+  `tests/scripts/preflight-region-check.sh` first.
   Verified live: the module applied with zero Kubernetes-API resources, the
   second plan was empty, and the operator walkthrough worked end to end after
   fixing two doc defects found during the run (a missing OCI chart-name
