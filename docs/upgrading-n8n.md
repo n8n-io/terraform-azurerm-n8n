@@ -540,10 +540,13 @@ processors do not migrate, but while they run they can take jobs and cause
 side effects (sent emails, API calls) that a database restore cannot undo.
 So stop every n8n pod before you restore.
 
-The sequence matches the one terraform-google-n8n verified end to end on
-GKE (chart `2.0.0` / n8n `3.4.1` back to chart `1.16.0` / n8n `2.43.5`).
-The Azure restore in step 2 has not been run end to end against this
-module; try it on a non-production copy first.
+A live test on AKS ran these steps as written, from this module's chart
+`2.0.0` release (n8n `3.4.1`) back to `0.2.0` (chart `1.16.0`, n8n
+`2.43.5`) on `examples/small`, and n8n 2.x came back with the data from the
+restore point. The commands below use the output names of the bundled
+examples (`namespace`, `postgres_fqdn`, `postgres_password`); a root that
+calls the module directly exposes them as `n8n_namespace`, `postgres_fqdn`,
+and `postgres_admin_password`.
 
 1. **Stop all n8n pods.** Executions in flight are interrupted, and
    webhooks fail until the rollback finishes, so plan a maintenance window.
@@ -552,7 +555,7 @@ module; try it on a non-production copy first.
    scale a Deployment up from 0.
 
    ```bash
-   NS=$(terraform output -raw n8n_namespace)
+   NS=$(terraform output -raw namespace)
    kubectl -n "$NS" annotate scaledobject n8n-worker \
      autoscaling.keda.sh/paused-replicas=0 --overwrite
    kubectl -n "$NS" scale deployment/n8n-main deployment/n8n-webhook-processor \
@@ -581,31 +584,34 @@ module; try it on a non-production copy first.
 
    Create the temporary server at the time you wrote down before the
    upgrade, in the same delegated subnet and private DNS zone so pods in
-   the cluster can reach it:
+   the cluster can reach it. The restore took about 6 minutes in testing.
 
    ```bash
-   az postgres flexible-server restore \
-     --resource-group <resource-group> --name <server>-rollback \
-     --source-server <server> --restore-time <UTC time before the upgrade> \
-     --subnet <postgres subnet ID> --private-dns-zone <postgres private DNS zone ID>
+   RG=<resource group of the server>; SERVER=<server name>
+   read -r SUBNET DNS_ZONE <<<"$(az postgres flexible-server show -g "$RG" -n "$SERVER" \
+     --query '[network.delegatedSubnetResourceId, network.privateDnsZoneArmResourceId]' \
+     -o tsv | tr '\n' ' ')"
+   az postgres flexible-server restore -g "$RG" -n "$SERVER-rollback" \
+     --source-server "$SERVER" --restore-time <UTC time before the upgrade> \
+     --subnet "$SUBNET" --private-dns-zone "$DNS_ZONE"
    ```
 
    The temporary server is a copy of the whole source server, every
    database on it included, but you copy back only the n8n database:
    anything else on the module-managed server keeps its current state.
    Then, from a throwaway pod in the cluster (`pg_version` is the module
-   input, `16` by default), empty the n8n database and load the restored
-   copy into it:
+   input, `16` by default; `pg_admin_username` and the database name are
+   both `n8n` by default), empty the n8n database and load the restored
+   copy into it. This took under a minute for a small database:
 
    ```bash
-   kubectl -n "$NS" run pg-rollback --rm -it --restart=Never \
+   kubectl -n "$NS" run pg-rollback --rm -i --restart=Never \
      --image=postgres:<pg_version> \
-     --env=PGPASSWORD="$(terraform output -raw postgres_admin_password)" \
-     --env=PGUSER="$(terraform output -raw postgres_admin_username)" \
-     --env=PGSSLMODE=require \
-     --env=DB="$(terraform output -raw postgres_database_name)" \
+     --env=PGPASSWORD="$(terraform output -raw postgres_password)" \
+     --env=PGUSER=n8n --env=PGSSLMODE=require --env=DB=n8n \
      --env=LIVE="$(terraform output -raw postgres_fqdn)" \
-     --env=RESTORED=<server>-rollback.<private DNS zone name> \
+     --env=RESTORED="$(az postgres flexible-server show -g "$RG" -n "$SERVER-rollback" \
+       --query fullyQualifiedDomainName -o tsv)" \
      --command -- bash -ec '
        psql -h "$LIVE" -d "$DB" -c "DROP OWNED BY CURRENT_USER CASCADE"
        pg_dump -h "$RESTORED" -d "$DB" -Fc --no-owner --no-acl \
@@ -615,11 +621,12 @@ module; try it on a non-production copy first.
    `DROP OWNED BY` removes every object the admin role owns in the n8n
    database, including the tables n8n 3.x added, which a plain restore
    over the existing schema would leave behind. n8n connects as that same
-   role, so it owns every n8n table. With `postgres_password_secret_ref` or
-   `postgres_password_write_only = true`, `postgres_admin_password` is null;
+   role, so it owns every n8n table. The password is visible in the pod
+   spec while the pod runs. With `postgres_password_secret_ref` or
+   `postgres_password_write_only = true`, the password output is null;
    supply the password from where you keep it. Delete the temporary server
    once step 5 passes:
-   `az postgres flexible-server delete -g <resource-group> -n <server>-rollback`.
+   `az postgres flexible-server delete -g "$RG" -n "$SERVER-rollback"`.
 
    If you took a `pg_dump` before the upgrade instead, load that file into
    the emptied database with `pg_restore` the same way. For an external
@@ -633,11 +640,13 @@ module; try it on a non-production copy first.
    ran `atomic = true`, sent no task-runner timeout override, and always
    pruned). `n8n_execution_concurrency_limit` defaulted to `100` there too.
    The plan shows the Helm release going back to the previous chart, plus
-   any resources this release added or changed. The Helm upgrade sets the
-   main and webhook-processor replica counts again, so those pods start on
-   the restored database. Webhook processors accept webhooks again from
-   this point, but the workers stay paused until step 4, so new jobs wait
-   in the queue until then.
+   any resources this release added or changed (in testing: the Helm
+   release and the Ingress updated in place, and `n8n-env-secret`
+   destroyed). The restore itself does not show in the plan. The Helm
+   upgrade sets the main and webhook-processor replica counts again, so
+   those pods start on the restored database. Webhook processors accept
+   webhooks again from this point, but the workers stay at 0 until step 4,
+   so new jobs wait in the queue until then.
 
    Because `0.2.x` always sets `atomic = true`, a failed apply makes Helm
    roll the release back to the chart 2.0 revision and start n8n 3.x
