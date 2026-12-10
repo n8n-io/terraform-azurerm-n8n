@@ -240,7 +240,10 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   set `pg_version` would otherwise get Azure's in-place major version
   upgrade on its next apply, with downtime and no rollback except a
   point-in-time restore: pin `pg_version = "16"` before upgrading the module,
-  and upgrade deliberately later. See
+  and upgrade deliberately later. `examples/large` and
+  `examples/customer-managed-everything`, which create their own server
+  outside the module, move from `"16"` to `"18"` too; set `version = "16"`
+  back in a copy deployed from them before upgrading. See
   [`docs/upgrading-n8n.md`](./docs/upgrading-n8n.md#moving-to-the-postgresql-18-default).
 
 ### Fixed
