@@ -99,6 +99,7 @@ operator owns KEDA by construction.
 | `azure_blob_connection_string`, `azure_blob_account_key` | Must be `null`. Workload identity already works in this mode; a Secret-ref equivalent can be added later on request. |
 | `n8n_otel_exporter_otlp_headers` | Must be `null`. Use `n8n_otel_exporter_otlp_headers_secret_ref` instead. |
 | `n8n_log_streaming_destinations` | Must be empty. Use `n8n_log_streaming_destinations_secret_ref` instead; required when `n8n_log_streaming_managed_by_env = true`, since otherwise n8n's Log Streaming UI goes read-only with no destinations. |
+| `postgres_external_password`, `redis_external_password` | `postgres_external_password` must be `null` when `create_database = false`, and `redis_external_password` must be `null` when `create_redis = false`; each is checked on its own. The module creates no Secret in this mode, so a literal would sit in Terraform state and reach nothing but the corresponding output. Create the Secret yourself and set `postgres_password_secret_ref` or `redis_password_secret_ref` instead. On the module-managed database and Redis the inputs are ignored, as in every mode. |
 | `n8n_license_key_secret_ref`, `n8n_license_cert_secret_ref` | Optional, mutually exclusive. With neither set, the values name the fixed Secret `n8n-license-secret` / key `license-key`. |
 | `n8n_otel_exporter_otlp_headers_secret_ref`, `n8n_log_streaming_destinations_secret_ref` | Accepted in both modes; render into `env.shared` as non-optional `secretKeyRef`s because the operator owns the Secret. |
 | Every other `*_secret_ref` input | Still legal; changes which Secret name appears in the values. |
@@ -220,8 +221,8 @@ Helm values hold only the names and keys.
 | The name in `n8n_license_cert_secret_ref` | Its `key` | Your base64-encoded offline license certificate, read as `N8N_LICENSE_CERT` | `n8n_license_cert_secret_ref` is set |
 | `n8n-encryption-secret` | `N8N_ENCRYPTION_KEY` | A key you generate, 64 hexadecimal characters, for example with `openssl rand -hex 32` | `n8n_encryption_key_secret_ref` is not set |
 | `n8n-task-runners-secret` | `N8N_RUNNERS_AUTH_TOKEN` | A random token you generate | Always (the module never generates one in this mode) |
-| `n8n-db-secret` | `password` | The `postgres_admin_password` output | `postgres_password_secret_ref` is not set |
-| `n8n-redis-secret` | `password` (omit when `redis_password_secret_ref` is set), and `username` | The `redis_primary_access_key` output for `password` (`redis_external_password` on external Redis), and `redis_external_username` for `username` | `redis_password_secret_ref` is not set, or `redis_external_username` is set |
+| `n8n-db-secret` | `password` | The `postgres_admin_password` output (module-managed database; `null` with `postgres_password_write_only = true`, which requires `postgres_password_secret_ref`) | `postgres_password_secret_ref` is not set |
+| `n8n-redis-secret` | `password` (omit when `redis_password_secret_ref` is set or external Redis is unauthenticated), and `username` | The `redis_primary_access_key` output for `password` (module-managed Redis), and `redis_external_username` for `username` | `redis_password_secret_ref` is not set, or `redis_external_username` is set |
 | `n8n-ca-bundle-secret` | `ca.crt` | The PEM you passed as `n8n_extra_ca_pem` | `n8n_extra_ca_pem` is set |
 | The name in `n8n_otel_exporter_otlp_headers_secret_ref` | Its `key` | Your OTLP headers | `n8n_otel_exporter_otlp_headers_secret_ref` is set and `n8n_otel_enabled = true` |
 | The name in `n8n_log_streaming_destinations_secret_ref` | Its `key` | Your log-streaming destinations | `n8n_log_streaming_destinations_secret_ref` is set and `n8n_log_streaming_managed_by_env = true` |

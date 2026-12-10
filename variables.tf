@@ -883,7 +883,7 @@ variable "postgres_external_username" {
 }
 
 variable "postgres_external_password" {
-  description = "Password for the external PostgreSQL endpoint specified by `postgres_external_host`. Required when `create_database = false`, unless `postgres_password_secret_ref` is set instead. Ignored when `create_database = true` (the module generates a random password for its managed Flexible Server, unless `postgres_password_write_only = true`, in which case the password instead comes from `postgres_admin_password_wo`)."
+  description = "Password for the external PostgreSQL endpoint specified by `postgres_external_host`. Required when `create_database = false`, unless `postgres_password_secret_ref` is set instead. Must be null when `create_kubernetes_resources = false` and `create_database = false`: the module creates no Kubernetes Secret in that mode, so the password would sit in Terraform state and reach nothing but the `postgres_admin_password` output; create the Secret yourself and set `postgres_password_secret_ref` instead. Ignored when `create_database = true` (the module generates a random password for its managed Flexible Server, unless `postgres_password_write_only = true`, in which case the password instead comes from `postgres_admin_password_wo`)."
   type        = string
   default     = null
   sensitive   = true
@@ -891,6 +891,11 @@ variable "postgres_external_password" {
   validation {
     condition     = var.create_database ? true : ((var.postgres_external_password != null) != (var.postgres_password_secret_ref != null))
     error_message = "Set exactly one of postgres_external_password or postgres_password_secret_ref when create_database = false."
+  }
+
+  validation {
+    condition     = var.create_kubernetes_resources ? true : (var.create_database ? true : var.postgres_external_password == null)
+    error_message = "postgres_external_password must be null when create_kubernetes_resources = false and create_database = false. The module creates no Kubernetes Secret in that mode, so the password would be stored in Terraform state and used by nothing but the postgres_admin_password output. Create the Secret yourself and name it with postgres_password_secret_ref. See docs/infrastructure-only.md."
   }
 }
 
@@ -1117,7 +1122,7 @@ variable "redis_external_username" {
 }
 
 variable "redis_external_password" {
-  description = "Password for the external Redis endpoint specified by `redis_external_host`. Optional — leave `null` to point at an unauthenticated external Redis (e.g. one that relies on network-level isolation instead of AUTH), or set `redis_password_secret_ref` instead. Ignored when `create_redis = true` (the module reads the generated primary access key from its managed Azure Managed Redis instance)."
+  description = "Password for the external Redis endpoint specified by `redis_external_host`. Optional — leave `null` to point at an unauthenticated external Redis (e.g. one that relies on network-level isolation instead of AUTH), or set `redis_password_secret_ref` instead. Must be null when `create_kubernetes_resources = false` and `create_redis = false`: the module creates no Kubernetes Secret in that mode, so the password would sit in Terraform state and reach nothing but the `redis_primary_access_key` output; create the Secret yourself and set `redis_password_secret_ref` instead. Ignored when `create_redis = true` (the module reads the generated primary access key from its managed Azure Managed Redis instance)."
   type        = string
   default     = null
   sensitive   = true
@@ -1125,6 +1130,11 @@ variable "redis_external_password" {
   validation {
     condition     = !(var.redis_external_password != null && var.redis_password_secret_ref != null)
     error_message = "Set at most one of redis_external_password or redis_password_secret_ref."
+  }
+
+  validation {
+    condition     = var.create_kubernetes_resources ? true : (var.create_redis ? true : var.redis_external_password == null)
+    error_message = "redis_external_password must be null when create_kubernetes_resources = false and create_redis = false. The module creates no Kubernetes Secret in that mode, so the password would be stored in Terraform state and used by nothing but the redis_primary_access_key output. Create the Secret yourself and name it with redis_password_secret_ref. See docs/infrastructure-only.md."
   }
 }
 

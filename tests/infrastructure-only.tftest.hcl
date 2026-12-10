@@ -537,6 +537,33 @@ run "infrastructure_only_rejects_a_literal_blob_account_key" {
   expect_failures = [var.azure_blob_account_key]
 }
 
+run "infrastructure_only_rejects_a_literal_external_postgres_password" {
+  command = plan
+
+  variables {
+    create_kubernetes_resources = false
+    create_database             = false
+    postgres_external_host      = "db.internal.example.com"
+    postgres_external_username  = "n8n_app"
+    postgres_external_password  = "not-a-real-password"
+  }
+
+  expect_failures = [var.postgres_external_password]
+}
+
+run "infrastructure_only_rejects_a_literal_external_redis_password" {
+  command = plan
+
+  variables {
+    create_kubernetes_resources = false
+    create_redis                = false
+    redis_external_host         = "redis.internal.example.com"
+    redis_external_password     = "not-a-real-password"
+  }
+
+  expect_failures = [var.redis_external_password]
+}
+
 run "infrastructure_only_rejects_a_literal_otel_headers" {
   command = plan
 
