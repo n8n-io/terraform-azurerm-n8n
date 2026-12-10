@@ -670,7 +670,7 @@ defaults, matching the other scripts in this directory.
 
 `check-version-drift.sh` compares the pins in
 [`docs/versioning.md`](../../docs/versioning.md#checking-currency) with their
-upstream sources (registry.terraform.io, GitHub releases, the n8n chart's OCI
+upstream sources (registry.terraform.io, GitHub releases, PyPI, the n8n chart's OCI
 registry, the kedacore chart repository, endoflife.date) and prints a
 `DRIFT:`, `OK:`, or `INFO:` line for each pin it could check and an `ERROR:`
 line for each failed lookup, then a summary. One `ERROR:` line can stand for

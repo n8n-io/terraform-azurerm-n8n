@@ -24,8 +24,9 @@
 #     and modules/tls-*/versions.tf, against the registry.terraform.io
 #     versions list (what `terraform init` resolves), prereleases dropped.
 #     Each constraint is evaluated with tests/scripts/lib/constraints.sh.
-#   - CI toolchain in terraform-tests.yml (TF_VERSION, TFLINT_VERSION,
-#     CHECKOV_VERSION) against GitHub releases.
+#   - CI toolchain in terraform-tests.yml: TF_VERSION and TFLINT_VERSION
+#     against GitHub releases, CHECKOV_VERSION against PyPI (CI installs
+#     checkov with pip).
 #   - n8n_chart_version against the chart's own OCI registry tags
 #     (ghcr.io, anonymous token, plain X.Y.Z tags only).
 #   - keda_chart_version (root and modules/controllers) against the kedacore
@@ -98,6 +99,11 @@ github_latest_release() {
   fi | jq -r '.tag_name // empty' 2>/dev/null | latest_release
 }
 
+# CI installs checkov with pip, so PyPI is the source of truth for its pin.
+pypi_latest_release() {
+  fetch "https://pypi.org/pypi/$1/json" | jq -r '.info.version // empty' 2>/dev/null | latest_release
+}
+
 # ── Terraform providers ────────────────────────────────────────────────────
 
 echo "== Terraform providers (registry.terraform.io) =="
@@ -154,18 +160,24 @@ done <<<"$grouped"
 # ── CI toolchain ───────────────────────────────────────────────────────────
 
 echo
-echo "== CI toolchain (GitHub releases) =="
+echo "== CI toolchain (GitHub releases, PyPI) =="
 check_tool() {
-  local display="$1" env_name="$2" repo="$3" pinned latest
+  local display="$1" env_name="$2" repo="$3" pinned latest source
   pinned="$(sed -n "s/^[[:space:]]*${env_name}:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$WORKFLOW" | head -1)"
   pinned="${pinned#v}"
   if [[ ! "$pinned" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     report_error "$display" "could not read ${env_name} from ${WORKFLOW}"
     return
   fi
-  latest="$(github_latest_release "$repo")"
+  if [[ "$repo" == pypi:* ]]; then
+    source="PyPI"
+    latest="$(pypi_latest_release "${repo#pypi:}")"
+  else
+    source="GitHub releases"
+    latest="$(github_latest_release "$repo")"
+  fi
   if [[ -z "$latest" ]]; then
-    report_error "$display" "GitHub releases lookup for ${repo} failed"
+    report_error "$display" "${source} lookup for ${repo#pypi:} failed"
     return
   fi
   if [[ "$pinned" == "$latest" ]]; then
@@ -176,7 +188,7 @@ check_tool() {
 }
 check_tool "terraform (TF_VERSION)" TF_VERSION hashicorp/terraform
 check_tool "tflint (TFLINT_VERSION)" TFLINT_VERSION terraform-linters/tflint
-check_tool "checkov (CHECKOV_VERSION)" CHECKOV_VERSION bridgecrewio/checkov
+check_tool "checkov (CHECKOV_VERSION)" CHECKOV_VERSION pypi:checkov
 
 # ── Helm charts ────────────────────────────────────────────────────────────
 
