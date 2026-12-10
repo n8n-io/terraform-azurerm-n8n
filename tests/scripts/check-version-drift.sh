@@ -44,7 +44,9 @@
 # in docs/versioning.md.
 #
 # Set GH_TOKEN or GITHUB_TOKEN to raise the GitHub API rate limit; the token
-# is sent only to api.github.com and never printed.
+# is sent only to api.github.com (passed to curl on stdin, so never in argv,
+# and never followed to another host) and never printed. A failed GitHub or
+# PyPI lookup prints its HTTP status to stderr.
 #
 # Usage:
 #   tests/scripts/check-version-drift.sh
@@ -90,18 +92,36 @@ fetch() {
   curl -sfL --max-time 30 --retry 2 "$@"
 }
 
+# $1: URL. Optional stdin: a curl config (e.g. an Authorization header), read
+# via -K - so a token never appears in argv. No -L: a redirect is a failure,
+# so a token is never forwarded to another host. Prints the body on HTTP 200;
+# otherwise prints the status to stderr (stdout is the report) so a 401/403
+# rate limit can be told from a network error, and prints nothing.
+api_get() {
+  local url="$1" out status
+  shift
+  out="$(curl -s --max-time 30 --retry 2 "$@" -w '\n%{http_code}' "$url")" || out=""
+  status="${out##*$'\n'}"
+  if [[ "$status" != "200" ]]; then
+    echo "note: lookup of $url returned HTTP ${status:-none}" >&2
+    return 0
+  fi
+  printf '%s' "${out%$'\n'*}"
+}
+
 github_latest_release() {
   local token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+  local url="https://api.github.com/repos/$1/releases/latest"
   if [[ -n "$token" ]]; then
-    fetch -H "Authorization: Bearer ${token}" "https://api.github.com/repos/$1/releases/latest"
+    printf 'header = "Authorization: Bearer %s"\n' "$token" | api_get "$url" -K -
   else
-    fetch "https://api.github.com/repos/$1/releases/latest"
+    api_get "$url"
   fi | jq -r '.tag_name // empty' 2>/dev/null | latest_release
 }
 
 # CI installs checkov with pip, so PyPI is the source of truth for its pin.
 pypi_latest_release() {
-  fetch "https://pypi.org/pypi/$1/json" | jq -r '.info.version // empty' 2>/dev/null | latest_release
+  api_get "https://pypi.org/pypi/$1/json" | jq -r '.info.version // empty' 2>/dev/null | latest_release
 }
 
 # ── Terraform providers ────────────────────────────────────────────────────
