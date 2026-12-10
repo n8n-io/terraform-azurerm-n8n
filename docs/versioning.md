@@ -41,8 +41,8 @@ Added in `port-aws-050-enhancements`, mirroring the AWS sibling's
   admits the latest release (`~> 3.0` against 3.3.0) is `OK`, and a latest
   release outside it (`~> 2.12` against 3.3.0) is `DRIFT ... (outside
   constraint)`. An identical constraint in several files is one line.
-- **CI toolchain** (`TF_VERSION`, `TFLINT_VERSION`, `CHECKOV_VERSION`) against
-  GitHub releases.
+- **CI toolchain**: `TF_VERSION` and `TFLINT_VERSION` against GitHub releases,
+  `CHECKOV_VERSION` against PyPI (CI installs checkov with pip).
 - **n8n chart** (`n8n_chart_version`) against the highest plain `X.Y.Z` tag in
   the chart's OCI registry (`ghcr.io/n8n-io/n8n-helm-chart/n8n`).
 - **KEDA chart** (`keda_chart_version`, root and `modules/controllers`)
