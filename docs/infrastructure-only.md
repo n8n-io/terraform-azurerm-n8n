@@ -222,7 +222,7 @@ Helm values hold only the names and keys.
 | `n8n-encryption-secret` | `N8N_ENCRYPTION_KEY` | A key you generate, 64 hexadecimal characters, for example with `openssl rand -hex 32` | `n8n_encryption_key_secret_ref` is not set |
 | `n8n-task-runners-secret` | `N8N_RUNNERS_AUTH_TOKEN` | A random token you generate | Always (the module never generates one in this mode) |
 | `n8n-db-secret` | `password` | The `postgres_admin_password` output (module-managed database; `null` with `postgres_password_write_only = true`, which requires `postgres_password_secret_ref`) | `postgres_password_secret_ref` is not set |
-| `n8n-redis-secret` | `password` (omit when `redis_password_secret_ref` is set or external Redis is unauthenticated), and `username` | The `redis_primary_access_key` output for `password` (module-managed Redis), and `redis_external_username` for `username` | `redis_password_secret_ref` is not set, or `redis_external_username` is set |
+| `n8n-redis-secret` | `password` (module-managed Redis only), and `username` (when `redis_external_username` is set) | The `redis_primary_access_key` output for `password`, and `redis_external_username` for `username` | `create_redis = true`, or `redis_external_username` is set |
 | `n8n-ca-bundle-secret` | `ca.crt` | The PEM you passed as `n8n_extra_ca_pem` | `n8n_extra_ca_pem` is set |
 | The name in `n8n_otel_exporter_otlp_headers_secret_ref` | Its `key` | Your OTLP headers | `n8n_otel_exporter_otlp_headers_secret_ref` is set and `n8n_otel_enabled = true` |
 | The name in `n8n_log_streaming_destinations_secret_ref` | Its `key` | Your log-streaming destinations | `n8n_log_streaming_destinations_secret_ref` is set and `n8n_log_streaming_managed_by_env = true` |
