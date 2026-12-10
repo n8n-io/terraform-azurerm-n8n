@@ -729,13 +729,13 @@ variable "pg_storage_drift_guard_enabled" {
 }
 
 variable "pg_version" {
-  description = "PostgreSQL major version (e.g. 14, 15, 16). 16 is the current GA on Azure Flexible Server. Raising it on an existing server runs Azure's in-place major version upgrade, which stops the server and cannot be rolled back except by a point-in-time restore to a new server; lowering it replaces the server with an empty one. See docs/build-time-decisions.md. Ignored when `create_database = false`."
+  description = "PostgreSQL major version (e.g. 16, 17, 18). Defaults to 18, which n8n 3.x supports without a compatibility warning (n8n 3.x logs that 16 is outside its supported range). Raising it on an existing server runs Azure's in-place major version upgrade, which stops the server and cannot be rolled back except by a point-in-time restore to a new server; lowering it replaces the server with an empty one. Deployments created on the earlier `16` default must pin `pg_version = \"16\"` before upgrading the module unless they intend that upgrade. See docs/build-time-decisions.md. Ignored when `create_database = false`."
   type        = string
-  default     = "16"
+  default     = "18"
 
   validation {
     condition     = can(regex("^[0-9]+$", var.pg_version))
-    error_message = "pg_version must be a PostgreSQL major version number (e.g. 14, 15, 16)."
+    error_message = "pg_version must be a PostgreSQL major version number (e.g. 16, 17, 18)."
   }
 }
 

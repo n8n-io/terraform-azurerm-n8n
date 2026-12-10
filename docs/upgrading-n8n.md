@@ -70,6 +70,25 @@ through `check.n8n_image_version_is_known`, still renders `WEBHOOK_URL`
 next to `N8N_WEBHOOK_URL`, and fails when `n8n_worker_pools` is set. Pin
 the tag there.
 
+## Moving to the PostgreSQL 18 default
+
+`pg_version` now defaults to `"18"` (it was `"16"`;
+[#103](https://github.com/n8n-io/terraform-azurerm-n8n/issues/103)). n8n
+3.x logs `Postgres 16 is outside the supported range` on every pod while it
+runs on 16. This affects only module-managed servers (`create_database =
+true`) that never set `pg_version`. Raising the version is not a replacement:
+Azure runs an in-place major version upgrade that stops the server and
+cannot be rolled back except by a point-in-time restore to a new server.
+
+1. To keep the server on 16, set `pg_version = "16"` in the same change that
+   upgrades the module. The next plan then shows no change to
+   `azurerm_postgresql_flexible_server.n8n`.
+2. To upgrade, plan a maintenance window, read Azure's
+   [major version upgrade prerequisites](https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-major-version-upgrade),
+   take a `pg_dump` and back up the n8n encryption key, then raise
+   `pg_version` (to `"17"` or `"18"`) and `terraform apply`. n8n is
+   unavailable while the server is stopped.
+
 ## Moving from KEDA chart 2.15.0 to 2.21.0
 
 The default `keda_chart_version` (root module and `modules/controllers`)
