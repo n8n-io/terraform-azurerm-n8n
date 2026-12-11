@@ -33,8 +33,10 @@ For a runnable configuration and a step-by-step walkthrough, see
 - **The operator owns every application Secret.** The module generates no
   n8n encryption key and no task-runner token in this mode, and rejects a
   literal license key, encryption key, Blob connection string/account key,
-  OTLP headers, or non-empty log-streaming destinations outright, because
-  the module creates no Secret to put them in, so each would reach nothing. See
+  OTLP headers, or non-empty log-streaming destinations outright, and a
+  literal `postgres_external_password` or `redis_external_password` on an
+  external database or Redis, because the module creates no Secret to
+  deliver them to n8n. See
   [Secrets the operator creates](#secrets-the-operator-creates).
 - **Azure keeps the Application Gateway and DNS.** Unlike some other clouds'
   equivalent modes, this one does not skip the gateway, its public IP, its

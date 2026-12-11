@@ -564,6 +564,51 @@ run "infrastructure_only_rejects_a_literal_external_redis_password" {
   expect_failures = [var.redis_external_password]
 }
 
+# The rejection covers the external paths only. On the module-managed
+# database and Redis the two literals are ignored, as in every mode: only the
+# existing ignored-input checks warn about them.
+run "infrastructure_only_ignores_literal_passwords_on_module_managed_services" {
+  command = plan
+
+  variables {
+    create_kubernetes_resources = false
+    postgres_external_password  = "ignored-on-managed-postgres"
+    redis_external_password     = "ignored-on-managed-redis"
+  }
+
+  expect_failures = [
+    check.external_postgres_inputs_require_create_database_false,
+    check.external_redis_inputs_require_create_redis_false,
+  ]
+
+  assert {
+    condition     = length(azurerm_postgresql_flexible_server.n8n) == 1 && length(azurerm_managed_redis.n8n) == 1
+    error_message = "Literal external passwords must not block the module-managed database and Redis in infrastructure-only mode."
+  }
+}
+
+# An unauthenticated external Redis (no password, reference, or username)
+# stays legal in this mode, and nothing points at a Redis Secret.
+run "infrastructure_only_accepts_an_unauthenticated_external_redis" {
+  command = plan
+
+  variables {
+    create_kubernetes_resources = false
+    create_redis                = false
+    redis_external_host         = "redis.internal.example.com"
+  }
+
+  assert {
+    condition     = !contains(keys(yamldecode(output.n8n_helm_values).redis), "passwordSecret")
+    error_message = "An unauthenticated external Redis must render no redis.passwordSecret in the values."
+  }
+
+  assert {
+    condition     = length(yamldecode(output.n8n_keda_trigger_authentication_manifest).spec.secretTargetRef) == 0
+    error_message = "An unauthenticated external Redis must render a TriggerAuthentication with no secretTargetRef."
+  }
+}
+
 run "infrastructure_only_rejects_a_literal_otel_headers" {
   command = plan
 
