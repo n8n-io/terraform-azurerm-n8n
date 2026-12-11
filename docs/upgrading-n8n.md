@@ -481,20 +481,22 @@ names now: chart 2.0 fails its own render on a collision with a name it
 computes itself (`N8N_DEPLOYMENT_ARTIFACT` is the newly reserved one),
 where chart `1.x` silently let a second entry win.
 
-- **`n8n_worker_concurrency` is a tombstone.** This module never sets
-  `queueMode.workerConcurrency` — the chart still renders it as a
-  `--concurrency` flag when non-null, but now defaults to `null` — and
-  the chart-native `executions.concurrency.productionLimit` this module
-  used to set is retired in the stable chart (it only existed on the
-  earlier `2.0.0-rc.1` tree). `n8n_execution_concurrency_limit`
-  (default unchanged, `100`) now reaches workers as
-  `N8N_CONCURRENCY_PRODUCTION_LIMIT` in the new `env.worker` map instead,
-  emitted only when it is not `-1`; n8n uses it as each worker's
-  concurrency, and the chart's render fails only if
-  `queueMode.workerConcurrency` and that variable are both set, which
-  never happens here. `n8n_worker_concurrency` stays validated null-only
-  (like `n8n_available_binary_data_modes` before it); remove it from your
-  configuration if you still have it set.
+- **`n8n_execution_concurrency_limit` defaults to `-1`, down from `100`.**
+  `-1` is n8n's own default (no limit) and matches the AWS and Google
+  modules. Each worker then runs `n8n_worker_concurrency` jobs at once, or
+  n8n's own worker default of 10 when that is unset too. Set
+  `n8n_execution_concurrency_limit = 100` to keep 0.2.x's behaviour. The
+  chart-native `executions.concurrency.productionLimit` this module used
+  to set is retired in the stable chart (it only existed on the earlier
+  `2.0.0-rc.1` tree), so a limit other than `-1` now reaches workers as
+  `N8N_CONCURRENCY_PRODUCTION_LIMIT` in the new `env.worker` map.
+- **`n8n_worker_concurrency` and the production limit are exclusive.**
+  `n8n_worker_concurrency` renders `queueMode.workerConcurrency` (the
+  worker's `--concurrency` flag) only when set, and chart 2.0 fails its
+  render when a worker gets both that and
+  `N8N_CONCURRENCY_PRODUCTION_LIMIT`. The module rejects that at plan
+  time: set one of `n8n_worker_concurrency` or
+  `n8n_execution_concurrency_limit`, and leave the other at its default.
 - **`n8n_task_runner_python_enabled = false` now fails the plan.** Chart
   `2.0.0` removed `taskRunners.nativePythonRunner`: the runner image
   decides whether Python runs, and the default `n8nio/runners` image runs
@@ -845,7 +847,9 @@ Terraform does not own the n8n release.
    `create_kubernetes_resources` (see [`CHANGELOG.md`](../CHANGELOG.md));
    `terraform plan` names any you missed. The module there always ran
    `atomic = true`, sent no task-runner timeout override, and always
-   pruned. `n8n_execution_concurrency_limit` defaulted to `100` there too.
+   pruned. On `0.2.x`, `n8n_execution_concurrency_limit` defaulted to
+   `100`. To keep this release's `-1` behaviour after the rollback, set
+   `n8n_execution_concurrency_limit = -1` explicitly before planning.
 
    Keep `pg_version` at the version the server runs now. `0.2.x` defaults
    it to `"16"`, and lowering it replaces the server with an empty one. If

@@ -256,6 +256,10 @@ export_values license_cert "$tmp/license-cert-values.json"
 echo "== Rendering task-runner timeout and pruning-off values fixture (issue #97) =="
 export_values runner_timeout_and_pruning "$tmp/runner-timeout-pruning-values.json"
 
+echo "== Rendering worker concurrency values fixtures (issue #111) =="
+export_values worker_concurrency "$tmp/worker-concurrency-values.json"
+export_values production_limit "$tmp/production-limit-values.json"
+
 echo "== Rendering credential-bearing environment values fixture (n8n-env-secret) =="
 export_values secret_env "$tmp/secret-env-values.json"
 
@@ -889,6 +893,52 @@ for component in main worker; do
     || { echo "FAIL: n8n_pruning_enabled=false must render EXECUTIONS_DATA_PRUNE=false in the ${component} ConfigMap" >&2; exit 1; }
 done
 echo "PASS: n8n_task_runner_timeout reaches env.shared and env.taskRunner, and n8n_pruning_enabled=false renders EXECUTIONS_DATA_PRUNE=false"
+
+echo "== Verify worker concurrency manifests (issue #111) =="
+
+# The default fixture (n8n_worker_concurrency null, limit -1) renders neither
+# a --concurrency flag nor N8N_CONCURRENCY_PRODUCTION_LIMIT, so n8n's own
+# worker default applies.
+jq -e '[.spec.template.spec.containers[] | select(.name == "n8n-worker") | .args[] | select(startswith("--concurrency"))] | length == 0' \
+  "$tmp/multi-main-deployment-worker.json" >/dev/null \
+  || { echo "FAIL: the default fixture must render no --concurrency flag on the worker" >&2; exit 1; }
+jq -e '.data | has("N8N_CONCURRENCY_PRODUCTION_LIMIT") | not' "$tmp/multi-main-configmap-worker.json" >/dev/null \
+  || { echo "FAIL: the default fixture (limit -1) must not render N8N_CONCURRENCY_PRODUCTION_LIMIT in the worker ConfigMap" >&2; exit 1; }
+
+# n8n_worker_concurrency = 8 alone: the chart must accept it and render the
+# flag, with no production limit anywhere.
+render "$tmp/worker-concurrency-values.json" worker-concurrency deployment-worker
+render_configmaps "$tmp/worker-concurrency-values.json" worker-concurrency
+jq -e '[.spec.template.spec.containers[] | select(.name == "n8n-worker") | .args[]] | index("--concurrency=8") != null' \
+  "$tmp/worker-concurrency-deployment-worker.json" >/dev/null \
+  || { echo "FAIL: n8n_worker_concurrency=8 must render --concurrency=8 on the worker" >&2; exit 1; }
+for component in shared worker; do
+  jq -e '.data | has("N8N_CONCURRENCY_PRODUCTION_LIMIT") | not' "$tmp/worker-concurrency-configmap-${component}.json" >/dev/null \
+    || { echo "FAIL: n8n_worker_concurrency=8 must not render N8N_CONCURRENCY_PRODUCTION_LIMIT in the ${component} ConfigMap" >&2; exit 1; }
+done
+
+# n8n_execution_concurrency_limit = 50 alone: the limit lands in the worker
+# ConfigMap and no --concurrency flag renders.
+render "$tmp/production-limit-values.json" production-limit deployment-worker
+render_configmaps "$tmp/production-limit-values.json" production-limit
+jq -e '.data.N8N_CONCURRENCY_PRODUCTION_LIMIT == "50"' "$tmp/production-limit-configmap-worker.json" >/dev/null \
+  || { echo "FAIL: n8n_execution_concurrency_limit=50 must render N8N_CONCURRENCY_PRODUCTION_LIMIT=50 in the worker ConfigMap" >&2; exit 1; }
+jq -e '[.spec.template.spec.containers[] | select(.name == "n8n-worker") | .args[] | select(startswith("--concurrency"))] | length == 0' \
+  "$tmp/production-limit-deployment-worker.json" >/dev/null \
+  || { echo "FAIL: n8n_execution_concurrency_limit=50 must render no --concurrency flag on the worker" >&2; exit 1; }
+
+# The premise behind n8n_execution_concurrency_limit's cross-variable
+# validation: the chart itself refuses both together. Layer the limit the
+# module would never send alongside them over the worker_concurrency values,
+# and require the chart's own error.
+printf 'env:\n  worker:\n    N8N_CONCURRENCY_PRODUCTION_LIMIT: "50"\n' > "$tmp/worker-concurrency-conflict-overlay.yaml"
+if helm template n8n "$chart_dir" -f "$tmp/worker-concurrency-values.json" -f "$tmp/worker-concurrency-conflict-overlay.yaml" > /dev/null 2> "$tmp/worker-concurrency-conflict.err"; then
+  echo "FAIL: the chart accepted queueMode.workerConcurrency together with N8N_CONCURRENCY_PRODUCTION_LIMIT; revisit n8n_execution_concurrency_limit's validation" >&2
+  exit 1
+fi
+grep -q 'workerConcurrency and N8N_CONCURRENCY_PRODUCTION_LIMIT' "$tmp/worker-concurrency-conflict.err" \
+  || { echo "FAIL: the chart rejected the conflict fixture for an unexpected reason:" >&2; cat "$tmp/worker-concurrency-conflict.err" >&2; exit 1; }
+echo "PASS: n8n_worker_concurrency renders --concurrency alone, n8n_execution_concurrency_limit renders the worker limit alone, the default renders neither, and the chart rejects both together"
 
 echo
 echo "PASS: check-n8n-chart.sh (chart ${chart_version})"
