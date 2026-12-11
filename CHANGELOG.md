@@ -236,14 +236,17 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   [#103](https://github.com/n8n-io/terraform-azurerm-n8n/issues/103)).**
   n8n 3.x, the default since chart `2.0.0`, logs that PostgreSQL 16 is
   outside its supported range. 18 matches `terraform-aws-n8n` and is offered
-  in every Flexible Server region checked. An existing deployment that never
-  set `pg_version` would otherwise get Azure's in-place major version
-  upgrade on its next apply, with downtime and no rollback except a
-  point-in-time restore: pin `pg_version = "16"` before upgrading the module,
-  and upgrade deliberately later. `examples/large` and
-  `examples/customer-managed-everything`, which create their own server
-  outside the module, move from `"16"` to `"18"` too; set `version = "16"`
-  back in a copy deployed from them before upgrading. See
+  in every Flexible Server region checked. An existing module-managed server
+  (`create_database = true`) that never set `pg_version` would otherwise get
+  Azure's in-place major version upgrade on its next apply, with downtime and
+  no rollback except a point-in-time restore to a new server: pin
+  `pg_version = "16"` in the `module "n8n"` block before upgrading the
+  module, and upgrade deliberately later. External servers
+  (`create_database = false`) are not affected, because `pg_version` is
+  ignored there. `examples/large` and `examples/customer-managed-everything`,
+  which create their own server outside the module, move from `"16"` to
+  `"18"` too; keep `version = "16"` in a copy deployed from them if you take
+  the updated example code. See
   [`docs/upgrading-n8n.md`](./docs/upgrading-n8n.md#moving-to-the-postgresql-18-default).
 
 ### Fixed
