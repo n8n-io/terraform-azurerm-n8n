@@ -2513,17 +2513,14 @@ variable "n8n_worker_keda_jobs_per_replica" {
   }
 }
 
-# Tombstone: read only by its own validation, which is the point. Delete this
-# variable, the ignore, and its test in the release after next.
-# tflint-ignore: terraform_unused_declarations
 variable "n8n_worker_concurrency" {
-  description = "Removed after 0.1.0. Must stay null; kept for one release only so a configuration that still sets it fails with migration guidance instead of a bare \"Unsupported argument\" error. This module never sets queueMode.workerConcurrency; n8n takes each worker's concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT (env.worker) when it is set and ignores the --concurrency flag. Delete n8n_worker_concurrency. If it held a value you need workers to keep running at, set n8n_execution_concurrency_limit to that value instead (its default is 100, not -1/disabled, so every worker already receives a production limit unless you changed it)."
+  description = "Concurrent jobs each default-queue worker runs, rendered as queueMode.workerConcurrency (the worker's --concurrency flag). Null (default) omits the value, and n8n takes each worker's concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT (n8n_execution_concurrency_limit) instead. Chart 2.0 fails its render when a worker gets both, so setting this requires n8n_execution_concurrency_limit = -1. Must be a whole number of at least 1 when set."
   type        = number
   default     = null
 
   validation {
-    condition     = var.n8n_worker_concurrency == null
-    error_message = "n8n_worker_concurrency was removed after 0.1.0: this module never sets queueMode.workerConcurrency. Delete the argument. n8n takes each worker's concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT (n8n_execution_concurrency_limit) instead; set that input to the value you need if it differs from its current default (100)."
+    condition     = var.n8n_worker_concurrency == null ? true : (var.n8n_worker_concurrency >= 1 && var.n8n_worker_concurrency == floor(var.n8n_worker_concurrency))
+    error_message = "n8n_worker_concurrency must be null or a whole number of concurrent jobs, 1 or greater."
   }
 }
 
@@ -2621,13 +2618,19 @@ variable "n8n_execution_timeout_max" {
 }
 
 variable "n8n_execution_concurrency_limit" {
-  description = "Maximum concurrent production executions, applied process-wide and, in queue mode, to each worker: n8n takes a worker's concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT (env.worker) when this is set, rather than a per-worker --concurrency flag (chart decision 0012; n8n_worker_concurrency, the former way to set that flag, is a removed tombstone). Chart 2.0.0 removed executions.concurrency.productionLimit, so this reaches workers only through env.worker, emitted whenever this is not -1. Set to -1 to disable the limit."
+  description = "Maximum concurrent production executions, set on workers as N8N_CONCURRENCY_PRODUCTION_LIMIT in the chart's env.worker map (chart 2.0.0 removed executions.concurrency.productionLimit), emitted only when it is not -1. Defaults to -1, n8n's own default, which disables the limit and leaves each worker's concurrency to n8n_worker_concurrency, or to n8n's own worker default of 10 when that is also null (matching terraform-aws-n8n and terraform-google-n8n). When set, n8n uses it as each worker's concurrency. Must stay -1 while n8n_worker_concurrency is set, because chart 2.0 rejects a worker that gets both. An explicit null falls back to the default."
   type        = number
-  default     = 100
+  default     = -1
+  nullable    = false
 
   validation {
     condition     = (var.n8n_execution_concurrency_limit == -1 || var.n8n_execution_concurrency_limit >= 1) && var.n8n_execution_concurrency_limit == floor(var.n8n_execution_concurrency_limit)
     error_message = "n8n_execution_concurrency_limit must be -1 or a positive whole number."
+  }
+
+  validation {
+    condition     = var.n8n_worker_concurrency == null || var.n8n_execution_concurrency_limit == -1
+    error_message = "n8n_worker_concurrency requires n8n_execution_concurrency_limit = -1: chart 2.0 fails its render when a worker gets both queueMode.workerConcurrency and N8N_CONCURRENCY_PRODUCTION_LIMIT. Either unset n8n_worker_concurrency and size workers through n8n_execution_concurrency_limit, or set n8n_execution_concurrency_limit = -1."
   }
 }
 
@@ -3319,18 +3322,11 @@ variable "n8n_worker_pools" {
     min_replicas = optional(number, 1)
     max_replicas = optional(number, 5)
 
-    # Per-pool override of the worker's --concurrency flag. The module never
-    # sets queueMode.workerConcurrency for the default worker, and
-    # n8n_worker_concurrency (the module-wide fallback this used to inherit)
-    # is a removed tombstone; null renders
-    # no --concurrency flag for this pool's workers, and n8n takes their
-    # concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT
-    # (n8n_execution_concurrency_limit) instead, same as the default worker.
-    # Kept as its own field rather than removed outright because
-    # queueMode.workerGroups does not exist in any released chart yet (see
-    # worker-pools.tf), so this module cannot verify whether that preview
-    # feature's own concurrency key carries the same
-    # conflicts-with-productionLimit rule the default worker's flag does.
+    # Per-pool override of the worker's --concurrency flag. Null falls back
+    # to n8n_worker_concurrency; when both are null no --concurrency flag
+    # renders and n8n takes the pool's concurrency from
+    # N8N_CONCURRENCY_PRODUCTION_LIMIT (n8n_execution_concurrency_limit),
+    # same as the default worker.
     concurrency = optional(number, null)
 
     # Null inherits the module-wide worker setting of the same name.

@@ -360,6 +360,43 @@ run "runner_timeout_and_pruning" {
   }
 }
 
+# Worker concurrency (issue #111). The default fixture leaves both inputs at
+# their defaults (n8n_worker_concurrency null, limit -1), so neither
+# --concurrency nor N8N_CONCURRENCY_PRODUCTION_LIMIT renders. These two
+# fixtures set each one alone; check-n8n-chart.sh renders both against the
+# real chart and also proves the chart rejects the two together.
+run "worker_concurrency" {
+  command = plan
+
+  variables {
+    n8n_worker_concurrency = 8
+  }
+
+  assert {
+    condition = (
+      yamldecode(helm_release.n8n[0].values[0]).queueMode.workerConcurrency == 8
+      && !contains(keys(yamldecode(helm_release.n8n[0].values[0]).env.worker), "N8N_CONCURRENCY_PRODUCTION_LIMIT")
+    )
+    error_message = "n8n_worker_concurrency must render queueMode.workerConcurrency with no N8N_CONCURRENCY_PRODUCTION_LIMIT in env.worker."
+  }
+}
+
+run "production_limit" {
+  command = plan
+
+  variables {
+    n8n_execution_concurrency_limit = 50
+  }
+
+  assert {
+    condition = (
+      yamldecode(helm_release.n8n[0].values[0]).env.worker["N8N_CONCURRENCY_PRODUCTION_LIMIT"] == "50"
+      && !contains(keys(yamldecode(helm_release.n8n[0].values[0]).queueMode), "workerConcurrency")
+    )
+    error_message = "n8n_execution_concurrency_limit must render N8N_CONCURRENCY_PRODUCTION_LIMIT in env.worker with no queueMode.workerConcurrency."
+  }
+}
+
 # Credential-bearing environment (kubernetes_secret_v1.n8n_env). Chart 2.0
 # writes every literal env map value into a ConfigMap, so the account key,
 # OTLP headers and log-streaming destinations reach env.shared only as
