@@ -543,8 +543,10 @@ So stop every n8n pod before you restore.
 A live test on AKS ran these steps as written, from this module's chart
 `2.0.0` release (n8n `3.4.1`) back to `0.2.0` (chart `1.16.0`, n8n
 `2.43.5`) on `examples/small`, and n8n 2.x came back with the data from the
-restore point. The commands below use the output names of the bundled
-examples (`namespace`, `postgres_fqdn`, `postgres_password`); a root that
+restore point. A second run covered the `pg_dump` file path, a failed
+step 3 apply, and `n8n_worker_keda_pause = true`. The commands below use
+the output names of the bundled examples (`namespace`, `postgres_fqdn`,
+`postgres_password`); a root that
 calls the module directly exposes them as `n8n_namespace`, `postgres_fqdn`,
 and `postgres_admin_password`.
 
@@ -565,9 +567,10 @@ and `postgres_admin_password`.
    ```
 
    If `n8n_worker_keda_pause = true` already pauses the workers through
-   the module, the `annotate` command overwrites that value; step 4 then
-   applies differently (see there). `n8n_worker_pools` cannot run on this
-   module version (see [Moving from chart 1.16.0 to 2.0.0](#moving-from-chart-1160-to-200)),
+   the module, the ScaledObject carries `autoscaling.keda.sh/paused:
+   "true"`; the `annotate` command adds `paused-replicas=0` next to it, and
+   step 4 needs one extra command (see there). `n8n_worker_pools` cannot
+   run on this module version (see [Moving from chart 1.16.0 to 2.0.0](#moving-from-chart-1160-to-200)),
    so there are no pool ScaledObjects to pause.
 
    The `annotate` command can print two KEDA warnings, that
@@ -628,10 +631,34 @@ and `postgres_admin_password`.
    once step 5 passes:
    `az postgres flexible-server delete -g "$RG" -n "$SERVER-rollback"`.
 
-   If you took a `pg_dump` before the upgrade instead, load that file into
-   the emptied database with `pg_restore` the same way. For an external
-   PostgreSQL server (`create_database = false`), restore only the n8n
-   database with that server's own tools.
+   **From a `pg_dump` file instead.** If you took a custom-format
+   `pg_dump` before the upgrade, load it from a tools pod. Copy the file in
+   with `kubectl cp`; do not stream a binary dump through `kubectl run`
+   stdin or stdout, which can fall back to log streaming and corrupt it.
+   The same commands work for an external PostgreSQL server
+   (`create_database = false`) that the cluster can reach: point `LIVE`,
+   `PGUSER`, and `DB` at it.
+
+   ```bash
+   kubectl -n "$NS" run pg-tools --restart=Never --image=postgres:<pg_version> \
+     --env=PGPASSWORD="$(terraform output -raw postgres_password)" \
+     --env=PGUSER=n8n --env=PGSSLMODE=require --env=DB=n8n \
+     --env=LIVE="$(terraform output -raw postgres_fqdn)" \
+     --command -- sleep infinity
+   kubectl -n "$NS" wait --for=condition=Ready pod/pg-tools --timeout=2m
+   kubectl -n "$NS" cp n8n-pre-upgrade.dump pg-tools:/tmp/n8n.dump
+   kubectl -n "$NS" exec pg-tools -- bash -ec '
+     psql -h "$LIVE" -d "$DB" -c "DROP OWNED BY CURRENT_USER CASCADE"
+     pg_restore -h "$LIVE" -d "$DB" --no-owner --no-acl --exit-on-error /tmp/n8n.dump'
+   kubectl -n "$NS" delete pod pg-tools
+   ```
+
+   To take that dump before the upgrade, start the same pod, run
+   `pg_dump -h "$LIVE" -d "$DB" -Fc --no-owner --no-acl -f /tmp/n8n.dump`
+   in it, and copy the file out with
+   `kubectl cp pg-tools:/tmp/n8n.dump n8n-pre-upgrade.dump`. Compare
+   `sha256sum` on both sides. Unlike the point-in-time restore, this
+   path needs no temporary server and took under a minute in testing.
 
 3. **Apply the previous module version** with the same inputs as before the
    upgrade, including its `n8n_chart_version`. `n8n_helm_atomic`,
@@ -650,10 +677,15 @@ and `postgres_admin_password`.
 
    Because `0.2.x` always sets `atomic = true`, a failed apply makes Helm
    roll the release back to the chart 2.0 revision and start n8n 3.x
-   mains, which migrate the restored database again. Raise
+   mains, which migrate the restored database again. A test that forced
+   the apply to fail (an image tag that does not exist) showed exactly
+   that: Helm recorded `Rollback to 2`, n8n 3.4.1 mains started, and the
+   restored database was back on the n8n 3.x schema within a minute. Raise
    `n8n_helm_timeout` for this apply if the cluster is slow to start pods.
-   If the apply fails anyway, go back to step 1, repeat the copy in step 2
-   from the temporary server, and retry.
+   If the apply fails anyway, go back to step 1, repeat step 2 (copy from
+   the temporary server again, or reload the dump file), and retry; the
+   pause annotation survives the failed apply and Helm's rollback, so
+   re-running step 1 is safe. The retry in the test then succeeded.
 
 4. **Resume the workers.** Remove the pause annotation; KEDA then scales
    the workers back to their configured minimum. A Helm upgrade does not
@@ -665,9 +697,15 @@ and `postgres_admin_password`.
    kubectl -n "$NS" annotate scaledobject n8n-worker autoscaling.keda.sh/paused-replicas-
    ```
 
-   If you had set `n8n_worker_keda_pause = true` before the rollback, skip
-   this command and keep the module-managed pause, or run the next
-   `terraform apply` with your intended setting.
+   If `n8n_worker_keda_pause = true` is set, removing the annotation is not
+   enough: KEDA's `paused: "true"` holds the workers at their current
+   count, which is now 0, and the plan stays clean. Remove the annotation
+   above, then scale the workers by hand (the paused ScaledObject leaves
+   the count alone), or set `n8n_worker_keda_pause = false` and apply:
+
+   ```bash
+   kubectl -n "$NS" scale deployment/n8n-worker --replicas=<worker minimum>
+   ```
 
 5. **Check the result.** The pods report the previous n8n version
    (`kubectl exec -n "$NS" <main-pod> -c n8n-main -- n8n --version`), and
