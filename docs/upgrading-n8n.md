@@ -636,15 +636,29 @@ and `postgres_admin_password`.
    `pg_dump` before the upgrade, load it from a tools pod. Copy the file in
    with `kubectl cp`; do not stream a binary dump through `kubectl run`
    stdin or stdout, which can fall back to log streaming and corrupt it.
-   The same commands work for an external PostgreSQL server
-   (`create_database = false`) that the cluster can reach. Point `LIVE`,
-   `PGUSER`, and `DB` at it (`postgres_external_host`,
-   `postgres_external_username`, `postgres_external_database`), and add
+   The same commands should work for an external PostgreSQL server
+   (`create_database = false`) that the cluster can reach, but this path
+   has not been tested against one. Point `LIVE`, `PGUSER`, and `DB` at it
+   (`postgres_external_host`, `postgres_external_username`,
+   `postgres_external_database`), and add
    `--env=PGPORT=<postgres_external_port>` and
    `--env=PGSSLMODE=<postgres_external_ssl_mode>` in place of `require`.
    For `verify-ca` or `verify-full`, also copy the CA bundle into the pod
    (`kubectl cp ca.pem pg-tools:/tmp/ca.pem`) and add
-   `--env=PGSSLROOTCERT=/tmp/ca.pem`.
+   `--env=PGSSLROOTCERT=/tmp/ca.pem`. `DROP OWNED BY` only clears objects
+   the login role owns, which the module guarantees only on the server it
+   manages. Once the `pg-tools` pod below is running, and before the
+   `DROP OWNED BY` step, confirm this query returns no rows; if it lists
+   tables, drop and recreate the n8n database or schema as their owner
+   instead:
+
+   ```bash
+   kubectl -n "$NS" exec -i pg-tools -- bash -c 'psql -h "$LIVE" -d "$DB"' <<'SQL'
+   SELECT schemaname, tablename, tableowner FROM pg_tables
+   WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+     AND tableowner <> current_user;
+   SQL
+   ```
 
    ```bash
    kubectl -n "$NS" run pg-tools --restart=Never --image=postgres:<pg_version> \
