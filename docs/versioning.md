@@ -42,7 +42,13 @@ Added in `port-aws-050-enhancements`, mirroring the AWS sibling's
   release outside it (`~> 2.12` against 3.3.0) is `DRIFT ... (outside
   constraint)`. An identical constraint in several files is one line.
 - **CI toolchain**: `TF_VERSION` and `TFLINT_VERSION` against GitHub releases,
-  `CHECKOV_VERSION` against PyPI (CI installs checkov with pip).
+  `CHECKOV_VERSION` against PyPI (CI installs checkov with pip). GitHub
+  lookups send `GH_TOKEN` (or `GITHUB_TOKEN`) when set, to `api.github.com`
+  only, so unauthenticated rate limits do not fail them; the scheduled
+  workflow passes its per-run token. A GitHub or PyPI lookup that gets a
+  non-200 response prints a `note:` line with its HTTP status to stderr, and
+  a failed transfer prints `HTTP none`. The scheduled workflow captures
+  stderr with the report, so these notes also appear in the tracking issue.
 - **n8n chart** (`n8n_chart_version`) against the highest plain `X.Y.Z` tag in
   the chart's OCI registry (`ghcr.io/n8n-io/n8n-helm-chart/n8n`).
 - **KEDA chart** (`keda_chart_version`, root and `modules/controllers`)

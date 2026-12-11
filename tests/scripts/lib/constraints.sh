@@ -1,8 +1,9 @@
 # shellcheck shell=bash
-# constraints.sh: version helpers for tests/scripts/check-version-drift.sh,
-# split into a sourceable file so tests/scripts/test-version-drift-constraints.sh
-# can exercise them offline (the drift script itself makes network calls at
-# the top level and cannot be sourced by a test). Sourced only.
+# constraints.sh: version and lookup helpers for
+# tests/scripts/check-version-drift.sh, split into a sourceable file so
+# tests/scripts/test-version-drift-constraints.sh can exercise them offline
+# (the drift script itself makes network calls at the top level and cannot be
+# sourced by a test; the test replaces curl with a stub). Sourced only.
 #
 # Same idea and exit-code contract as the sibling modules' constraints.sh
 # (n8n-io/terraform-google-n8n#40, n8n-io/terraform-aws-n8n#196), written in
@@ -193,6 +194,45 @@ latest_release() {
     | tail -n 1)"
   [[ -n "$latest" ]] || return 1
   echo "$latest"
+}
+
+# api_get <url> [curl args...]
+# Optional stdin: a curl config (e.g. an Authorization header), read via
+# -K - so a token never appears in argv. -q comes first so curl skips
+# ~/.curlrc, which could otherwise turn on redirect following or tracing. No
+# -L: a redirect is a failure, so a token is never forwarded to another host.
+# Prints the body on HTTP 200. Otherwise prints nothing on stdout (the
+# report) and the status on stderr, so an HTTP error can be told apart from a
+# failed transfer, which prints HTTP none.
+api_get() {
+  local url="$1" out status
+  shift
+  out="$(curl -q -s --max-time 30 --retry 2 "$@" -w '\n%{http_code}' "$url")" || out=""
+  status="${out##*$'\n'}"
+  if [[ "$status" != "200" ]]; then
+    echo "note: lookup of $url returned HTTP ${status:-none}" >&2
+    return 0
+  fi
+  printf '%s' "${out%$'\n'*}"
+}
+
+# github_latest_release <owner/repo>
+# Prints the latest plain X.Y.Z release tag (v stripped), or nothing on
+# failure. GH_TOKEN, else GITHUB_TOKEN, is sent as a curl config on stdin.
+github_latest_release() {
+  local token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+  local url="https://api.github.com/repos/$1/releases/latest"
+  if [[ -n "$token" ]]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$token" | api_get "$url" -K -
+  else
+    api_get "$url"
+  fi | jq -r '.tag_name // empty' 2>/dev/null | latest_release
+}
+
+# pypi_latest_release <project>
+# CI installs checkov with pip, so PyPI is the source of truth for its pin.
+pypi_latest_release() {
+  api_get "https://pypi.org/pypi/$1/json" | jq -r '.info.version // empty' 2>/dev/null | latest_release
 }
 
 # aks_release_status <pinned> <today YYYY-MM-DD>

@@ -44,7 +44,11 @@
 # in docs/versioning.md.
 #
 # Set GH_TOKEN or GITHUB_TOKEN to raise the GitHub API rate limit; the token
-# is sent only to api.github.com and never printed.
+# is sent only to api.github.com (passed to curl on stdin, so never in argv,
+# and never followed to another host) and never printed (unless the script
+# runs under bash -x). A GitHub or PyPI lookup that gets a non-200 response
+# prints its HTTP status to stderr, and one whose transfer fails prints
+# HTTP none.
 #
 # Usage:
 #   tests/scripts/check-version-drift.sh
@@ -90,19 +94,8 @@ fetch() {
   curl -sfL --max-time 30 --retry 2 "$@"
 }
 
-github_latest_release() {
-  local token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
-  if [[ -n "$token" ]]; then
-    fetch -H "Authorization: Bearer ${token}" "https://api.github.com/repos/$1/releases/latest"
-  else
-    fetch "https://api.github.com/repos/$1/releases/latest"
-  fi | jq -r '.tag_name // empty' 2>/dev/null | latest_release
-}
-
-# CI installs checkov with pip, so PyPI is the source of truth for its pin.
-pypi_latest_release() {
-  fetch "https://pypi.org/pypi/$1/json" | jq -r '.info.version // empty' 2>/dev/null | latest_release
-}
+# api_get, github_latest_release, and pypi_latest_release live in
+# lib/constraints.sh, so their token handling is tested offline.
 
 # ── Terraform providers ────────────────────────────────────────────────────
 
