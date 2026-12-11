@@ -273,6 +273,20 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
   Redis (TLS with the access key), where the check named the leader pod. Not
   yet run against an external Redis endpoint (`create_redis = false`).
 
+- `tests/scripts/check-version-drift.sh` (contributor tooling) no longer puts
+  the GitHub token on curl's command line, where other processes on the
+  machine could read it. It now passes `GH_TOKEN` (or `GITHUB_TOKEN`) on
+  curl's standard input, sends it to `api.github.com` only, and ignores
+  `~/.curlrc` and redirects for the GitHub and PyPI lookups. A non-200
+  response now prints its HTTP status to stderr, and a failed transfer
+  prints `HTTP none`, so a rate limit can be told from a network error. The
+  weekly workflow captures stderr, so these notes also appear in the
+  tracking issue. Checkov's latest version now comes from PyPI, where CI
+  installs it, instead of GitHub releases.
+  `tests/scripts/test-version-drift-constraints.sh` covers the lookups
+  against a stub `curl`. Ported from `terraform-aws-n8n` #232. No Terraform
+  input, output, or resource changes.
+
 ## [0.2.0] - 2026-11-12
 
 This release adds opt-in AKS network, identity, and Key Vault controls,

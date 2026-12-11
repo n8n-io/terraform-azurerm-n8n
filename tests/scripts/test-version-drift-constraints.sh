@@ -5,8 +5,11 @@
 # constraint_accepts (is a provider's latest release inside the repo's
 # constraint?), latest_release (which upstream version or tag is the latest
 # release?), aks_release_status (what does endoflife.date say about the
-# pinned AKS minor?), and aks_classify (is that answer DRIFT, INFO, or
-# ERROR?). No network, no Terraform. Needs bash and jq.
+# pinned AKS minor?), aks_classify (is that answer DRIFT, INFO, or
+# ERROR?), and the lookup helpers api_get, github_latest_release, and
+# pypi_latest_release (is the token kept out of curl's argv, are redirects
+# and ~/.curlrc ignored, is a non-200 status reported?) against a stub curl.
+# No network, no Terraform. Needs bash and jq.
 #
 # Usage: tests/scripts/test-version-drift-constraints.sh
 set -uo pipefail
@@ -314,6 +317,111 @@ check_records "a block comment opened and closed around the closing brace" \
       DNS-01 */ }
   }
 }'
+
+# ── lookup helpers, against a stub curl ───────────────────────────────────
+# The stub records its arguments (one per line) and its stdin (lookup()
+# supplies /dev/null when nothing is piped). It appends a newline and
+# STUB_CODE to STUB_BODY only when asked with -w '\n%{http_code}', as real
+# curl does, and exits STUB_RC. A shell function shadows the real curl for
+# every helper call below, including inside $(...).
+curl() {
+  printf '%s\n' "$@" >"$TMP/curl.argv"
+  cat >"$TMP/curl.stdin"
+  printf '%s' "${STUB_BODY:-}"
+  if argv_pair -w '\n%{http_code}'; then
+    printf '\n%s' "${STUB_CODE:-200}"
+  fi
+  return "${STUB_RC:-0}"
+}
+
+# lookup <command...>: runs it against the stub in a subshell with GH_TOKEN
+# and GITHUB_TOKEN set only from TEST_GH_TOKEN and TEST_GITHUB_TOKEN, so a
+# token in the caller's environment cannot leak in; stdout to $TMP/out,
+# stderr to $TMP/err.
+lookup() {
+  (
+    unset GH_TOKEN GITHUB_TOKEN
+    [[ -z "${TEST_GH_TOKEN:-}" ]] || export GH_TOKEN="$TEST_GH_TOKEN"
+    [[ -z "${TEST_GITHUB_TOKEN:-}" ]] || export GITHUB_TOKEN="$TEST_GITHUB_TOKEN"
+    "$@"
+  ) >"$TMP/out" 2>"$TMP/err" </dev/null
+}
+
+# expect <name> <condition>
+expect() {
+  cases=$((cases + 1))
+  eval "$2" || fail "lookup helpers: $1"
+}
+
+argv_has() { grep -qx -- "$1" "$TMP/curl.argv"; }
+
+# argv_pair <option> <value>: the option is directly followed by the value.
+# Passed through the environment, since awk -v would expand the \n in
+# '\n%{http_code}'.
+argv_pair() {
+  PAIR_OPT="$1" PAIR_VAL="$2" awk '
+    prev == ENVIRON["PAIR_OPT"] && $0 == ENVIRON["PAIR_VAL"] { found = 1 }
+    { prev = $0 }
+    END { exit !found }
+  ' "$TMP/curl.argv"
+}
+
+# no_redirect: no -L/--location*, alone or in a cluster of short options
+# such as -sL.
+no_redirect() { ! grep -qE -- '^(-[A-Za-z]*L[A-Za-z]*|--location.*)$' "$TMP/curl.argv"; }
+
+# argv_safe: -q first (curl skips ~/.curlrc only then), no redirect
+# following, and the status write-out the helper parses.
+argv_safe() {
+  [[ "$(head -1 "$TMP/curl.argv")" == "-q" ]] && no_redirect && argv_pair -w '\n%{http_code}'
+}
+
+STUB_BODY='{"ok":1}' STUB_CODE=200 lookup api_get https://example.invalid/x
+expect "api_get prints the body on HTTP 200" '[[ "$(cat "$TMP/out")" == "{\"ok\":1}" ]]'
+expect "api_get is silent on stderr on HTTP 200" '[[ ! -s "$TMP/err" ]]'
+expect "api_get passes -q first, so ~/.curlrc is ignored" '[[ "$(head -1 "$TMP/curl.argv")" == "-q" ]]'
+expect "api_get does not follow redirects" 'no_redirect'
+expect "api_get asks curl for the HTTP status" "argv_pair -w '\\n%{http_code}'"
+
+STUB_BODY='' STUB_CODE=301 lookup api_get https://example.invalid/moved
+expect "api_get prints nothing on HTTP 301" '[[ ! -s "$TMP/out" ]]'
+expect "api_get reports HTTP 301 on stderr" 'grep -qF "note: lookup of https://example.invalid/moved returned HTTP 301" "$TMP/err"'
+
+STUB_BODY='' STUB_CODE=000 STUB_RC=7 lookup api_get https://example.invalid/down
+expect "api_get prints nothing on a failed transfer" '[[ ! -s "$TMP/out" ]]'
+expect "api_get reports a failed transfer as HTTP none" 'grep -qF "returned HTTP none" "$TMP/err"'
+
+TOKEN_MARKER="tok-$$-marker"
+STUB_BODY='{"tag_name":"v1.17.3"}' TEST_GH_TOKEN="$TOKEN_MARKER" lookup github_latest_release hashicorp/terraform
+expect "github_latest_release reads tag_name" '[[ "$(cat "$TMP/out")" == "1.17.3" ]]'
+expect "the authenticated call keeps -q first, no redirects, and -w" 'argv_safe'
+expect "GH_TOKEN is not in curl argv" '! grep -qF "$TOKEN_MARKER" "$TMP/curl.argv"'
+expect "the curl config is read from stdin (-K -)" 'argv_pair -K -'
+expect "GH_TOKEN reaches curl on stdin as a header" \
+  '[[ "$(cat "$TMP/curl.stdin")" == "header = \"Authorization: Bearer $TOKEN_MARKER\"" ]]'
+expect "the token is sent to api.github.com" \
+  '[[ "$(tail -1 "$TMP/curl.argv")" == "https://api.github.com/repos/hashicorp/terraform/releases/latest" ]]'
+expect "the token is not printed" '! grep -qF "$TOKEN_MARKER" "$TMP/out" "$TMP/err"'
+
+STUB_BODY='{"tag_name":"v0.66.0"}' TEST_GITHUB_TOKEN="$TOKEN_MARKER-gh" lookup github_latest_release terraform-linters/tflint
+expect "GITHUB_TOKEN is the fallback, on stdin" 'grep -qF "Bearer $TOKEN_MARKER-gh" "$TMP/curl.stdin" && ! grep -qF "$TOKEN_MARKER" "$TMP/curl.argv"'
+
+STUB_BODY='{"tag_name":"v1.17.3"}' lookup github_latest_release hashicorp/terraform
+expect "no token: no -K and nothing on stdin" '! argv_has -K && [[ ! -s "$TMP/curl.stdin" ]] && [[ "$(cat "$TMP/out")" == "1.17.3" ]]'
+expect "the unauthenticated call keeps -q first, no redirects, and -w" 'argv_safe'
+
+STUB_BODY='{"message":"Bad credentials"}' STUB_CODE=401 lookup github_latest_release hashicorp/terraform
+expect "github_latest_release prints nothing on HTTP 401" '[[ ! -s "$TMP/out" ]]'
+expect "github_latest_release reports HTTP 401 on stderr" 'grep -qF "returned HTTP 401" "$TMP/err"'
+
+# The weekly workflow sets GH_TOKEN for every lookup, so PyPI must not get it.
+STUB_BODY='{"info":{"version":"3.4.14"}}' TEST_GH_TOKEN="$TOKEN_MARKER" lookup pypi_latest_release checkov
+expect "pypi_latest_release reads info.version" '[[ "$(cat "$TMP/out")" == "3.4.14" ]]'
+expect "pypi_latest_release keeps -q first, no redirects, and -w" 'argv_safe'
+expect "pypi_latest_release sends no curl config" '! argv_has -K && [[ ! -s "$TMP/curl.stdin" ]]'
+expect "GH_TOKEN never reaches PyPI" '! grep -qF "$TOKEN_MARKER" "$TMP/curl.argv" "$TMP/curl.stdin"'
+expect "pypi_latest_release queries PyPI" '[[ "$(tail -1 "$TMP/curl.argv")" == "https://pypi.org/pypi/checkov/json" ]]'
+unset -f curl
 
 # The repo's own root versions.tf: every provider, in file order.
 cases=$((cases + 1))

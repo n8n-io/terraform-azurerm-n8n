@@ -677,14 +677,18 @@ line for each failed lookup, then a summary. One `ERROR:` line can stand for
 several pins: a failed kedacore lookup covers both KEDA defaults. It needs
 `curl`, `jq`, and `helm`; no Azure credentials. Exit 0 means every lookup
 succeeded (drift is not a failure); exit 2 means at least one `ERROR:` line.
-Set `GH_TOKEN` to avoid the GitHub API's anonymous rate limit.
+Set `GH_TOKEN` (or `GITHUB_TOKEN`) to avoid the GitHub API's anonymous rate
+limit. The script passes it to curl on stdin, never in argv, and sends it to
+`api.github.com` only. A non-200 GitHub or PyPI response prints its HTTP
+status to stderr.
 
 ```bash
 tests/scripts/check-version-drift.sh
 ```
 
-Its provider-constraint evaluator, release-tag selection, and endoflife.date
-parsing live in `lib/constraints.sh` so they can be tested without network:
+Its provider-constraint evaluator, release-tag selection, endoflife.date
+parsing, and GitHub and PyPI lookup helpers live in `lib/constraints.sh` so
+they can be tested without network (the lookups against a stub `curl`):
 
 ```bash
 tests/scripts/test-version-drift-constraints.sh
