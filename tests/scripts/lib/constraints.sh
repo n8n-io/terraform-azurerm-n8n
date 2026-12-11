@@ -203,17 +203,21 @@ latest_release() {
 # -L: a redirect is a failure, so a token is never forwarded to another host.
 # Prints the body on HTTP 200. Otherwise prints nothing on stdout (the
 # report) and the status on stderr, so an HTTP error can be told apart from a
-# failed transfer, which prints HTTP none.
+# failed transfer, which prints HTTP none. The body goes to a temp file (-o),
+# not stdout: curl truncates an output file before each --retry, while a
+# retried body on stdout would be appended to the failed one.
 api_get() {
-  local url="$1" out status
+  local url="$1" body status
   shift
-  out="$(curl -q -s --max-time 30 --retry 2 "$@" -w '\n%{http_code}' "$url")" || out=""
-  status="${out##*$'\n'}"
+  body="$(mktemp)" || return 0
+  status="$(curl -q -s --max-time 30 --retry 2 "$@" -o "$body" -w '%{http_code}' "$url")" || status=""
   if [[ "$status" != "200" ]]; then
+    [[ "$status" == "000" ]] && status=""
     echo "note: lookup of $url returned HTTP ${status:-none}" >&2
-    return 0
+  else
+    cat "$body"
   fi
-  printf '%s' "${out%$'\n'*}"
+  rm -f "$body"
 }
 
 # github_latest_release <owner/repo>

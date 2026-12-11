@@ -320,16 +320,21 @@ check_records "a block comment opened and closed around the closing brace" \
 
 # ── lookup helpers, against a stub curl ───────────────────────────────────
 # The stub records its arguments (one per line) and its stdin (lookup()
-# supplies /dev/null when nothing is piped). It appends a newline and
-# STUB_CODE to STUB_BODY only when asked with -w '\n%{http_code}', as real
-# curl does, and exits STUB_RC. A shell function shadows the real curl for
-# every helper call below, including inside $(...).
+# supplies /dev/null when nothing is piped). Like real curl, it writes
+# STUB_BODY to the -o file (stdout without one) and prints STUB_CODE only when
+# asked with -w '%{http_code}', then exits STUB_RC. A shell function shadows
+# the real curl for every helper call below, including inside $(...).
 curl() {
+  local out=/dev/stdout prev=""
+  for arg in "$@"; do
+    [[ "$prev" == "-o" ]] && out="$arg"
+    prev="$arg"
+  done
   printf '%s\n' "$@" >"$TMP/curl.argv"
   cat >"$TMP/curl.stdin"
-  printf '%s' "${STUB_BODY:-}"
-  if argv_pair -w '\n%{http_code}'; then
-    printf '\n%s' "${STUB_CODE:-200}"
+  printf '%s' "${STUB_BODY:-}" >"$out"
+  if argv_pair -w '%{http_code}'; then
+    printf '%s' "${STUB_CODE:-200}"
   fi
   return "${STUB_RC:-0}"
 }
@@ -356,8 +361,7 @@ expect() {
 argv_has() { grep -qx -- "$1" "$TMP/curl.argv"; }
 
 # argv_pair <option> <value>: the option is directly followed by the value.
-# Passed through the environment, since awk -v would expand the \n in
-# '\n%{http_code}'.
+# Passed through the environment, so awk -v cannot expand escapes in it.
 argv_pair() {
   PAIR_OPT="$1" PAIR_VAL="$2" awk '
     prev == ENVIRON["PAIR_OPT"] && $0 == ENVIRON["PAIR_VAL"] { found = 1 }
@@ -371,9 +375,10 @@ argv_pair() {
 no_redirect() { ! grep -qE -- '^(-[A-Za-z]*L[A-Za-z]*|--location.*)$' "$TMP/curl.argv"; }
 
 # argv_safe: -q first (curl skips ~/.curlrc only then), no redirect
-# following, and the status write-out the helper parses.
+# following, the body written to a file, and the status write-out the helper
+# parses.
 argv_safe() {
-  [[ "$(head -1 "$TMP/curl.argv")" == "-q" ]] && no_redirect && argv_pair -w '\n%{http_code}'
+  [[ "$(head -1 "$TMP/curl.argv")" == "-q" ]] && no_redirect && argv_has -o && argv_pair -w '%{http_code}'
 }
 
 STUB_BODY='{"ok":1}' STUB_CODE=200 lookup api_get https://example.invalid/x
@@ -381,7 +386,8 @@ expect "api_get prints the body on HTTP 200" '[[ "$(cat "$TMP/out")" == "{\"ok\"
 expect "api_get is silent on stderr on HTTP 200" '[[ ! -s "$TMP/err" ]]'
 expect "api_get passes -q first, so ~/.curlrc is ignored" '[[ "$(head -1 "$TMP/curl.argv")" == "-q" ]]'
 expect "api_get does not follow redirects" 'no_redirect'
-expect "api_get asks curl for the HTTP status" "argv_pair -w '\\n%{http_code}'"
+expect "api_get asks curl for the HTTP status" "argv_pair -w '%{http_code}'"
+expect "api_get writes the body to a file, so a --retry cannot append to it" 'argv_has -o'
 
 STUB_BODY='' STUB_CODE=301 lookup api_get https://example.invalid/moved
 expect "api_get prints nothing on HTTP 301" '[[ ! -s "$TMP/out" ]]'
