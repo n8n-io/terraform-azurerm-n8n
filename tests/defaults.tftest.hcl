@@ -3652,6 +3652,11 @@ run "managed_postgres_resources_in_plan" {
   }
 
   assert {
+    condition     = azurerm_postgresql_flexible_server.n8n[0].version == "18"
+    error_message = "Managed PostgreSQL Flexible Server must default to PostgreSQL 18 (issue #103: n8n 3.x warns on 16; matches terraform-aws-n8n)."
+  }
+
+  assert {
     condition     = azurerm_postgresql_flexible_server.n8n[0].auto_grow_enabled == var.pg_storage_auto_grow_enabled
     error_message = "Managed PostgreSQL Flexible Server auto_grow_enabled must equal var.pg_storage_auto_grow_enabled (default false)."
   }

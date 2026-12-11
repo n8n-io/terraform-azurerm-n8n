@@ -51,7 +51,7 @@ Usage (from the root you will apply, e.g. examples/small):
     --system-vm-size SKU        aks_system_node_vm_size   (root default null: falls back to --vm-size)
     --system-node-count-max N   aks_system_node_count_max (root default null: falls back to --node-count-max)
     --zones 1,2,3        aks_availability_zones    (root default 1,2,3; pass '' for a zone-less region)
-    --pg-version N       pg_version                (root default 16)
+    --pg-version N       pg_version                (root default 18)
     --pg-sku SKU         pg_sku_name               (root default GP_Standard_D2s_v3)
     --redis-sku SKU      redis_sku_name            (root default Balanced_B1)
     --probe-redis        actually create+delete a Managed Redis cluster
@@ -420,7 +420,7 @@ if [[ -z $region ]]; then
   [[ -n $redis_sku ]] || redis_sku=$(res azurerm_managed_redis sku_name)
   source="terraform plan of $dir"
 else
-  : "${pg_version:=16}" "${pg_sku:=GP_Standard_D2s_v3}" "${redis_sku:=Balanced_B1}"
+  : "${pg_version:=18}" "${pg_sku:=GP_Standard_D2s_v3}" "${redis_sku:=Balanced_B1}"
   # The root defaults (aks_node_vm_size = Standard_D4s_v4, aks_node_count_max
   # = 6, system overrides null) for one cluster, with the flags on top.
   pools=$(printf '%s\n' "system Standard_D4s_v4 6 1,2,3" "user Standard_D4s_v4 6 1,2,3" | apply_overrides)

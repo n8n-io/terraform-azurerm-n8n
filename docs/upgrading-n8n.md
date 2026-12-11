@@ -70,6 +70,46 @@ through `check.n8n_image_version_is_known`, still renders `WEBHOOK_URL`
 next to `N8N_WEBHOOK_URL`, and fails when `n8n_worker_pools` is set. Pin
 the tag there.
 
+## Moving to the PostgreSQL 18 default
+
+`pg_version` now defaults to `"18"` (it was `"16"`;
+[#103](https://github.com/n8n-io/terraform-azurerm-n8n/issues/103)). n8n
+3.x logs `Postgres 16 is outside the supported range` on every pod while it
+runs on 16. Raising the version is not a replacement: Azure runs an
+in-place major version upgrade that stops the server and cannot be rolled
+back except by a point-in-time restore to a new server.
+
+What the next apply does depends on who owns the server:
+
+| Server | Affected | To stay on 16 |
+| --- | --- | --- |
+| Module-managed (`create_database = true`), including copies of every example except the two in the next row | Only if `pg_version` is not set. An existing pin stays in effect. | Set `pg_version = "16"` inside the `module "n8n"` block. The examples declare no `pg_version` root variable, so setting it in `terraform.tfvars` has no effect. |
+| Example-owned server in a copy of `examples/large` or `examples/customer-managed-everything` (`create_database = false`) | Only if you take the updated example code, where that server's `version` moved from `"16"` to `"18"`. Upgrading the module alone does not change your copy. | Keep `version = "16"` on that resource. |
+| Any other external server (`create_database = false`) | No | Nothing to do. `pg_version` is ignored there. |
+
+1. To keep the server on 16, apply the pin from the table in the same change
+   that upgrades the module. Then run `terraform plan` and confirm it shows
+   no `version` change on any `azurerm_postgresql_flexible_server` before
+   you apply.
+2. To upgrade, plan a maintenance window and read Azure's
+   [major version upgrade prerequisites](https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-major-version-upgrade).
+   With zone-redundant high availability (`pg_enable_high_availability =
+   true`, or `examples/large`), Azure turns high availability off for the
+   upgrade and back on afterwards with a new standby server. Before you
+   apply, check that the standby zone has capacity and that network
+   security group rules allow the standby traffic Azure's guide lists.
+3. Take a `pg_dump` and back up the n8n encryption key. Then raise
+   `pg_version` (or the example-owned server's `version`) to `"17"` or
+   `"18"` and `terraform apply`. n8n is unavailable while the server is
+   stopped.
+4. After the apply, confirm high availability is healthy again. If it
+   stayed off, correct the network rules and turn it back on before you
+   call the upgrade complete.
+
+Pinning 16 only prevents the upgrade. It is not a rollback: after a
+successful upgrade, setting the version back to 16 plans a replacement
+with an empty server. Stop if a plan shows the server being replaced.
+
 ## Moving from KEDA chart 2.15.0 to 2.21.0
 
 The default `keda_chart_version` (root module and `modules/controllers`)

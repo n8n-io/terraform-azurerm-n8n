@@ -523,12 +523,30 @@ az postgres flexible-server parameter show \
   --name azure.extensions
 
 # 2. From an in-cluster debug pod, retry CREATE EXTENSION.
-kubectl run -it --rm dnsdebug --image=postgres:16 --restart=Never -- \
+kubectl run -it --rm dnsdebug --image=postgres:18 --restart=Never -- \
   /bin/sh -c "psql 'host=<server>.postgres.database.azure.com sslmode=require user=n8n dbname=n8n' \
                 -c 'CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\";'"
 ```
 
 If step 1 returns `UUID-OSSP` but step 2 still fails, the parameter change has not propagated — wait 1–2 minutes and retry. If the allowlist is empty, re-run `terraform apply` to reconcile `azurerm_postgresql_flexible_server_configuration.uuid_ossp`.
+
+## n8n logs `Postgres 16 is outside the supported range`
+
+**Symptom**
+
+Every n8n pod logs, at startup:
+
+```text
+Postgres 16 is outside the supported range and receives compatibility support only. Upgrade to Postgres 17 or newer.
+```
+
+**Root cause**
+
+n8n 3.x (the default since chart `2.0.0`) supports PostgreSQL 17 and newer. The server still runs PostgreSQL 16, either because the deployment was created on this module's earlier `pg_version = "16"` default and pins it, or because an external server (`create_database = false`) runs 16. n8n keeps working; the warning is advisory.
+
+**Resolution**
+
+Upgrade the server to 17 or newer. For a module-managed server, raise `pg_version` after reading [Moving to the PostgreSQL 18 default](./upgrading-n8n.md#moving-to-the-postgresql-18-default): Azure runs an in-place major version upgrade with downtime, which can only be undone by a point-in-time restore to a new server. For an external server, upgrade it with your own tooling.
 
 ## `terraform apply`: n8n UI hangs on "n8n is starting up"
 

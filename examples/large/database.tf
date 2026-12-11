@@ -29,7 +29,7 @@ resource "azurerm_postgresql_flexible_server" "n8n" {
   resource_group_name = azurerm_resource_group.n8n.name
   location            = var.location
 
-  version  = "16"
+  version  = "18"
   sku_name = local.tier.postgres_sku_name
 
   storage_mb                   = local.tier.postgres_storage_mb

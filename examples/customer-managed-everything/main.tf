@@ -196,7 +196,7 @@ resource "azurerm_postgresql_flexible_server" "existing" {
   resource_group_name = azurerm_resource_group.n8n.name
   location            = azurerm_resource_group.n8n.location
 
-  version  = "16"
+  version  = "18"
   sku_name = "GP_Standard_D2s_v3"
 
   storage_mb = 32768
