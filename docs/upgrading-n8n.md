@@ -603,15 +603,16 @@ and `postgres_admin_password`.
    database on it included, but you copy back only the n8n database:
    anything else on the module-managed server keeps its current state.
    Then, from a throwaway pod in the cluster (`pg_version` is the module
-   input, `16` by default; `pg_admin_username` and the database name are
-   both `n8n` by default), empty the n8n database and load the restored
-   copy into it. This took under a minute for a small database:
+   input, `16` by default; `<pg_admin_username>` is that input, `n8n` by
+   default; the module-managed database is always `n8n`), empty the n8n
+   database and load the restored copy into it. This took under a minute
+   for a small database:
 
    ```bash
    kubectl -n "$NS" run pg-rollback --rm -i --restart=Never \
      --image=postgres:<pg_version> \
      --env=PGPASSWORD="$(terraform output -raw postgres_password)" \
-     --env=PGUSER=n8n --env=PGSSLMODE=require --env=DB=n8n \
+     --env=PGUSER=<pg_admin_username> --env=PGSSLMODE=require --env=DB=n8n \
      --env=LIVE="$(terraform output -raw postgres_fqdn)" \
      --env=RESTORED="$(az postgres flexible-server show -g "$RG" -n "$SERVER-rollback" \
        --query fullyQualifiedDomainName -o tsv)" \
@@ -636,13 +637,19 @@ and `postgres_admin_password`.
    with `kubectl cp`; do not stream a binary dump through `kubectl run`
    stdin or stdout, which can fall back to log streaming and corrupt it.
    The same commands work for an external PostgreSQL server
-   (`create_database = false`) that the cluster can reach: point `LIVE`,
-   `PGUSER`, and `DB` at it.
+   (`create_database = false`) that the cluster can reach. Point `LIVE`,
+   `PGUSER`, and `DB` at it (`postgres_external_host`,
+   `postgres_external_username`, `postgres_external_database`), and add
+   `--env=PGPORT=<postgres_external_port>` and
+   `--env=PGSSLMODE=<postgres_external_ssl_mode>` in place of `require`.
+   For `verify-ca` or `verify-full`, also copy the CA bundle into the pod
+   (`kubectl cp ca.pem pg-tools:/tmp/ca.pem`) and add
+   `--env=PGSSLROOTCERT=/tmp/ca.pem`.
 
    ```bash
    kubectl -n "$NS" run pg-tools --restart=Never --image=postgres:<pg_version> \
      --env=PGPASSWORD="$(terraform output -raw postgres_password)" \
-     --env=PGUSER=n8n --env=PGSSLMODE=require --env=DB=n8n \
+     --env=PGUSER=<pg_admin_username> --env=PGSSLMODE=require --env=DB=n8n \
      --env=LIVE="$(terraform output -raw postgres_fqdn)" \
      --command -- sleep infinity
    kubectl -n "$NS" wait --for=condition=Ready pod/pg-tools --timeout=2m
