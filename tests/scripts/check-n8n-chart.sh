@@ -923,6 +923,12 @@ render "$tmp/production-limit-values.json" production-limit deployment-worker
 render_configmaps "$tmp/production-limit-values.json" production-limit
 jq -e '.data.N8N_CONCURRENCY_PRODUCTION_LIMIT == "50"' "$tmp/production-limit-configmap-worker.json" >/dev/null \
   || { echo "FAIL: n8n_execution_concurrency_limit=50 must render N8N_CONCURRENCY_PRODUCTION_LIMIT=50 in the worker ConfigMap" >&2; exit 1; }
+for component in shared main webhookProcessor taskRunner; do
+  f="$tmp/production-limit-configmap-${component}.json"
+  [[ -f "$f" ]] || continue
+  jq -e '.data | has("N8N_CONCURRENCY_PRODUCTION_LIMIT") | not' "$f" >/dev/null \
+    || { echo "FAIL: n8n_execution_concurrency_limit=50 is worker-only and must not render N8N_CONCURRENCY_PRODUCTION_LIMIT in the ${component} ConfigMap" >&2; exit 1; }
+done
 jq -e '[.spec.template.spec.containers[] | select(.name == "n8n-worker") | .args[] | select(startswith("--concurrency"))] | length == 0' \
   "$tmp/production-limit-deployment-worker.json" >/dev/null \
   || { echo "FAIL: n8n_execution_concurrency_limit=50 must render no --concurrency flag on the worker" >&2; exit 1; }

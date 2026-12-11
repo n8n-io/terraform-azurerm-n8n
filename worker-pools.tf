@@ -89,7 +89,8 @@ locals {
 
       # Falls back to n8n_worker_concurrency. Both null renders no
       # --concurrency flag, so n8n takes the pool's concurrency from
-      # N8N_CONCURRENCY_PRODUCTION_LIMIT (n8n_execution_concurrency_limit).
+      # N8N_CONCURRENCY_PRODUCTION_LIMIT when n8n_execution_concurrency_limit
+      # is not -1, and from its own default of 10 otherwise.
       concurrency = p.concurrency != null ? p.concurrency : var.n8n_worker_concurrency
       # [verify] extraEnv here follows the preview/worker-pools chart branch
       # (1.11.0-preview.workerpools.1), not chart 2.0: queueMode.workerGroups
