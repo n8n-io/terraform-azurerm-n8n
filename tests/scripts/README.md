@@ -442,18 +442,15 @@ The worker `ScaledObject` has two Redis list triggers, `bull:jobs:wait` and
 
 Chart 2.0 changed `queueMode.workerConcurrency`'s default to `null`
 (previously non-null) and checks it against `N8N_CONCURRENCY_PRODUCTION_LIMIT`
-in `env.worker`/`env.shared` at render time, not against the chart's older
-`executions.concurrency.productionLimit`, which is retired in the stable
-chart (it only existed on the `2.0.0-rc.1` tree). This module never sets
-`queueMode.workerConcurrency`, so the two never collide; each worker's
-concurrency comes entirely from `N8N_CONCURRENCY_PRODUCTION_LIMIT`, i.e.
-`n8n_execution_concurrency_limit`, whose default is **100**, not the
-chart's former `workerConcurrency` default of 10. With the module's other
-defaults — `n8n_worker_keda_min_replicas = 1` (the floor) and
-`n8n_worker_keda_jobs_per_replica = 5` — the cluster runs `1 × 100 = 100`
-jobs concurrently, so the wait queue barely builds and the **active**
-trigger is the one that fires: it asks for more workers as soon as more
-than `1 × 5 = 5` jobs are active at a poll.
+in `env.worker`/`env.shared` at render time; the module refuses to set both.
+A worker runs `n8n_worker_concurrency` jobs at once when that is set,
+otherwise `n8n_execution_concurrency_limit` when it is not `-1`, or n8n's
+own default of 10 when both are unset. With the module defaults (both
+unset), `n8n_worker_keda_min_replicas = 1` (the floor), and
+`n8n_worker_keda_jobs_per_replica = 5`, the 40 seed jobs leave 10 active and
+30 waiting, so both triggers ask for more workers: more than `1 × 5 = 5`
+jobs on either list at a poll scales up. A higher limit leaves fewer jobs
+waiting, so then the active trigger is the one that fires.
 
 The defaults (`LOAD_SEED_JOBS=40`, `LOAD_JOB_DURATION_SECS=15`) aim to keep
 well above 5 jobs active across KEDA's 15-second polling interval. They are

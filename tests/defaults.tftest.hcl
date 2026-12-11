@@ -5989,7 +5989,7 @@ run "runtime_controls_defaults_render_in_helm_values" {
       var.n8n_worker_concurrency == null &&
       var.n8n_execution_timeout == 7200 &&
       var.n8n_execution_timeout_max == 7200 &&
-      var.n8n_execution_concurrency_limit == 100 &&
+      var.n8n_execution_concurrency_limit == -1 &&
       var.n8n_pruning_max_age == 336 &&
       var.n8n_pruning_max_count == 10000
     )
@@ -6002,7 +6002,7 @@ run "runtime_controls_defaults_render_in_helm_values" {
       !contains(keys(yamldecode(helm_release.n8n[0].values[0]).executions), "concurrency") &&
       yamldecode(helm_release.n8n[0].values[0]).executions.timeout == 7200 &&
       yamldecode(helm_release.n8n[0].values[0]).executions.timeoutMax == 7200 &&
-      yamldecode(helm_release.n8n[0].values[0]).env.worker.N8N_CONCURRENCY_PRODUCTION_LIMIT == "100" &&
+      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).env.worker), "N8N_CONCURRENCY_PRODUCTION_LIMIT") &&
       yamldecode(helm_release.n8n[0].values[0]).executions.pruning.enabled &&
       yamldecode(helm_release.n8n[0].values[0]).executions.pruning.maxAge == 336 &&
       yamldecode(helm_release.n8n[0].values[0]).executions.pruning.maxCount == 10000 &&
@@ -6571,6 +6571,7 @@ run "runtime_control_overrides_render_in_helm_values" {
     n8n_execution_timeout                   = -1
     n8n_execution_timeout_max               = 14400
     n8n_execution_concurrency_limit         = -1
+    n8n_worker_concurrency                  = 8
     n8n_pruning_max_age                     = 24
     n8n_pruning_max_count                   = 0
     n8n_termination_grace_period            = 120
@@ -6603,12 +6604,12 @@ run "runtime_control_overrides_render_in_helm_values" {
   assert {
     condition = (
       yamldecode(helm_release.n8n[0].values[0]).config.timezone == "Europe/Berlin" &&
-      !contains(keys(yamldecode(helm_release.n8n[0].values[0]).queueMode), "workerConcurrency") &&
+      yamldecode(helm_release.n8n[0].values[0]).queueMode.workerConcurrency == 8 &&
       yamldecode(helm_release.n8n[0].values[0]).executions.timeout == -1 &&
       !contains(keys(yamldecode(helm_release.n8n[0].values[0]).env.worker), "N8N_CONCURRENCY_PRODUCTION_LIMIT") &&
       yamldecode(helm_release.n8n[0].values[0]).executions.pruning.maxCount == 0
     )
-    error_message = "Runtime overrides must flow through chart-native timezone, execution, and pruning values; queueMode.workerConcurrency must never render (removed tombstone), and n8n_execution_concurrency_limit = -1 must omit N8N_CONCURRENCY_PRODUCTION_LIMIT from env.worker entirely."
+    error_message = "Runtime overrides must flow through chart-native timezone, execution, and pruning values; n8n_worker_concurrency must render as queueMode.workerConcurrency, and n8n_execution_concurrency_limit = -1 must omit N8N_CONCURRENCY_PRODUCTION_LIMIT from env.worker entirely."
   }
 
   assert {
@@ -6752,18 +6753,66 @@ run "rejects_runtime_values_outside_supported_ranges" {
   ]
 }
 
-# Tombstone for the input removed after 0.1.0 (chart 2.0 dropped
-# queueMode.workerConcurrency). Any non-null value, including the old
-# default of 10, must fail with the migration message rather than be
-# silently ignored.
-run "rejects_removed_worker_concurrency" {
+# Chart 2.0 fails its render when a worker gets both queueMode.workerConcurrency
+# and N8N_CONCURRENCY_PRODUCTION_LIMIT, so an explicit worker concurrency with
+# a production limit must fail at plan time.
+run "rejects_worker_concurrency_with_a_production_limit" {
+  command = plan
+
+  variables {
+    n8n_worker_concurrency          = 10
+    n8n_execution_concurrency_limit = 100
+  }
+
+  expect_failures = [var.n8n_execution_concurrency_limit]
+}
+
+# The default limit (-1) lets n8n_worker_concurrency stand alone.
+run "worker_concurrency_alone_needs_no_limit_change" {
   command = plan
 
   variables {
     n8n_worker_concurrency = 10
   }
 
+  assert {
+    condition     = var.n8n_execution_concurrency_limit == -1
+    error_message = "n8n_worker_concurrency must plan with the default n8n_execution_concurrency_limit."
+  }
+}
+
+run "rejects_invalid_worker_concurrency" {
+  command = plan
+
+  variables {
+    n8n_worker_concurrency = 0
+  }
+
   expect_failures = [var.n8n_worker_concurrency]
+}
+
+run "rejects_fractional_worker_concurrency" {
+  command = plan
+
+  variables {
+    n8n_worker_concurrency = 2.5
+  }
+
+  expect_failures = [var.n8n_worker_concurrency]
+}
+
+# nullable = false: an explicit null falls back to the default (-1).
+run "execution_concurrency_limit_null_falls_back_to_default" {
+  command = plan
+
+  variables {
+    n8n_execution_concurrency_limit = null
+  }
+
+  assert {
+    condition     = var.n8n_execution_concurrency_limit == -1
+    error_message = "An explicit null n8n_execution_concurrency_limit must fall back to -1."
+  }
 }
 
 run "rejects_fractional_runtime_counts_and_durations" {
@@ -7345,8 +7394,8 @@ run "worker_extra_env_omitted_by_default" {
     }
   }
   assert {
-    condition     = yamldecode(helm_release.n8n[0].values[0]).env.worker == { N8N_CONCURRENCY_PRODUCTION_LIMIT = "100" }
-    error_message = "env.worker must render only N8N_CONCURRENCY_PRODUCTION_LIMIT (from the n8n_execution_concurrency_limit default, 100) when n8n_worker_extra_env is empty (the default)."
+    condition     = yamldecode(helm_release.n8n[0].values[0]).env.worker == {}
+    error_message = "env.worker must be empty when n8n_worker_extra_env is empty and n8n_execution_concurrency_limit keeps its -1 default."
   }
 }
 
@@ -13183,14 +13232,12 @@ run "worker_pools_map_each_pool_to_its_own_queue" {
   }
 }
 
-# Every per-pool resource sizing attribute is optional and falls back to the
+# Every per-pool sizing attribute is optional and falls back to the
 # module-wide worker setting. A pool that overrides nothing must be sized
 # exactly like the chart's own workers, or the pools quietly get different
-# resources than the deployment they sit beside. Concurrency is the one
-# exception: chart 2.0 dropped queueMode.workerConcurrency, so a pool that
-# does not set its own concurrency renders no --concurrency flag at all
-# (n8n_worker_concurrency, the former module-wide fallback, is a removed
-# tombstone), same as the default worker.
+# resources than the deployment they sit beside. With n8n_worker_concurrency
+# null (default), a pool without its own concurrency renders no
+# --concurrency flag, same as the default worker.
 run "worker_pools_inherit_module_wide_worker_sizing" {
   command = plan
 
@@ -13211,6 +13258,28 @@ run "worker_pools_inherit_module_wide_worker_sizing" {
       local.n8n_worker_groups[0].resources.limits.memory == var.n8n_worker_memory_limit
     )
     error_message = "a pool that overrides no sizing must render no --concurrency flag and inherit the module-wide n8n_worker_* resources"
+  }
+}
+
+run "worker_pools_inherit_module_wide_worker_concurrency" {
+  command = plan
+
+  variables {
+    n8n_chart_version               = "2.0.0-preview.workerpools.1"
+    n8n_image_tag                   = "3.4.1"
+    aks_node_count_max              = 20
+    n8n_worker_concurrency          = 6
+    n8n_execution_concurrency_limit = -1
+
+    n8n_worker_pools = [{ name = "gpu" }, { name = "sec", concurrency = 2 }]
+  }
+
+  assert {
+    condition = (
+      local.n8n_worker_groups[0].concurrency == 6 &&
+      local.n8n_worker_groups[1].concurrency == 2
+    )
+    error_message = "a pool without its own concurrency must inherit n8n_worker_concurrency; a pool override must win"
   }
 }
 

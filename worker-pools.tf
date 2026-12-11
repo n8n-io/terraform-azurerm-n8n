@@ -87,13 +87,11 @@ locals {
       name     = p.name
       poolName = p.name
 
-      # No module-wide fallback any more: n8n_worker_concurrency is a removed
-      # tombstone (variables.tf), and the module never sets
-      # queueMode.workerConcurrency for the default worker either. Null
-      # renders no --concurrency flag for this pool, so n8n takes the pool's
-      # concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT
-      # (n8n_execution_concurrency_limit), same as the default worker.
-      concurrency = p.concurrency
+      # Falls back to n8n_worker_concurrency. Both null renders no
+      # --concurrency flag, so n8n takes the pool's concurrency from
+      # N8N_CONCURRENCY_PRODUCTION_LIMIT when n8n_execution_concurrency_limit
+      # is not -1, and from its own default of 10 otherwise.
+      concurrency = p.concurrency != null ? p.concurrency : var.n8n_worker_concurrency
       # [verify] extraEnv here follows the preview/worker-pools chart branch
       # (1.11.0-preview.workerpools.1), not chart 2.0: queueMode.workerGroups
       # does not exist in the chart-2.0-restructuring branch this module

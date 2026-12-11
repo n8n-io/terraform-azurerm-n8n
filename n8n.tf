@@ -353,13 +353,11 @@ locals {
       {
         enabled            = true
         workerReplicaCount = var.n8n_worker_keda_min_replicas
-        # queueMode.workerConcurrency is deliberately never set.
-        # n8n_worker_concurrency (the former way to set it) is a removed
-        # tombstone (variables.tf): n8n takes a worker's concurrency from
-        # N8N_CONCURRENCY_PRODUCTION_LIMIT (env.worker, local.n8n_env_worker
-        # below) over the --concurrency flag anyway, so
-        # n8n_execution_concurrency_limit is the one input governing it now.
       },
+      # Only when set: chart 2.0 rejects workerConcurrency together with
+      # N8N_CONCURRENCY_PRODUCTION_LIMIT, which n8n_execution_concurrency_limit's
+      # validation keeps apart (-1 omits the env entry).
+      var.n8n_worker_concurrency != null ? { workerConcurrency = var.n8n_worker_concurrency } : {},
       # One additional worker Deployment and ScaledObject per pool. Omitted
       # entirely on the default path. See worker-pools.tf.
       length(local.n8n_worker_groups) > 0 ? { workerGroups = local.n8n_worker_groups } : {},
