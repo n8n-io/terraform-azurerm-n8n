@@ -591,33 +591,42 @@ restore removed, and binary data that n8n 3.x wrote stays in the container.
 Expect to lose the work done between the restore point and step 1.
 
 A live test on AKS ran an earlier version of these steps, from this
-module's chart `2.0.0` release (n8n `3.4.1`) back to `0.2.0` (chart `1.16.0`, n8n `2.43.5`) on
-`examples/small`, and n8n 2.x came back with the data from the restore
-point. A second run covered the `pg_dump` file path, a failed step 3 apply,
-and `n8n_worker_keda_pause = true`. The commands below use the `namespace`
-and `postgres_fqdn` outputs of the bundled examples
-(`examples/split-ingress` has no `postgres_fqdn` output; use the server's
-FQDN there). A root that calls the module directly exposes them as
-`n8n_namespace` and `postgres_fqdn`. This runbook does not apply to
-`examples/infrastructure-only`, where Terraform does not own the n8n
-release.
+module's chart `2.0.0` release (n8n `3.4.1`) back to `0.2.0` (chart
+`1.16.0`, n8n `2.43.5`) on `examples/small`, and n8n 2.x came back with
+the data from the restore point. A second run covered the `pg_dump` file
+path, a failed step 3 apply, and `n8n_worker_keda_pause = true`. The
+commands below read the namespace, the password, and the server FQDN
+into shell variables once, in "Before you start", so they work for the
+bundled examples and for a root that calls the module directly. This
+runbook does not apply to `examples/infrastructure-only`, where
+Terraform does not own the n8n release.
 
 **Before you start:**
 
 - Check that `kubectl` points at the cluster that runs this deployment
-  (`kubectl config current-context`), and set the namespace:
+  (`kubectl config current-context`), and set the namespace and the
+  server FQDN. The bundled examples output them as `namespace` and
+  `postgres_fqdn`; a root that calls the module directly outputs
+  `n8n_namespace` and `postgres_fqdn`. `examples/split-ingress` has no
+  `postgres_fqdn` output: set `LIVE_FQDN` to the server's FQDN instead
+  (`az postgres flexible-server show -g <resource group> -n <server name>
+  --query fullyQualifiedDomainName -o tsv`).
 
   ```bash
-  NS=$(terraform output -raw namespace)
+  NS=$(terraform output -raw namespace)            # or n8n_namespace
+  LIVE_FQDN=$(terraform output -raw postgres_fqdn)
   ```
 
-- Read the PostgreSQL password from the module's `n8n-db-secret` Secret.
-  With `postgres_password_secret_ref`, which `postgres_password_write_only
-  = true` requires, read the Secret and key it names instead:
+- Read the PostgreSQL password from the Secret n8n uses. By default that
+  is the module's `n8n-db-secret`, key `password`. With
+  `postgres_password_secret_ref`, which `postgres_password_write_only =
+  true` requires, set `PG_SECRET` and `PG_KEY` to its `name` and `key`
+  instead:
 
   ```bash
-  PGPASS=$(kubectl -n "$NS" get secret n8n-db-secret \
-    -o jsonpath='{.data.password}' | base64 -d)
+  PG_SECRET=n8n-db-secret; PG_KEY=password
+  PGPASS=$(kubectl -n "$NS" get secret "$PG_SECRET" \
+    -o jsonpath="{.data.$PG_KEY}" | base64 -d)
   ```
 
 - If you set `n8n_encryption_key_secret_ref`, check that your Secret still
@@ -627,7 +636,8 @@ release.
   Chart `1.x` reads all four through non-optional references. Without
   them, the step 3 pods stay in `CreateContainerConfigError` and `0.2.x`
   rolls the release back. When the rollback target is chart 2.0, n8n 3.x
-  migrates the restored database again. This command lists the key names without the values:
+  migrates the restored database again. This command lists the key names
+  without the values:
 
   ```bash
   kubectl -n "$NS" get secret <secret name> \
@@ -707,7 +717,7 @@ release.
      --env=PGPASSWORD="$PGPASS" \
      --env=PGUSER=<pg_admin_username> --env=PGSSLMODE=require --env=DB=n8n \
      --env=EXPECTED='<newest migration you wrote down>' \
-     --env=LIVE="$(terraform output -raw postgres_fqdn)" \
+     --env=LIVE="$LIVE_FQDN" \
      --env=RESTORED="$(az postgres flexible-server show -g "$RG" -n "$SERVER-rollback" \
        --query fullyQualifiedDomainName -o tsv)" \
      --command -- bash -ec '
@@ -795,7 +805,7 @@ release.
    kubectl -n "$NS" run pg-tools --restart=Never --image=postgres:<pg_version> \
      --env=PGPASSWORD="$PGPASS" \
      --env=PGUSER=<pg_admin_username> --env=PGSSLMODE=require --env=DB=n8n \
-     --env=LIVE="$(terraform output -raw postgres_fqdn)" \
+     --env=LIVE="$LIVE_FQDN" \
      --command -- sleep infinity
    kubectl -n "$NS" wait --for=condition=Ready pod/pg-tools --timeout=2m
    kubectl -n "$NS" cp n8n-pre-upgrade.dump pg-tools:/tmp/n8n.dump
@@ -1107,10 +1117,11 @@ reversible migration or restore the pre-upgrade database. Check release
 notes for irreversible migrations. Then restore the previous chart,
 application, and task-runner tags and apply. See n8n's
 [reverting an upgrade](https://docs.n8n.io/deploy/host-n8n/install-options/install-with-npm/#reverting-an-upgrade)
-guidance. To stop n8n so nothing starts again during the restore (pause
-KEDA first, scale every Deployment to 0, resume afterwards), follow the
-steps in [Rolling back to n8n 2.x](#rolling-back-to-n8n-2x); they apply to
-any database restore, not only the n8n 3.0 one.
+guidance. To stop n8n so nothing starts again during the restore, and
+start it afterwards, follow step 1 (stop all n8n pods) and step 4 (resume
+the workers) of [Rolling back to n8n 2.x](#rolling-back-to-n8n-2x). Those
+two steps apply to any database restore. The restore and apply steps
+there are specific to the n8n 3.0 rollback.
 
 With the default `n8n_helm_atomic = false`, a failed upgrade leaves the
 release `failed` rather than rolling back on its own: fix the cause and
