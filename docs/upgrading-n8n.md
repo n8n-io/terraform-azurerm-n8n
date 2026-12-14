@@ -677,7 +677,7 @@ release.
 
    Create the temporary server at the time you wrote down before the
    upgrade, in the same delegated subnet and private DNS zone so pods in
-   the cluster can reach it. The restore took about 6 minutes in testing.
+   the cluster can reach it. The restore took 6 to 8 minutes in testing.
 
    ```bash
    RG=<resource group of the server>; SERVER=<server name>
@@ -743,7 +743,9 @@ release.
    stops before it changes the live database. For a large database, check that the node has enough free
    ephemeral storage for the dump. If the script fails after the
    `DROP OWNED BY` line, run this step again: the temporary server still
-   holds the restored copy.
+   holds the restored copy. `kubectl run` can print `couldn't attach to
+   pod ... falling back to streaming logs`. That is harmless here: the
+   script's output and exit code stay correct.
 
    `DROP OWNED BY` removes every object the login role owns in the n8n
    database, including the tables n8n 3.x added, which a plain restore
@@ -759,7 +761,9 @@ release.
    privileges yourself, note them first and grant them again afterwards.
    The password is visible in the pod spec while the pod runs. Delete the
    temporary server once step 5 passes:
-   `az postgres flexible-server delete -g "$RG" -n "$SERVER-rollback"`.
+   `az postgres flexible-server delete -g "$RG" -n "$SERVER-rollback" --yes`.
+   Without `--yes`, the command asks for confirmation, and without a
+   terminal it fails and deletes nothing.
 
    **From a `pg_dump` file instead.** If you took a custom-format
    `pg_dump` before the upgrade, load it from a tools pod. Copy the file in
@@ -880,6 +884,8 @@ release.
    ```bash
    kubectl -n "$NS" annotate scaledobject n8n-worker autoscaling.keda.sh/paused-replicas-
    ```
+
+   This command can print the same two harmless KEDA warnings as step 1.
 
    If `n8n_worker_keda_pause = true` is set, removing the annotation is not
    enough: KEDA's `paused: "true"` holds the workers at their current
