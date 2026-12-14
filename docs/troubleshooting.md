@@ -146,7 +146,7 @@ helm uninstall n8n -n <namespace> --wait --timeout 5m
 terraform apply
 ```
 
-To avoid this on a new deployment, set `n8n_helm_atomic = true` for the first apply: Helm then uninstalls a failed install itself and the next apply starts clean. Set it back to `false` before an upgrade that crosses a one-way database migration, such as the n8n 3.0 move (see [docs/upgrading-n8n.md](./upgrading-n8n.md#rolling-back)).
+To avoid this on a new deployment, set `n8n_helm_atomic = true` for the first apply: Helm then uninstalls a failed install itself and the next apply starts clean. Set it back to `false` before an upgrade that crosses a one-way database migration, such as the n8n 3.0 move (see [Rolling back to n8n 2.x](./upgrading-n8n.md#rolling-back-to-n8n-2x)).
 
 ## `terraform apply`: `Provider produced inconsistent result` after fixing a failed n8n upgrade
 
