@@ -394,7 +394,12 @@ n8n 2.x main stops at startup with a missing runner token.
    (`terraform output -raw n8n_encryption_key`, or wherever
    `n8n_encryption_key_secret_ref` keeps it). n8n cannot decrypt stored
    credentials with the wrong key, and going back to n8n 2.x means
-   restoring this backup — see [Rolling back](#rolling-back).
+   restoring this backup. For a module-managed server, write down the UTC
+   time just before you apply: the rollback restores the server to that
+   point in time. Also write down the newest n8n migration
+   (`SELECT name FROM migrations ORDER BY timestamp DESC LIMIT 1`): the
+   rollback checks the restored copy against it. See
+   [Rolling back to n8n 2.x](#rolling-back-to-n8n-2x).
 3. If your database is large, consider raising `n8n_helm_timeout` for this
    one apply: n8n 3.0 runs its migrations when the first n8n pod starts,
    and the apply fails if the release is not ready within the timeout.
@@ -415,7 +420,8 @@ new pod templates and ConfigMaps can already be live even though the
 release shows `failed`. Inspect the actual running workload (`kubectl get
 deploy,pods -n <namespace>`, `helm history n8n -n <namespace>`) rather than
 assuming the previous revision is still what is running, then fix the
-cause and apply again, or follow [Rolling back](#rolling-back).
+cause and apply again, or follow
+[Rolling back to n8n 2.x](#rolling-back-to-n8n-2x).
 Do not set `n8n_helm_atomic = true` for this upgrade. Once you are on n8n
 3.x, set it to `true` to get the old automatic-rollback behavior back for
 upgrades that carry no one-way migration. On `hashicorp/helm` 3.3.0 (this
@@ -567,13 +573,361 @@ where chart `1.x` silently let a second entry win.
 Every n8n pod rolls once on this upgrade, as on any chart version bump,
 because its environment moves into the new per-component ConfigMaps.
 
-**Rolling back to the `0.2.x` line** (chart `1.16.0`, n8n 2.x) needs a
-database restore if any n8n 3.x pod started; follow the
-[general rollback procedure](#rolling-back). `n8n_execution_concurrency_limit`
-defaulted to `100` there too, so no change is needed to it. `n8n_helm_atomic`,
-`n8n_task_runner_timeout`, and `n8n_pruning_enabled` do not exist on `0.2.x`;
-remove them from your configuration (the module there always ran `atomic =
-true`, sent no task-runner timeout override, and always pruned).
+### Rolling back to n8n 2.x
+
+n8n 2.x cannot run against a database that n8n 3.x has migrated, so going
+back to the `0.2.x` line (chart `1.16.0`, n8n 2.x) after any n8n 3.x pod
+started restores the database first and the module version second. Every
+n8n pod runs pending database migrations when it starts, whether it is a
+main, a worker, or a webhook processor. A pod that starts while or after
+the restore runs can migrate the restored database again, and a running
+worker or webhook processor can also take jobs and cause side effects
+(sent emails, API calls) that a database restore cannot undo. So stop every
+n8n pod before you restore.
+
+Only PostgreSQL goes back in time. Redis and Azure Blob storage keep their
+current contents: jobs still queued in Redis can refer to executions the
+restore removed, and binary data that n8n 3.x wrote stays in the container.
+Expect to lose the work done between the restore point and step 1.
+
+A live test on AKS ran an earlier version of these steps, from this
+module's chart `2.0.0` release (n8n `3.4.1`) back to `0.2.0` (chart
+`1.16.0`, n8n `2.43.5`) on `examples/small`, and n8n 2.x came back with
+the data from the restore point. A second run covered the `pg_dump` file
+path, a failed step 3 apply, and `n8n_worker_keda_pause = true`. The
+commands below read the namespace, the password, and the server FQDN
+into shell variables once, in "Before you start", so they work for the
+bundled examples and for a root that calls the module directly. This
+runbook does not apply to `examples/infrastructure-only`, where
+Terraform does not own the n8n release.
+
+**Before you start:**
+
+- Check that `kubectl` points at the cluster that runs this deployment
+  (`kubectl config current-context`), and set the namespace and the
+  server FQDN. The bundled examples output them as `namespace` and
+  `postgres_fqdn`; a root that calls the module directly outputs
+  `n8n_namespace` and `postgres_fqdn`. `examples/split-ingress` has no
+  `postgres_fqdn` output: set `LIVE_FQDN` to the server's FQDN instead
+  (`az postgres flexible-server show -g <resource group> -n <server name>
+  --query fullyQualifiedDomainName -o tsv`).
+
+  ```bash
+  NS=$(terraform output -raw namespace)            # or n8n_namespace
+  LIVE_FQDN=$(terraform output -raw postgres_fqdn)
+  ```
+
+- Read the PostgreSQL password from the Secret n8n uses. By default that
+  is the module's `n8n-db-secret`, key `password`. With
+  `postgres_password_secret_ref`, which `postgres_password_write_only =
+  true` requires, set `PG_SECRET` and `PG_KEY` to its `name` and `key`
+  instead:
+
+  ```bash
+  PG_SECRET=n8n-db-secret; PG_KEY=password
+  PGPASS=$(kubectl -n "$NS" get secret "$PG_SECRET" \
+    -o jsonpath="{.data.$PG_KEY}" | base64 -d)
+  ```
+
+- If you set `n8n_encryption_key_secret_ref`, check that your Secret still
+  carries `N8N_HOST`, `N8N_PORT`, and `N8N_PROTOCOL` next to
+  `N8N_ENCRYPTION_KEY` (see the caller-managed encryption Secret item in
+  [Moving from chart 1.16.0 to 2.0.0](#moving-from-chart-1160-to-200)).
+  Chart `1.x` reads all four through non-optional references. Without
+  them, the step 3 pods stay in `CreateContainerConfigError` and `0.2.x`
+  rolls the release back. When the rollback target is chart 2.0, n8n 3.x
+  migrates the restored database again. This command lists the key names
+  without the values:
+
+  ```bash
+  kubectl -n "$NS" get secret <secret name> \
+    -o go-template='{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}'
+  ```
+
+- If you set `n8n_worker_keda_pause = true`, write down the current
+  worker count (`kubectl -n "$NS" get deploy n8n-worker -o
+  jsonpath='{.spec.replicas}'`) and, if set, the value of
+  `n8n_worker_keda_paused_replica_count`. Step 4 puts them back.
+
+1. **Stop all n8n pods.** Executions in flight are interrupted, and
+   webhooks fail until the rollback finishes, so plan a maintenance window.
+   Pause the worker autoscaler first, otherwise KEDA scales the workers
+   back up. The main and webhook-processor HorizontalPodAutoscalers do not
+   scale a Deployment up from 0.
+
+   ```bash
+   kubectl -n "$NS" annotate scaledobject n8n-worker \
+     autoscaling.keda.sh/paused-replicas=0 --overwrite
+   kubectl -n "$NS" scale deployment/n8n-main deployment/n8n-webhook-processor \
+     deployment/n8n-worker --replicas=0
+   kubectl -n "$NS" wait --for=delete pod \
+     -l app.kubernetes.io/name=n8n,app.kubernetes.io/instance=n8n --timeout=10m
+   ```
+
+   If `n8n_worker_keda_pause = true` already pauses the workers through
+   the module, the ScaledObject carries `autoscaling.keda.sh/paused:
+   "true"`. With `n8n_worker_keda_paused_replica_count` set, it also
+   carries the chart's own `paused-replicas` annotation, which the
+   `annotate` command overwrites with 0. Either way, step 4 needs one extra
+   command (see there). `n8n_worker_pools` cannot run on this module
+   version (see [Moving from chart 1.16.0 to 2.0.0](#moving-from-chart-1160-to-200)),
+   so there are no pool ScaledObjects to pause.
+
+   The `annotate` command can print two KEDA warnings, that
+   `PollingInterval` and `CooldownPeriod` are configured but not relevant.
+   They are harmless: a paused ScaledObject does not poll.
+
+2. **Restore the database from before the upgrade.** An Azure Database for
+   PostgreSQL Flexible Server restore never overwrites a server: a
+   point-in-time restore, including one from an on-demand backup, always
+   creates a **new** server. Restore to a temporary server, then copy only
+   the n8n database back into the server the module manages, so the
+   Terraform state, private DNS name, and Kubernetes Secrets keep pointing
+   at the same server.
+
+   Create the temporary server at the time you wrote down before the
+   upgrade, in the same delegated subnet and private DNS zone so pods in
+   the cluster can reach it. The restore took 6 to 8 minutes in testing.
+
+   ```bash
+   RG=<resource group of the server>; SERVER=<server name>
+   read -r SUBNET DNS_ZONE <<<"$(az postgres flexible-server show -g "$RG" -n "$SERVER" \
+     --query '[network.delegatedSubnetResourceId, network.privateDnsZoneArmResourceId]' \
+     -o tsv | tr '\n' ' ')"
+   az postgres flexible-server restore -g "$RG" -n "$SERVER-rollback" \
+     --source-server "$SERVER" --restore-time <UTC time before the upgrade> \
+     --subnet "$SUBNET" --private-dns-zone "$DNS_ZONE"
+   ```
+
+   The temporary server is a copy of the whole source server, but you copy
+   back only the n8n database; other databases on the module-managed server
+   are not copied back. Then, from a throwaway pod in the cluster, check the
+   restored copy, dump it, check the dump, empty the live n8n database, and
+   load the dump into it. In the commands below:
+
+   - `<pg_version>` is the PostgreSQL major version the live server runs
+     now (the `pg_version` input).
+   - `<pg_admin_username>` is that input, `n8n` by default. The
+     module-managed database is always `n8n`.
+   - `PGPASS` is the password you read before you started.
+
+   ```bash
+   kubectl -n "$NS" run pg-rollback --rm -i --restart=Never \
+     --image=postgres:<pg_version> \
+     --env=PGPASSWORD="$PGPASS" \
+     --env=PGUSER=<pg_admin_username> --env=PGSSLMODE=require --env=DB=n8n \
+     --env=EXPECTED='<newest migration you wrote down>' \
+     --env=LIVE="$LIVE_FQDN" \
+     --env=RESTORED="$(az postgres flexible-server show -g "$RG" -n "$SERVER-rollback" \
+       --query fullyQualifiedDomainName -o tsv)" \
+     --command -- bash -ec '
+       [ "$RESTORED" != "$LIVE" ] || exit 1
+       Q="SELECT name FROM migrations ORDER BY timestamp DESC LIMIT 1"
+       R=$(psql -h "$RESTORED" -d "$DB" -Atc "$Q"); echo "restored: $R"
+       [ -n "$R" ] || exit 1
+       if [ -n "$EXPECTED" ]; then
+         [ "$R" = "$EXPECTED" ] || exit 1
+       else
+         L=$(psql -h "$LIVE" -d "$DB" -Atc "$Q"); echo "live: $L"
+         [ -n "$L" ] && [ "$R" != "$L" ] || exit 1
+       fi
+       pg_dump -h "$RESTORED" -d "$DB" -Fc --no-owner --no-acl -f /tmp/n8n.dump
+       pg_restore -f /dev/null /tmp/n8n.dump
+       psql -h "$LIVE" -d "$DB" -c "DROP OWNED BY CURRENT_USER CASCADE"
+       pg_restore -h "$LIVE" -d "$DB" --no-owner --no-acl --exit-on-error /tmp/n8n.dump'
+   ```
+
+   The script prints the newest n8n migration on the restored copy and
+   stops when the two hosts are the same, when the restored copy has no
+   migration, or when it differs from `EXPECTED`. If you did not write the
+   migration down before the upgrade, set `EXPECTED=''`. The script then
+   reads the live database's newest migration too and stops unless both
+   are set and differ, because the live database ran the n8n 3.x
+   migrations. That fallback does not catch a restore point in the middle
+   of the n8n 3.x migrations, so pick the restore time with care. When you
+   run this step again after a failed restore, set `EXPECTED` to the
+   restored value the first run printed: the live database may no longer
+   hold a migration to compare against.
+   The script then writes the dump to the pod's disk and reads the whole
+   archive back. If any check, the login, or the dump fails, the script
+   stops before it changes the live database. For a large database, check that the node has enough free
+   ephemeral storage for the dump. If the script fails after the
+   `DROP OWNED BY` line, run this step again: the temporary server still
+   holds the restored copy. `kubectl run` can print `couldn't attach to
+   pod ... falling back to streaming logs`. That is harmless here: the
+   script's output and exit code stay correct.
+
+   `DROP OWNED BY` removes every object the login role owns in the n8n
+   database, including the tables n8n 3.x added, which a plain restore
+   over the existing schema would leave behind. n8n connects as that same
+   role, so it owns every n8n table. Use this only when the n8n database
+   and the login role are dedicated to n8n, which is the case on the
+   module-managed server unless you added objects or grants yourself; if
+   you are not sure, stop and restore with your database administrator's
+   procedure. `DROP OWNED BY` also revokes privileges granted to that role, in the n8n
+   database and on shared objects such as other databases (see the
+   [PostgreSQL documentation](https://www.postgresql.org/docs/current/sql-drop-owned.html)),
+   and `--no-acl` does not bring them back. If you granted the role extra
+   privileges yourself, note them first and grant them again afterwards.
+   The password is visible in the pod spec while the pod runs. Delete the
+   temporary server once step 5 passes:
+   `az postgres flexible-server delete -g "$RG" -n "$SERVER-rollback" --yes`.
+   Without `--yes`, the command asks for confirmation, and without a
+   terminal it fails and deletes nothing.
+
+   **From a `pg_dump` file instead.** If you took a custom-format
+   `pg_dump` before the upgrade, load it from a tools pod. Copy the file in
+   with `kubectl cp`; do not stream a binary dump through `kubectl run`
+   stdin or stdout, which can fall back to log streaming and corrupt it.
+   The same commands should work for an external PostgreSQL server
+   (`create_database = false`) that the cluster can reach, but this path
+   has not been tested against one. Point `LIVE`, `PGUSER`, and `DB` at it
+   (`postgres_external_host`, `postgres_external_username`,
+   `postgres_external_database`), and add
+   `--env=PGPORT=<postgres_external_port>` and
+   `--env=PGSSLMODE=<postgres_external_ssl_mode>` in place of `require`.
+   For `verify-ca` or `verify-full`, also copy the CA bundle into the pod
+   (`kubectl -n "$NS" cp ca.pem pg-tools:/tmp/ca.pem`) and add
+   `--env=PGSSLROOTCERT=/tmp/ca.pem`.
+
+   `DROP OWNED BY ... CASCADE` drops every object the login role owns in
+   the database, and objects that depend on them, and revokes the role's
+   granted privileges as described above. As on the point-in-time path,
+   use it only when the n8n database and the login role are dedicated to
+   n8n; otherwise restore with your database administrator's procedure. Before you empty the database, check that the
+   copied dump matches the local file (compare the checksum the pod prints
+   with the local file's SHA-256), that the whole archive can be read, and
+   that the ownership query returns no rows. These checks do not prove that
+   the restore will succeed. If the query lists tables, stop: drop and
+   recreate the n8n database or schema as their owner instead.
+
+   ```bash
+   kubectl -n "$NS" run pg-tools --restart=Never --image=postgres:<pg_version> \
+     --env=PGPASSWORD="$PGPASS" \
+     --env=PGUSER=<pg_admin_username> --env=PGSSLMODE=require --env=DB=n8n \
+     --env=LIVE="$LIVE_FQDN" \
+     --command -- sleep infinity
+   kubectl -n "$NS" wait --for=condition=Ready pod/pg-tools --timeout=2m
+   kubectl -n "$NS" cp n8n-pre-upgrade.dump pg-tools:/tmp/n8n.dump
+   kubectl -n "$NS" exec pg-tools -- sha256sum /tmp/n8n.dump
+   kubectl -n "$NS" exec pg-tools -- pg_restore -f /dev/null /tmp/n8n.dump
+   kubectl -n "$NS" exec -i pg-tools -- \
+     bash -c 'psql -v ON_ERROR_STOP=1 -h "$LIVE" -d "$DB"' <<'SQL'
+   SELECT schemaname, tablename, tableowner FROM pg_tables
+   WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+     AND tableowner <> current_user;
+   SQL
+   ```
+
+   Then empty the database and load the dump. If the restore fails, the
+   dump is still in the pod: fix the cause and run this command again.
+
+   ```bash
+   kubectl -n "$NS" exec pg-tools -- bash -ec '
+     psql -h "$LIVE" -d "$DB" -c "DROP OWNED BY CURRENT_USER CASCADE"
+     pg_restore -h "$LIVE" -d "$DB" --no-owner --no-acl --exit-on-error /tmp/n8n.dump'
+   ```
+
+   Delete the pod once the restore succeeded:
+   `kubectl -n "$NS" delete pod pg-tools`.
+
+   To take that dump before the upgrade, start the same pod, run
+   `pg_dump -h "$LIVE" -d "$DB" -Fc --no-owner --no-acl -f /tmp/n8n.dump`
+   in it, and copy the file out with
+   `kubectl -n "$NS" cp pg-tools:/tmp/n8n.dump n8n-pre-upgrade.dump`.
+   Compare `sha256sum` on both sides. Unlike the point-in-time restore,
+   this path needs no temporary server and took under a minute in testing.
+
+3. **Apply the previous module version** with the same inputs as before the
+   upgrade, including its `n8n_chart_version`. Remove every input that
+   `0.2.x` does not have, such as `n8n_helm_atomic`,
+   `n8n_task_runner_timeout`, `n8n_pruning_enabled`, and
+   `create_kubernetes_resources` (see [`CHANGELOG.md`](../CHANGELOG.md));
+   `terraform plan` names any you missed. The module there always ran
+   `atomic = true`, sent no task-runner timeout override, and always
+   pruned. `n8n_execution_concurrency_limit` defaulted to `100` there too.
+
+   Keep `pg_version` at the version the server runs now. `0.2.x` defaults
+   it to `"16"`, and lowering it replaces the server with an empty one. If
+   the server moved to 17 or 18 (see
+   [Moving to the PostgreSQL 18 default](#moving-to-the-postgresql-18-default)),
+   set `pg_version` to that version explicitly. Before you apply, confirm
+   that the plan neither replaces any `azurerm_postgresql_flexible_server`
+   nor changes its `version`.
+
+   The plan shows the Helm release going back to the previous chart, plus
+   any resources this release added or changed (in testing: the Helm
+   release and the Ingress updated in place, and `n8n-env-secret`
+   destroyed). The restore itself does not show in the plan. The Helm
+   upgrade sets the main and webhook-processor replica counts again, so
+   those pods start on the restored database. Webhook processors accept
+   webhooks again from this point, but the workers stay at 0 until step 4,
+   so new jobs wait in the queue until then.
+
+   Because `0.2.x` always sets `atomic = true`, a failed Helm upgrade makes
+   Helm roll the release back to the last revision that deployed. When
+   that is the chart 2.0 revision, Helm starts n8n 3.x mains and webhook
+   processors, which migrate the restored database again. A test that forced the apply to fail (an image tag that does not
+   exist) showed exactly that: Helm recorded `Rollback to 2`, n8n 3.4.1
+   mains started, and the restored database was back on the n8n 3.x schema
+   within a minute. Raise `n8n_helm_timeout` for this apply if the cluster
+   is slow to start pods.
+
+   If the apply fails anyway, check what failed before you restore again.
+   The newest entry in `helm -n "$NS" history n8n` shows whether Helm
+   rolled back and to which chart, and the pod images show which n8n
+   version started. The rollback target is chart 1.x if the original n8n
+   3.x upgrade never deployed. A short-lived n8n 3.x pod may already have
+   exited, so if n8n 3.x may have started at all, go back to step 1,
+   repeat step 2 (copy from the temporary server again, or reload the dump
+   file), and retry. The pause annotation survives the failed apply and
+   Helm's rollback, so re-running step 1 is safe. The retry in the test then succeeded. If the Helm release
+   deployed and a different resource failed, n8n 2.x already runs on the
+   restored database: fix that resource and apply again without restoring.
+
+4. **Resume the workers.** Remove the pause annotation; KEDA then scales
+   the workers back to their configured minimum. A Helm upgrade does not
+   remove an annotation added with `kubectl`, and Terraform does not see
+   it, so the plan stays clean while the workers sit at 0. This step is
+   required.
+
+   ```bash
+   kubectl -n "$NS" annotate scaledobject n8n-worker autoscaling.keda.sh/paused-replicas-
+   ```
+
+   This command can print the same two harmless KEDA warnings as step 1.
+
+   If `n8n_worker_keda_pause = true` is set, removing the annotation is not
+   enough: KEDA's `paused: "true"` holds the workers at their current
+   count, which is now 0, and the plan stays clean.
+
+   - With `n8n_worker_keda_paused_replica_count` set, put the value you
+     wrote down back instead of removing the annotation. The chart owns
+     that annotation, and Helm does not restore it until the value it
+     renders changes:
+
+     ```bash
+     kubectl -n "$NS" annotate scaledobject n8n-worker \
+       autoscaling.keda.sh/paused-replicas=<count> --overwrite
+     ```
+
+   - Without it, remove the annotation as above, then scale the workers
+     back to the count you wrote down (the paused ScaledObject leaves the
+     count alone), or set `n8n_worker_keda_pause = false` and apply:
+
+     ```bash
+     kubectl -n "$NS" scale deployment/n8n-worker --replicas=<worker count>
+     ```
+
+5. **Check the result.** The pods report the previous n8n version
+   (`kubectl exec -n "$NS" <main-pod> -c n8n-main -- n8n --version`), and
+   workflows, credentials and execution history match the state at the
+   restore time. Credentials only decrypt with the encryption key that was
+   in use when the backup was taken; the module keeps its key across
+   upgrades, so this holds unless you changed `n8n_encryption_key` or the
+   encryption Secret in between. Confirm the workers are back
+   (`kubectl -n "$NS" get deploy n8n-worker`), then run `terraform plan`
+   once more and expect no changes.
 
 ## Moving from chart 1.13.0 to 1.14.0
 
@@ -763,7 +1117,11 @@ reversible migration or restore the pre-upgrade database. Check release
 notes for irreversible migrations. Then restore the previous chart,
 application, and task-runner tags and apply. See n8n's
 [reverting an upgrade](https://docs.n8n.io/deploy/host-n8n/install-options/install-with-npm/#reverting-an-upgrade)
-guidance.
+guidance. To stop n8n so nothing starts again during the restore, and
+start it afterwards, follow step 1 (stop all n8n pods) and step 4 (resume
+the workers) of [Rolling back to n8n 2.x](#rolling-back-to-n8n-2x). Those
+two steps apply to any database restore. The restore and apply steps
+there are specific to the n8n 3.0 rollback.
 
 With the default `n8n_helm_atomic = false`, a failed upgrade leaves the
 release `failed` rather than rolling back on its own: fix the cause and
