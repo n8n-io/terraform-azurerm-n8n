@@ -714,24 +714,30 @@ release.
        [ "$RESTORED" != "$LIVE" ] || exit 1
        Q="SELECT name FROM migrations ORDER BY timestamp DESC LIMIT 1"
        R=$(psql -h "$RESTORED" -d "$DB" -Atc "$Q"); echo "restored: $R"
-       L=$(psql -h "$LIVE" -d "$DB" -Atc "$Q" || true); echo "live: $L"
-       [ -n "$R" ] && [ "$R" != "$L" ] || exit 1
-       [ -z "$EXPECTED" ] || [ "$R" = "$EXPECTED" ] || exit 1
+       [ -n "$R" ] || exit 1
+       if [ -n "$EXPECTED" ]; then
+         [ "$R" = "$EXPECTED" ] || exit 1
+       else
+         L=$(psql -h "$LIVE" -d "$DB" -Atc "$Q"); echo "live: $L"
+         [ -n "$L" ] && [ "$R" != "$L" ] || exit 1
+       fi
        pg_dump -h "$RESTORED" -d "$DB" -Fc --no-owner --no-acl -f /tmp/n8n.dump
        pg_restore -f /dev/null /tmp/n8n.dump
        psql -h "$LIVE" -d "$DB" -c "DROP OWNED BY CURRENT_USER CASCADE"
        pg_restore -h "$LIVE" -d "$DB" --no-owner --no-acl --exit-on-error /tmp/n8n.dump'
    ```
 
-   The script prints the newest n8n migration on both servers. It stops
-   when the two hosts are the same, when the restored copy has no
-   migration or the same one as the live database (which ran the n8n 3.x
-   migrations), and when the restored migration differs from `EXPECTED`.
-   If you did not write the migration down before the upgrade, set
-   `EXPECTED=''`. The script then checks only that the restored copy
-   differs from the live database, which does not catch a restore point
-   in the middle of the n8n 3.x migrations, so pick the restore time with
-   care.
+   The script prints the newest n8n migration on the restored copy and
+   stops when the two hosts are the same, when the restored copy has no
+   migration, or when it differs from `EXPECTED`. If you did not write the
+   migration down before the upgrade, set `EXPECTED=''`. The script then
+   reads the live database's newest migration too and stops unless both
+   are set and differ, because the live database ran the n8n 3.x
+   migrations. That fallback does not catch a restore point in the middle
+   of the n8n 3.x migrations, so pick the restore time with care. When you
+   run this step again after a failed restore, set `EXPECTED` to the
+   restored value the first run printed: the live database may no longer
+   hold a migration to compare against.
    The script then writes the dump to the pod's disk and reads the whole
    archive back. If any check, the login, or the dump fails, the script
    stops before it changes the live database. For a large database, check that the node has enough free
