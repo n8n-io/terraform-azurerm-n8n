@@ -396,7 +396,10 @@ n8n 2.x main stops at startup with a missing runner token.
    credentials with the wrong key, and going back to n8n 2.x means
    restoring this backup. For a module-managed server, write down the UTC
    time just before you apply: the rollback restores the server to that
-   point in time. See [Rolling back to n8n 2.x](#rolling-back-to-n8n-2x).
+   point in time. Also write down the newest n8n migration
+   (`SELECT name FROM migrations ORDER BY timestamp DESC LIMIT 1`): the
+   rollback checks the restored copy against it. See
+   [Rolling back to n8n 2.x](#rolling-back-to-n8n-2x).
 3. If your database is large, consider raising `n8n_helm_timeout` for this
    one apply: n8n 3.0 runs its migrations when the first n8n pod starts,
    and the apply fails if the release is not ready within the timeout.
@@ -622,9 +625,9 @@ release.
   `N8N_ENCRYPTION_KEY` (see the caller-managed encryption Secret item in
   [Moving from chart 1.16.0 to 2.0.0](#moving-from-chart-1160-to-200)).
   Chart `1.x` reads all four through non-optional references. Without
-  them, the step 3 pods stay in `CreateContainerConfigError`, `0.2.x`
-  rolls the release back to chart 2.0, and n8n 3.x migrates the restored
-  database again. This command lists the key names without the values:
+  them, the step 3 pods stay in `CreateContainerConfigError` and `0.2.x`
+  rolls the release back. When the rollback target is chart 2.0, n8n 3.x
+  migrates the restored database again. This command lists the key names without the values:
 
   ```bash
   kubectl -n "$NS" get secret <secret name> \
@@ -703,25 +706,32 @@ release.
      --image=postgres:<pg_version> \
      --env=PGPASSWORD="$PGPASS" \
      --env=PGUSER=<pg_admin_username> --env=PGSSLMODE=require --env=DB=n8n \
+     --env=EXPECTED='<newest migration you wrote down>' \
      --env=LIVE="$(terraform output -raw postgres_fqdn)" \
      --env=RESTORED="$(az postgres flexible-server show -g "$RG" -n "$SERVER-rollback" \
        --query fullyQualifiedDomainName -o tsv)" \
      --command -- bash -ec '
+       [ "$RESTORED" != "$LIVE" ] || exit 1
        Q="SELECT name FROM migrations ORDER BY timestamp DESC LIMIT 1"
        R=$(psql -h "$RESTORED" -d "$DB" -Atc "$Q"); echo "restored: $R"
-       L=$(psql -h "$LIVE" -d "$DB" -Atc "$Q"); echo "live: $L"
-       [ -n "$R" ] && [ "$R" != "$L" ]
+       L=$(psql -h "$LIVE" -d "$DB" -Atc "$Q" || true); echo "live: $L"
+       [ -n "$R" ] && [ "$R" != "$L" ] || exit 1
+       [ -z "$EXPECTED" ] || [ "$R" = "$EXPECTED" ] || exit 1
        pg_dump -h "$RESTORED" -d "$DB" -Fc --no-owner --no-acl -f /tmp/n8n.dump
        pg_restore -f /dev/null /tmp/n8n.dump
        psql -h "$LIVE" -d "$DB" -c "DROP OWNED BY CURRENT_USER CASCADE"
        pg_restore -h "$LIVE" -d "$DB" --no-owner --no-acl --exit-on-error /tmp/n8n.dump'
    ```
 
-   The script prints the newest n8n migration on both servers and stops
-   unless the restored copy has one and it differs from the live database's,
-   which runs the n8n 3.x migrations. If both match, the restore point is
-   after the upgrade or `RESTORED` points at the live server. The restored
-   value should be the newest migration of the n8n 2.x version you ran.
+   The script prints the newest n8n migration on both servers. It stops
+   when the two hosts are the same, when the restored copy has no
+   migration or the same one as the live database (which ran the n8n 3.x
+   migrations), and when the restored migration differs from `EXPECTED`.
+   If you did not write the migration down before the upgrade, set
+   `EXPECTED=''`. The script then checks only that the restored copy
+   differs from the live database, which does not catch a restore point
+   in the middle of the n8n 3.x migrations, so pick the restore time with
+   care.
    The script then writes the dump to the pod's disk and reads the whole
    archive back. If any check, the login, or the dump fails, the script
    stops before it changes the live database. For a large database, check that the node has enough free
@@ -732,8 +742,11 @@ release.
    `DROP OWNED BY` removes every object the login role owns in the n8n
    database, including the tables n8n 3.x added, which a plain restore
    over the existing schema would leave behind. n8n connects as that same
-   role, so on the module-managed server it owns every n8n table.
-   `DROP OWNED BY` also revokes privileges granted to that role, in the n8n
+   role, so it owns every n8n table. Use this only when the n8n database
+   and the login role are dedicated to n8n, which is the case on the
+   module-managed server unless you added objects or grants yourself; if
+   you are not sure, stop and restore with your database administrator's
+   procedure. `DROP OWNED BY` also revokes privileges granted to that role, in the n8n
    database and on shared objects such as other databases (see the
    [PostgreSQL documentation](https://www.postgresql.org/docs/current/sql-drop-owned.html)),
    and `--no-acl` does not bring them back. If you granted the role extra
@@ -759,11 +772,9 @@ release.
 
    `DROP OWNED BY ... CASCADE` drops every object the login role owns in
    the database, and objects that depend on them, and revokes the role's
-   granted privileges as described above. The module guarantees that the
-   role owns only n8n's objects only on the server it manages. On an
-   external server, use this path only when the database and the login
-   role are dedicated to n8n; otherwise restore with your database
-   administrator's procedure. Before you empty the database, check that the
+   granted privileges as described above. As on the point-in-time path,
+   use it only when the n8n database and the login role are dedicated to
+   n8n; otherwise restore with your database administrator's procedure. Before you empty the database, check that the
    copied dump matches the local file (compare the checksum the pod prints
    with the local file's SHA-256), that the whole archive can be read, and
    that the ownership query returns no rows. These checks do not prove that
@@ -834,9 +845,9 @@ release.
    so new jobs wait in the queue until then.
 
    Because `0.2.x` always sets `atomic = true`, a failed Helm upgrade makes
-   Helm roll the release back to the chart 2.0 revision and start n8n 3.x
-   mains and webhook processors, which migrate the restored database
-   again. A test that forced the apply to fail (an image tag that does not
+   Helm roll the release back to the last revision that deployed. When
+   that is the chart 2.0 revision, Helm starts n8n 3.x mains and webhook
+   processors, which migrate the restored database again. A test that forced the apply to fail (an image tag that does not
    exist) showed exactly that: Helm recorded `Rollback to 2`, n8n 3.4.1
    mains started, and the restored database was back on the n8n 3.x schema
    within a minute. Raise `n8n_helm_timeout` for this apply if the cluster
@@ -845,12 +856,12 @@ release.
    If the apply fails anyway, check what failed before you restore again.
    The newest entry in `helm -n "$NS" history n8n` shows whether Helm
    rolled back and to which chart, and the pod images show which n8n
-   version started. Helm rolls back to the last revision that deployed,
-   which is chart 1.x if the original n8n 3.x upgrade never deployed. Only
-   if n8n 3.x pods started again, go back to step 1, repeat step 2 (copy
-   from the temporary server again, or reload the dump file), and retry. The pause annotation
-   survives the failed apply and Helm's rollback, so re-running step 1 is
-   safe. The retry in the test then succeeded. If the Helm release
+   version started. The rollback target is chart 1.x if the original n8n
+   3.x upgrade never deployed. A short-lived n8n 3.x pod may already have
+   exited, so if n8n 3.x may have started at all, go back to step 1,
+   repeat step 2 (copy from the temporary server again, or reload the dump
+   file), and retry. The pause annotation survives the failed apply and
+   Helm's rollback, so re-running step 1 is safe. The retry in the test then succeeded. If the Helm release
    deployed and a different resource failed, n8n 2.x already runs on the
    restored database: fix that resource and apply again without restoring.
 
