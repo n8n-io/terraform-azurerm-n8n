@@ -321,15 +321,24 @@ check_records "a block comment opened and closed around the closing brace" \
 # ── lookup helpers, against a stub curl ───────────────────────────────────
 # The stub records its arguments (one per line) and its stdin (lookup()
 # supplies /dev/null when nothing is piped). Like real curl, it writes
-# STUB_BODY to the -o file (stdout without one) and prints STUB_CODE only when
-# asked with -w '%{http_code}', then exits STUB_RC. A shell function shadows
-# the real curl for every helper call below, including inside $(...).
+# STUB_BODY to the -o file (stdout without one, or with -o -) and prints
+# STUB_CODE only when asked with -w '%{http_code}', then exits STUB_RC. It
+# records in curl.out_kind whether the -o target was an existing regular file
+# ("file") or stdout ("stdout"), since only a file is truncated before a
+# --retry. A shell function shadows the real curl for every helper call
+# below, including inside $(...).
 curl() {
   local out=/dev/stdout prev=""
   for arg in "$@"; do
     [[ "$prev" == "-o" ]] && out="$arg"
     prev="$arg"
   done
+  [[ "$out" == "-" ]] && out=/dev/stdout
+  if [[ "$out" != /dev/stdout && -f "$out" ]]; then
+    echo file >"$TMP/curl.out_kind"
+  else
+    echo stdout >"$TMP/curl.out_kind"
+  fi
   printf '%s\n' "$@" >"$TMP/curl.argv"
   cat >"$TMP/curl.stdin"
   printf '%s' "${STUB_BODY:-}" >"$out"
@@ -387,7 +396,9 @@ expect "api_get is silent on stderr on HTTP 200" '[[ ! -s "$TMP/err" ]]'
 expect "api_get passes -q first, so ~/.curlrc is ignored" '[[ "$(head -1 "$TMP/curl.argv")" == "-q" ]]'
 expect "api_get does not follow redirects" 'no_redirect'
 expect "api_get asks curl for the HTTP status" "argv_pair -w '%{http_code}'"
-expect "api_get writes the body to a file, so a --retry cannot append to it" 'argv_has -o'
+expect "api_get writes the body to a file, so a --retry cannot append to it" \
+  'argv_has -o && [[ "$(cat "$TMP/curl.out_kind")" == file ]]'
+expect "api_get asks curl for two retries" 'argv_pair --retry 2'
 
 STUB_BODY='' STUB_CODE=301 lookup api_get https://example.invalid/moved
 expect "api_get prints nothing on HTTP 301" '[[ ! -s "$TMP/out" ]]'
