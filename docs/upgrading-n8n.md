@@ -484,11 +484,15 @@ where chart `1.x` silently let a second entry win.
 - **`n8n_execution_concurrency_limit` defaults to `-1`, down from `100`.**
   `-1` is n8n's own default (no limit) and matches the AWS and Google
   modules. Each worker then runs `n8n_worker_concurrency` jobs at once, or
-  n8n's own worker default of 10 when that is unset too. Set
-  `n8n_execution_concurrency_limit = 100` to keep 0.2.x's behaviour. The
+  n8n's own worker default of 10 when that is unset too. On `0.2.x` the
+  limit won over `n8n_worker_concurrency` whenever it was not `-1`. To
+  keep the same per-worker concurrency, keep your `0.2.x` limit (set
+  `n8n_execution_concurrency_limit = 100` if you never set it) and remove
+  `n8n_worker_concurrency`. Keep `n8n_worker_concurrency` only if your
+  limit was `-1`. The
   chart-native `executions.concurrency.productionLimit` this module used
-  to set is retired in the stable chart (it only existed on the earlier
-  `2.0.0-rc.1` tree), so a limit other than `-1` now reaches workers as
+  to set worked on chart `1.16.0` and is removed in stable chart `2.0.0`,
+  so a limit other than `-1` now reaches workers as
   `N8N_CONCURRENCY_PRODUCTION_LIMIT` in the new `env.worker` map.
 - **`n8n_worker_concurrency` and the production limit are exclusive.**
   `n8n_worker_concurrency` renders `queueMode.workerConcurrency` (the

@@ -106,11 +106,15 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
     terraform-google-n8n), down from `100`, and is `nullable = false`
     ([#111](https://github.com/n8n-io/terraform-azurerm-n8n/issues/111)).
     Each worker now runs n8n's own worker default of 10 concurrent jobs
-    instead of 100 unless you set a value; set
-    `n8n_execution_concurrency_limit = 100` to keep the old behaviour.
+    instead of 100 unless you set a value. On `0.2.x` the limit won over
+    `n8n_worker_concurrency` whenever it was not `-1`, so to keep the
+    same per-worker concurrency, keep your `0.2.x` limit (set `100` if you
+    never set it) and remove `n8n_worker_concurrency`; the two now fail
+    the plan together. Keep `n8n_worker_concurrency` only if your limit
+    was `-1`.
     The chart-native `executions.concurrency.productionLimit` this module
-    used to set is retired in the stable chart (it only existed on the
-    earlier `2.0.0-rc.1` tree), so a limit other than `-1` reaches
+    used to set worked on chart `1.16.0` and is removed in stable chart
+    `2.0.0`, so a limit other than `-1` reaches
     workers as `N8N_CONCURRENCY_PRODUCTION_LIMIT` in the new `env.worker`
     map.
   - `n8n_worker_concurrency` is a working input again: `null` by default,

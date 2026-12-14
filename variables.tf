@@ -3380,7 +3380,7 @@ variable "n8n_worker_pools" {
 
   validation {
     condition     = alltrue([for p in var.n8n_worker_pools : p.concurrency == null ? true : (p.concurrency == floor(p.concurrency) && p.concurrency >= 1)])
-    error_message = "n8n_worker_pools concurrency must be a whole number of concurrent jobs, 1 or greater, or null to render no --concurrency flag for this pool's workers (n8n then takes concurrency from N8N_CONCURRENCY_PRODUCTION_LIMIT, same as the default worker)."
+    error_message = "n8n_worker_pools concurrency must be a whole number of concurrent jobs, 1 or greater, or null to inherit n8n_worker_concurrency (no --concurrency flag when that is null too, same as the default worker)."
   }
 
   validation {

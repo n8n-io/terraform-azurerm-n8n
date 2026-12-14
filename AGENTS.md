@@ -932,19 +932,27 @@ covers only its ConfigMaps. `check-n8n-chart.sh`'s `secret_env` fixture
 feeds marker strings through all three inputs and fails if any appears in
 the rendered chart.
 
-**`n8n_worker_concurrency` is a removed tombstone**, validated null-only
-like `n8n_available_binary_data_modes` before it. This module never sets
-`queueMode.workerConcurrency` (the chart still renders it as a
-`--concurrency` flag when non-null, but now defaults to `null`).
-`executions.concurrency.productionLimit`, the module's former chart-native
-setting, is retired in the stable chart (it rendered only on the earlier
-`2.0.0-rc.1`/n8n-hosting#250 tree this module briefly tracked);
-`n8n_execution_concurrency_limit` (default unchanged, `100`) now reaches
-workers as `N8N_CONCURRENCY_PRODUCTION_LIMIT` in the new `env.worker` map
-instead, emitted only when it is not `-1`, and the chart's own render
-fails only if `queueMode.workerConcurrency` and that variable are both
-set — which never happens here, since `n8n_worker_concurrency` stays a
-null-only tombstone with no live value to collide.
+**Worker concurrency has two exclusive inputs (issue #111).**
+`n8n_worker_concurrency` (nullable, default `null`) renders
+`queueMode.workerConcurrency`, the worker's `--concurrency` flag, only when
+set. `executions.concurrency.productionLimit`, the module's former
+chart-native setting, rendered `N8N_CONCURRENCY_PRODUCTION_LIMIT` on chart
+1.16.0 and is removed in stable chart 2.0.0, so
+`n8n_execution_concurrency_limit` (default `-1`, `nullable =
+false`, matching both siblings) reaches workers as
+`N8N_CONCURRENCY_PRODUCTION_LIMIT` in `env.worker`, emitted only when it
+is not `-1`. n8n uses that limit as a worker's concurrency whenever it is
+set and ignores the flag, and chart 2.0 fails its render when a worker
+gets both, so a second validation on `n8n_execution_concurrency_limit`
+requires `-1` while `n8n_worker_concurrency` is set. Keep the pair check
+on one variable only: the same check on both would be a validation cycle. With both at their
+defaults, n8n's own worker default of 10 applies. A worker pool without its
+own `concurrency` inherits `n8n_worker_concurrency`, so the same validation
+covers it; a pool's explicit `concurrency` alongside a limit other than
+`-1` is not guarded yet (terraform-aws-n8n has that guard), because no
+chart 2.x build renders `queueMode.workerGroups` to verify the chart's
+per-group rule against. `tests/scripts/check-n8n-chart.sh` proves the
+chart rejects the default worker's combination.
 
 **`local.n8n_managed_env_names` no longer reserves `N8N_HOST` or
 `N8N_PROTOCOL`.** They used to be reserved because the module rendered them
@@ -1098,8 +1106,7 @@ and covered neither, since both predate `n8n_chart_version` moving off a
   decides whether Python runs, and the default `n8nio/runners` image runs
   both languages. `n8n_task_runner_python_enabled` is now a deprecated,
   `true`-only input (ported from terraform-aws-n8n #206, matching the
-  `n8n_available_binary_data_modes` / `n8n_worker_concurrency` tombstone
-  pattern): `false` fails the plan, because the module can no longer turn
+  `n8n_available_binary_data_modes` tombstone pattern): `false` fails the plan, because the module can no longer turn
   Python off through this value. Use a runner image without Python
   (`n8n_task_runner_image_repository` / `n8n_task_runner_image_tag`)
   instead.
