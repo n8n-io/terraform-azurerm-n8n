@@ -101,19 +101,29 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
     (`local.n8n_managed_env_names`); every other name chart 2.0 added was
     already covered by this module's `EXECUTIONS_` / `N8N_RUNNERS_` prefix
     reservations.
-  - `n8n_worker_concurrency` is a removed tombstone (null-only validation,
-    like `n8n_available_binary_data_modes` before it): this module never
-    sets `queueMode.workerConcurrency` (the chart still renders it as a
-    `--concurrency` flag when non-null, but now defaults to `null`).
+  - **`n8n_execution_concurrency_limit` now defaults to `-1`** (no
+    limit, n8n's own default, matching terraform-aws-n8n and
+    terraform-google-n8n), down from `100`, and is `nullable = false`
+    ([#111](https://github.com/n8n-io/terraform-azurerm-n8n/issues/111)).
+    Each worker now runs n8n's own worker default of 10 concurrent jobs
+    instead of 100 unless you set a value. On `0.2.x` the limit won over
+    `n8n_worker_concurrency` whenever it was not `-1`, so to keep the
+    same per-worker concurrency, keep your `0.2.x` limit (set `100` if you
+    never set it) and remove `n8n_worker_concurrency`; the two now fail
+    the plan together. Keep `n8n_worker_concurrency` only if your limit
+    was `-1`.
     The chart-native `executions.concurrency.productionLimit` this module
-    used to set is retired in the stable chart (it only existed on the
-    earlier `2.0.0-rc.1` tree), so `n8n_execution_concurrency_limit`
-    (default unchanged, `100`) now reaches workers as
-    `N8N_CONCURRENCY_PRODUCTION_LIMIT` in the new `env.worker` map
-    instead, emitted only when it is not `-1`. The chart's render fails
-    only if `queueMode.workerConcurrency` and that variable are both set,
-    which never happens here since `n8n_worker_concurrency` has no live
-    value to collide.
+    used to set worked on chart `1.16.0` and is removed in stable chart
+    `2.0.0`, so a limit other than `-1` reaches
+    workers as `N8N_CONCURRENCY_PRODUCTION_LIMIT` in the new `env.worker`
+    map.
+  - `n8n_worker_concurrency` is a working input again: `null` by default,
+    and when set it renders `queueMode.workerConcurrency` (the worker's
+    `--concurrency` flag). Chart 2.0 fails its render when a worker gets
+    both that and `N8N_CONCURRENCY_PRODUCTION_LIMIT`, so the module
+    rejects `n8n_worker_concurrency` together with an
+    `n8n_execution_concurrency_limit` other than `-1` at plan time. Worker
+    pools without their own `concurrency` inherit `n8n_worker_concurrency`.
   - The caller-managed encryption Secret (`n8n_encryption_key_secret_ref`)
     now needs only `N8N_ENCRYPTION_KEY`; the chart's own `existingSecret`
     no longer reads `N8N_HOST`, `N8N_PORT`, or `N8N_PROTOCOL` from it. A

@@ -138,9 +138,11 @@ WEBHOOK_MIN=2
 # Multi-main optional load-test settings — no-ops unless LOAD_TEST=true.
 # The worker ScaledObject has two triggers, bull:jobs:wait and
 # bull:jobs:active, each targeting `n8n_worker_keda_jobs_per_replica` (5)
-# jobs per replica, and KEDA takes the larger result. Each worker runs up to
-# `n8n_execution_concurrency_limit` (default 100) jobs at once, so seed jobs
-# rarely wait; the active trigger is the one that fires. `LOAD_SEED_JOBS=40`
+# jobs per replica, and KEDA takes the larger result. Each worker runs
+# `n8n_worker_concurrency` jobs at once when set, otherwise
+# `n8n_execution_concurrency_limit` when it is not -1, or n8n's own default
+# of 10 when both are unset. With the module defaults most seed jobs wait and
+# both triggers fire. `LOAD_SEED_JOBS=40`
 # jobs that each burn CPU for `LOAD_JOB_DURATION_SECS=15` keep many jobs
 # active for a while, well above 5 per replica at the default floor of 1,
 # so KEDA should ask for more workers. These are starting values, not a live
