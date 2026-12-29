@@ -123,7 +123,10 @@ Before 1.0.0, minor versions are the breaking-change boundary; see
     both that and `N8N_CONCURRENCY_PRODUCTION_LIMIT`, so the module
     rejects `n8n_worker_concurrency` together with an
     `n8n_execution_concurrency_limit` other than `-1` at plan time. Worker
-    pools without their own `concurrency` inherit `n8n_worker_concurrency`.
+    pools without their own `concurrency` inherit `n8n_worker_concurrency`,
+    and an explicit per-pool `concurrency` on `n8n_worker_pools` is now
+    also rejected when `n8n_execution_concurrency_limit` is not `-1`
+    ([#115](https://github.com/n8n-io/terraform-azurerm-n8n/issues/115)).
   - The caller-managed encryption Secret (`n8n_encryption_key_secret_ref`)
     now needs only `N8N_ENCRYPTION_KEY`; the chart's own `existingSecret`
     no longer reads `N8N_HOST`, `N8N_PORT`, or `N8N_PROTOCOL` from it. A

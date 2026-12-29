@@ -932,7 +932,7 @@ covers only its ConfigMaps. `check-n8n-chart.sh`'s `secret_env` fixture
 feeds marker strings through all three inputs and fails if any appears in
 the rendered chart.
 
-**Worker concurrency has two exclusive inputs (issue #111).**
+**Worker concurrency has two exclusive inputs (issues #111, #115).**
 `n8n_worker_concurrency` (nullable, default `null`) renders
 `queueMode.workerConcurrency`, the worker's `--concurrency` flag, only when
 set. `executions.concurrency.productionLimit`, the module's former
@@ -949,9 +949,9 @@ on one variable only: the same check on both would be a validation cycle. With b
 defaults, n8n's own worker default of 10 applies. A worker pool without its
 own `concurrency` inherits `n8n_worker_concurrency`, so the same validation
 covers it; a pool's explicit `concurrency` alongside a limit other than
-`-1` is not guarded yet (terraform-aws-n8n has that guard), because no
-chart 2.x build renders `queueMode.workerGroups` to verify the chart's
-per-group rule against. `tests/scripts/check-n8n-chart.sh` proves the
+`-1` is rejected by a validation on `n8n_worker_pools` (matching
+terraform-aws-n8n; no cycle because `n8n_execution_concurrency_limit` does
+not read `n8n_worker_pools`). `tests/scripts/check-n8n-chart.sh` proves the
 chart rejects the default worker's combination.
 
 **`local.n8n_managed_env_names` no longer reserves `N8N_HOST` or
