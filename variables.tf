@@ -3322,7 +3322,9 @@ variable "n8n_worker_pools" {
     min_replicas = optional(number, 1)
     max_replicas = optional(number, 5)
 
-    # Per-pool override of the worker's --concurrency flag. Null falls back
+    # Per-pool override of the worker's --concurrency flag. Requires
+    # n8n_execution_concurrency_limit = -1 (n8n ignores --concurrency
+    # whenever N8N_CONCURRENCY_PRODUCTION_LIMIT is set). Null falls back
     # to n8n_worker_concurrency; when both are null no --concurrency flag
     # renders and n8n takes the pool's concurrency from
     # N8N_CONCURRENCY_PRODUCTION_LIMIT (n8n_execution_concurrency_limit),
@@ -3381,6 +3383,11 @@ variable "n8n_worker_pools" {
   validation {
     condition     = alltrue([for p in var.n8n_worker_pools : p.concurrency == null ? true : (p.concurrency == floor(p.concurrency) && p.concurrency >= 1)])
     error_message = "n8n_worker_pools concurrency must be a whole number of concurrent jobs, 1 or greater, or null to inherit n8n_worker_concurrency (no --concurrency flag when that is null too, same as the default worker)."
+  }
+
+  validation {
+    condition     = alltrue([for p in var.n8n_worker_pools : p.concurrency != null ? var.n8n_execution_concurrency_limit == -1 : true])
+    error_message = "An n8n_worker_pools entry sets concurrency while n8n_execution_concurrency_limit is not -1. n8n takes every worker's concurrency, pool or not, from N8N_CONCURRENCY_PRODUCTION_LIMIT whenever the limit is set, and ignores the pool's own concurrency. Leave n8n_execution_concurrency_limit at -1 while any pool sets concurrency, or leave the pool's concurrency null."
   }
 
   validation {

@@ -13504,6 +13504,50 @@ run "worker_pools_reject_concurrency_below_one" {
   expect_failures = [var.n8n_worker_pools]
 }
 
+run "worker_pools_reject_concurrency_with_execution_concurrency_limit" {
+  command = plan
+
+  variables {
+    n8n_chart_version               = "2.0.0-preview.workerpools.1"
+    n8n_image_tag                   = "3.4.1"
+    n8n_execution_concurrency_limit = 50
+    n8n_worker_pools                = [{ name = "gpu", concurrency = 5 }]
+  }
+
+  expect_failures = [var.n8n_worker_pools]
+}
+
+run "worker_pools_concurrency_plans_with_default_execution_concurrency_limit" {
+  command = plan
+
+  variables {
+    n8n_chart_version = "2.0.0-preview.workerpools.1"
+    n8n_image_tag     = "3.4.1"
+    n8n_worker_pools  = [{ name = "gpu", concurrency = 5 }]
+  }
+
+  assert {
+    condition     = local.n8n_worker_groups[0].concurrency == 5
+    error_message = "a pool's own concurrency must plan when n8n_execution_concurrency_limit keeps its -1 default"
+  }
+}
+
+run "worker_pools_null_concurrency_plans_with_execution_concurrency_limit" {
+  command = plan
+
+  variables {
+    n8n_chart_version               = "2.0.0-preview.workerpools.1"
+    n8n_image_tag                   = "3.4.1"
+    n8n_execution_concurrency_limit = 50
+    n8n_worker_pools                = [{ name = "gpu" }]
+  }
+
+  assert {
+    condition     = local.n8n_worker_groups[0].concurrency == null
+    error_message = "a pool without its own concurrency must still plan when n8n_execution_concurrency_limit is set"
+  }
+}
+
 # N8N_WORKER_POOL_NAME is set from the pool's own name. Letting extra_env
 # override it would put the pod on a queue this module never built a scaler for.
 run "worker_pools_reject_extra_env_overriding_the_pool_name" {
